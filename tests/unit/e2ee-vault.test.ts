@@ -448,7 +448,7 @@ describe('unlocking a device', () => {
     expect(vault.vaultKey()).not.toBeNull();
   });
 
-  // Known limitation (README, "Forgot the passphrase?"): a copy of the keyring from before a change still opens.
+  // Known limitation (docs/security.md, "Forgot the passphrase?"): a copy of the keyring from before a change still opens.
   it('opens with the old passphrase on a device that has been offline since the passphrase was changed', async () => {
     await setUp();
     await openOn('phone');

@@ -385,7 +385,7 @@ export function SettingsDialog() {
                     <div>
                       <strong>Your sign-in can be read by scripts on this page</strong>
                       <p>
-                        Cloudflare leaves this open unless told otherwise. In the Cloudflare dashboard, open Zero Trust → Access → Applications →
+                        Cloudflare leaves this open unless told otherwise. In the Cloudflare dashboard, open Zero Trust → Access controls → Applications →
                         your Lumen application → Advanced settings → Cookie settings: turn on <strong>HTTP Only</strong> and set{' '}
                         <strong>SameSite</strong> to <strong>Lax</strong>. Then sign out and in again.
                       </p>

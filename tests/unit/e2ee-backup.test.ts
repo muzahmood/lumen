@@ -381,7 +381,7 @@ describe('an encrypted backup', () => {
     expect(await c.decryptText(vault.vaultKey()!, row.content as string, 'lumen/1/note/diagnosis0001/content')).toContain('secret diagnosis');
   });
 
-  // README (Backups): it opens with the passphrase "you had when you made it".
+  // docs/backups.md: it opens with the passphrase "you had when you made it".
   it('made before a passphrase change opens elsewhere with the old passphrase, not the new one', async () => {
     await openOn('laptop');
     await setUp(PASS);

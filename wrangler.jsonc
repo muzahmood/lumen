@@ -13,7 +13,7 @@
   // Addresses: with no "routes" here, Lumen is served on its workers.dev address. To serve it on a
   // domain of your own instead, add it as a Custom Domain in the dashboard (Workers & Pages → lumen →
   // Settings → Domains & Routes), or deploy with `npx wrangler deploy --domain notes.example.com`, which
-  // also turns the workers.dev address off. Either way, put Cloudflare Access in front of it (README →
+  // also turns the workers.dev address off. Either way, put Cloudflare Access in front of it (docs/setup.md,
   // "Protect it with Cloudflare Access"). Version preview URLs stay off, so no other hostname exists.
   "preview_urls": false,
 
@@ -36,7 +36,7 @@
 
   // Security: the Worker verifies the Cloudflare Access sign-in on every request.
   // Until both required settings are set it serves nothing but a setup page, where
-  // the setup password (SETUP_PASSWORD) claims it for the account signed in (see README).
+  // the setup password (SETUP_PASSWORD) claims it for the account signed in (see docs/setup.md).
   //   ACCESS_TEAM_DOMAIN     required, e.g. "https://<your-team>.cloudflareaccess.com"
   //   ACCESS_AUD             required, the Access application's Audience (AUD) tag;
   //                          list several separated by commas (e.g. workers.dev + custom domain)

@@ -217,7 +217,7 @@ export function openFileTab(url = 'about:blank'): Window | null {
   return tab;
 }
 
-// shortcut: a tab opened before this page last reloaded isn't known here and stays open (the README says so); track them in the service worker if that matters.
+// shortcut: a tab opened before this page last reloaded isn't known here and stays open (docs/security.md says so); track them in the service worker if that matters.
 export function closeFileTabs() {
   fileTabs.forEach((tab) => tab.close());
   fileTabs.clear();
