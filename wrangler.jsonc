@@ -5,6 +5,8 @@
   "name": "lumen",
   "main": "worker/index.ts",
   "compatibility_date": "2026-11-01",
+  // Lumen asks its own address who guards it (worker/setup.ts). Without this the question would skip Access.
+  "compatibility_flags": ["global_fetch_strictly_public"],
 
   // Nothing in this file is tied to one Cloudflare account, so the same file deploys anyone's copy.
   // Deploys go to the account you're signed in to (`npx wrangler login`), or the one Workers Builds
@@ -12,7 +14,7 @@
   //
   // Addresses: with no "routes" here, Lumen is served on its workers.dev address. To serve it on a
   // domain of your own instead, add it as a Custom Domain in the dashboard (Workers & Pages → lumen →
-  // Settings → Domains & Routes), or deploy with `npx wrangler deploy --domain notes.example.com`, which
+  // Domains), or deploy with `npx wrangler deploy --domain notes.example.com`, which
   // also turns the workers.dev address off. Either way, put Cloudflare Access in front of it (docs/setup.md,
   // "Protect it with Cloudflare Access"). Version preview URLs stay off, so no other hostname exists.
   "preview_urls": false,
@@ -35,8 +37,8 @@
   "kv_namespaces": [{ "binding": "FILES_KV" }],
 
   // Security: the Worker verifies the Cloudflare Access sign-in on every request.
-  // Until both required settings are set it serves nothing but a setup page, where
-  // the setup password (SETUP_PASSWORD) claims it for the account signed in (see docs/setup.md).
+  // Until Access is in front of it, it serves nothing but a page saying how to turn that on; the first
+  // account to sign in then owns it (see docs/setup.md). These settings do the same by hand, and win:
   //   ACCESS_TEAM_DOMAIN     required, e.g. "https://<your-team>.cloudflareaccess.com"
   //   ACCESS_AUD             required, the Access application's Audience (AUD) tag;
   //                          list several separated by commas (e.g. workers.dev + custom domain)

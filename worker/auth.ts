@@ -103,11 +103,16 @@ async function loadKeys(domain: string, force: boolean): Promise<Map<string, Cry
   }
 }
 
-/** Throws on any failure. */
-export async function verifyAccessJwt(token: string, teamDomain: string, audiences: string[]): Promise<AccessPayload> {
+export const audiencesOf = (payload: AccessPayload): string[] => (Array.isArray(payload.aud) ? payload.aud : payload.aud ? [payload.aud] : []);
+
+/** A real sign-in from this team, but for another of its Access applications. */
+export class WrongAudience extends Error {}
+
+/** Throws on any failure. With no audiences (null), one for any of the team's applications will do: the caller checks. */
+export async function verifyAccessJwt(token: string, teamDomain: string, audiences: string[] | null): Promise<AccessPayload> {
   const domain = normalizeTeamDomain(teamDomain);
   if (!domain) throw new Error('Invalid team domain');
-  if (!audiences.length) throw new Error('No audience configured');
+  if (audiences && !audiences.length) throw new Error('No audience configured');
   const parts = token.split('.');
   if (parts.length !== 3) throw new Error('Malformed token');
   const [headerSeg, payloadSeg, sigSeg] = parts;
@@ -136,8 +141,7 @@ export async function verifyAccessJwt(token: string, teamDomain: string, audienc
   if (typeof payload.exp !== 'number' || now > payload.exp + 30) throw new Error('Token expired');
   if (typeof payload.nbf === 'number' && now + 30 < payload.nbf) throw new Error('Token not yet valid');
   if (typeof payload.iss !== 'string' || normalizeTeamDomain(payload.iss) !== domain) throw new Error('Issuer mismatch');
-  const tokenAuds = Array.isArray(payload.aud) ? payload.aud : payload.aud ? [payload.aud] : [];
-  if (!tokenAuds.some((a) => audiences.includes(a))) throw new Error('Audience mismatch');
+  if (audiences && !audiencesOf(payload).some((a) => audiences.includes(a))) throw new WrongAudience('Audience mismatch');
   return payload;
 }
 
@@ -155,34 +159,8 @@ export function readAccessToken(req: Request): string | null {
   }
 }
 
-/** Plain addresses only (no spaces, quotes or angle brackets), so nothing odd ends up on the setup page. */
+/** Plain addresses only (no spaces, quotes or angle brackets), so nothing odd is recorded as the owner. */
 const EMAIL_RE = /^[^\s@<>"'&;,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,63}$/i;
 
 export const isAudTag = (value: string) => AUD_RE.test(value);
 export const isPlainEmail = (value: string) => EMAIL_RE.test(value);
-
-export interface SetupHint {
-  team: string | null;
-  aud: string[];
-  /** The signed-in account, suggested for ACCESS_ALLOWED_EMAILS. */
-  email: string | null;
-}
-
-/**
- * Reads, without trusting, the values the setup page shows the owner to set. Format-checked so nothing
- * odd reaches the page, which goes only to whoever sent the token.
- */
-export function unverifiedSetupHint(token: string | null): SetupHint {
-  if (!token) return { team: null, aud: [], email: null };
-  try {
-    const payload = decodeJson<AccessPayload>(token.split('.')[1] ?? '');
-    const team = normalizeTeamDomain(payload.iss);
-    const aud = (Array.isArray(payload.aud) ? payload.aud : payload.aud ? [payload.aud] : []).filter(
-      (a): a is string => typeof a === 'string' && AUD_RE.test(a),
-    );
-    const email = typeof payload.email === 'string' && EMAIL_RE.test(payload.email) ? payload.email : null;
-    return { team, aud, email };
-  } catch {
-    return { team: null, aud: [], email: null };
-  }
-}

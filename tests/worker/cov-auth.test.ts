@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withEnv } from './api-helpers';
 import { accessToken, AUD, get, OWNER, PUBLIC, TEAM } from './helpers';
-import { normalizeTeamDomain, parseList, readAccessToken, unverifiedSetupHint, verifyAccessJwt } from '../../worker/auth';
+import { normalizeTeamDomain, parseList, readAccessToken, verifyAccessJwt } from '../../worker/auth';
 
 const withToken = (token: string) => ({ origin: PUBLIC, headers: { 'cf-access-jwt-assertion': token } });
 
@@ -83,14 +83,6 @@ describe('tokens', () => {
     const res = await get('/me', { origin: PUBLIC, headers: { cookie: 'CF_Authorization=%E0%A4%A' } });
     expect(res.status).toBe(403);
     expect(res.body.error).toBe('access_required');
-  });
-
-  it('reads setup hints from an audience string, and nothing from garbage', () => {
-    const payload = btoa(JSON.stringify({ iss: TEAM, aud: AUD })).replace(/=+$/, '');
-    expect(unverifiedSetupHint(`x.${payload}.y`)).toEqual({ team: TEAM, aud: [AUD], email: null });
-    expect(unverifiedSetupHint('x.%%%.y')).toEqual({ team: null, aud: [], email: null });
-    expect(unverifiedSetupHint('no-dots')).toEqual({ team: null, aud: [], email: null });
-    expect(unverifiedSetupHint(null)).toEqual({ team: null, aud: [], email: null });
   });
 });
 

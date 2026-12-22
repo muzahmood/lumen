@@ -34,9 +34,9 @@ describe('plain http', () => {
     }
   });
 
-  it('is refused for anything sent, the setup form included', async () => {
+  it('is refused for anything sent', async () => {
     const token = await accessToken();
-    for (const [path, method] of [['/api/notes', 'POST'], ['/api/notes/abcdefgh', 'DELETE'], ['/__setup', 'POST'], ['/share', 'POST']] as const) {
+    for (const [path, method] of [['/api/notes', 'POST'], ['/api/notes/abcdefgh', 'DELETE'], ['/share', 'POST']] as const) {
       const res = await read(await fetchPath(path, { method, body: method === 'POST' ? 'x=1' : undefined, headers: { 'cf-access-jwt-assertion': token, 'x-kb-client': '1' }, redirect: 'manual' }, HTTP));
       expect(res.status, path).toBe(403);
       expect(res.body.error).toBe('https_required');

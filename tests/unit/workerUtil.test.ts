@@ -1,6 +1,6 @@
 /** Worker helpers: ids, file names, the ciphertext shape check, Access settings parsing. */
 import { describe, expect, it } from 'vitest';
-import { normalizeTeamDomain, parseList, unverifiedSetupHint } from '../../worker/auth';
+import { isPlainEmail, normalizeTeamDomain, parseList } from '../../worker/auth';
 import { uploadSafeName } from '../../shared/fileName';
 import { cleanSealed, isCipher, isId, newId, parseSealed } from '../../worker/util';
 
@@ -63,20 +63,10 @@ describe('Access settings', () => {
     expect(parseList(undefined)).toEqual([]);
   });
 
-  it('only shows well-formed values on the setup page', () => {
-    const seg = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
-    const token = `x.${seg({ iss: 'https://t.cloudflareaccess.com', aud: ['a'.repeat(64), '<script>'], email: 'me@example.com' })}.y`;
-    expect(unverifiedSetupHint(token)).toEqual({ team: 'https://t.cloudflareaccess.com', aud: ['a'.repeat(64)], email: 'me@example.com' });
-    expect(unverifiedSetupHint('garbage')).toEqual({ team: null, aud: [], email: null });
-    expect(unverifiedSetupHint(null)).toEqual({ team: null, aud: [], email: null });
-  });
-
-  it('suggests only a plain email address for the allow list', () => {
-    const seg = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
-    const emailOf = (email: unknown) => unverifiedSetupHint(`x.${seg({ iss: 'https://t.cloudflareaccess.com', email })}.y`).email;
-    expect(emailOf('First.Last+notes@mail.example.co.uk')).toBe('First.Last+notes@mail.example.co.uk');
-    for (const bad of ['<b>@x.com', 'a"b@x.com', 'a b@x.com', 'a@x', 'a,b@x.com', 'a@<x>.com', 'a@x.com\n', 42, null, `${'a'.repeat(65)}@x.com`]) {
-      expect(emailOf(bad)).toBeNull();
+  it('takes only a plain email address as the owner', () => {
+    expect(isPlainEmail('First.Last+notes@mail.example.co.uk')).toBe(true);
+    for (const bad of ['<b>@x.com', 'a"b@x.com', 'a b@x.com', 'a@x', 'a,b@x.com', 'a@<x>.com', 'a@x.com\n', `${'a'.repeat(65)}@x.com`]) {
+      expect(isPlainEmail(bad), bad).toBe(false);
     }
   });
 });

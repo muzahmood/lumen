@@ -1,44 +1,37 @@
 /**
- * The setup claim (worker/setup.ts and the setup page in worker/gate.ts): a Lumen deployed without
- * Access variables shows only the setup page, and is claimed there by the
- * first person who signs in through Access and types the setup password. These run the real Worker
- * with the Access variables taken away, as on a fresh deploy.
+ * Setting up a new Lumen (worker/setup.ts and the setup page in worker/gate.ts): deployed without Access
+ * variables, it shows only the setup page until Access guards its address, and belongs to the first
+ * account Access lets in. These run the real Worker with the Access variables taken away, as on a fresh
+ * deploy; `front` plays what Cloudflare answers someone signed out who asks for Lumen's address.
  */
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../../worker/index';
 import { ensureSchema } from '../../worker/schema';
-import { forgetAccessConfig, MAX_SETUP_FAILURES } from '../../worker/setup';
+import { forgetAccessConfig } from '../../worker/setup';
 import { accessToken, AUD, OWNER, PUBLIC, read, TEAM } from './helpers';
 
-const PASSWORD = 'correct horse battery staple';
 const OTHER = 'someone-else@example.com';
-/** As first deployed: no Access variables, and the setup password chosen then. */
-const FRESH: Partial<Cloudflare.Env> = { ACCESS_TEAM_DOMAIN: '', ACCESS_AUD: '', ACCESS_ALLOWED_EMAILS: '', SETUP_PASSWORD: PASSWORD };
+const STRANGER_TEAM = 'https://stranger-team.cloudflareaccess.com';
+const NEW_AUD = 'b'.repeat(64);
+/** As first deployed: no Access variables. */
+const FRESH: Partial<Cloudflare.Env> = { ACCESS_TEAM_DOMAIN: '', ACCESS_AUD: '', ACCESS_ALLOWED_EMAILS: '' };
 
-async function visit(path: string, init: RequestInit = {}, overrides: Partial<Cloudflare.Env> = FRESH) {
+const guardedBy = (team = TEAM) => () => Response.json({ resource: PUBLIC, protected: true, team_domain: new URL(team).hostname });
+/** Access is off: the question comes round to Lumen itself, which shows its setup page. */
+const unguarded = () => new Response('Finish setting up your Lumen', { status: 503 });
+let front: () => Response;
+let asked: string[];
+
+async function visit(path: string, headers: Record<string, string> = {}, overrides: Partial<Cloudflare.Env> = FRESH) {
   const ctx = createExecutionContext();
-  const res = await worker.fetch(new Request(`${PUBLIC}${path}`, init), { ...env, ...overrides }, ctx);
+  const res = await worker.fetch(new Request(new URL(path, PUBLIC), { headers, redirect: 'manual' }), { ...env, ...overrides }, ctx);
   await waitOnExecutionContext(ctx);
   return read(res);
 }
 
 const signedIn = async (claims: Record<string, unknown> = {}) => ({ 'cf-access-jwt-assertion': await accessToken(claims) });
-
-/** Posts the setup page's form. */
-async function claim(password: string, headers: Record<string, string> = {}, overrides: Partial<Cloudflare.Env> = FRESH) {
-  return visit(
-    '/__setup',
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded', origin: PUBLIC, ...headers },
-      body: new URLSearchParams({ password }).toString(),
-      redirect: 'manual',
-    },
-    overrides,
-  );
-}
 
 async function stored() {
   const row = await env.DB.prepare(`SELECT value FROM kb_meta WHERE key = 'access_config'`).first<{ value: string }>();
@@ -47,157 +40,192 @@ async function stored() {
 
 beforeEach(async () => {
   await ensureSchema(env.DB);
-  await env.DB.prepare(`DELETE FROM kb_meta WHERE key = 'access_config' OR key LIKE 'setup_failures%'`).run();
+  await env.DB.prepare(`DELETE FROM kb_meta WHERE key = 'access_config'`).run();
   forgetAccessConfig();
+  front = guardedBy();
+  asked = [];
+  const real = globalThis.fetch;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.hostname.endsWith('.cloudflareaccess.com')) return real(input, init);
+    // Followed, some other address could answer for this one.
+    expect(init?.redirect).toBe('manual');
+    asked.push(url.href);
+    return front();
+  });
 });
+afterEach(() => vi.restoreAllMocks());
 
 describe('the setup page', () => {
-  it('says to turn on Access before asking for anything', async () => {
+  it('says how to turn on Access, and asks for nothing', async () => {
     const page = await visit('/');
     expect(page.status).toBe(503);
     expect(page.headers.get('cache-control')).toBe('no-store');
+    expect(page.headers.get('content-security-policy')).toContain("default-src 'none'");
     expect(page.body).toContain('Finish setting up your Lumen');
     expect(page.body).toContain('isn’t connected to Cloudflare Access');
-    expect(page.body).toContain('Protect this Worker behind Access');
+    expect(page.body).toContain('Enable access');
+    expect(page.body).toContain('Change the scope to All traffic.');
+    // Links to Cloudflare open in a tab of their own, and only to pages whose address holds (those inside Zero Trust move).
+    for (const href of ['https://one.dash.cloudflare.com/', 'https://dash.cloudflare.com/?to=/:account/workers-and-pages']) {
+      expect(page.body).toContain(`<a href="${href}" target="_blank" rel="noopener noreferrer">`);
+    }
+    expect(page.body).toContain('<code>kb.example.test</code>');
     expect(page.body).not.toContain('<form');
     // The API stays closed and says so in JSON.
     const api = await visit('/api/bootstrap');
     expect(api.status).toBe(503);
     expect(api.body.error).toBe('access_not_configured');
+    // Nobody signed in, so nothing to ask Cloudflare (nor to go round in circles about).
+    expect(asked).toEqual([]);
   });
 
-  it('asks whoever is signed in through Access for the setup password', async () => {
-    const page = await visit('/', { headers: await signedIn() });
-    expect(page.status).toBe(503);
-    expect(page.body).toContain(`<form method="post" action="/__setup">`);
-    expect(page.body).toContain('type="password"');
-    expect(page.body).toContain(OWNER);
-    // The page may post its form, and nothing else.
-    expect(page.headers.get('content-security-policy')).toContain("form-action 'self'");
-    expect(page.headers.get('content-security-policy')).toContain("default-src 'none'");
-  });
-
-  it('without a usable setup password, says how to add one', async () => {
-    for (const [SETUP_PASSWORD, says] of [
-      ['', 'Add a setup password'],
-      ['short-one', 'shorter than 12 characters'],
-    ] as const) {
-      const page = await visit('/', { headers: await signedIn() }, { ...FRESH, SETUP_PASSWORD });
-      expect(page.body).not.toContain('<form');
-      expect(page.body).toContain(says);
-    }
+  it('on workers.dev, links straight to this Worker’s access form', async () => {
+    const page = await visit('https://my-lumen.someone.workers.dev/');
+    expect(page.body).toContain('<a href="https://dash.cloudflare.com/?to=/:account/workers/services/view/my-lumen/production/security?add_policy"');
   });
 });
 
 describe('claiming a new Lumen', () => {
-  it('with the right password, records Access for the account that signed in, and opens the app for it alone', async () => {
-    const res = await claim(PASSWORD, await signedIn());
-    expect(res.status).toBe(303);
-    expect(res.headers.get('location')).toBe('/');
-    expect(await stored()).toMatchObject({ team: TEAM, aud: [AUD], emails: [OWNER] });
-
-    const me = await visit('/api/me', { headers: await signedIn() });
+  it('opens it for the first account Access lets in, and for that account alone', async () => {
+    const me = await visit('/api/me', await signedIn());
     expect(me.status).toBe(200);
     expect(me.body).toMatchObject({ email: OWNER, verified: true, via: 'access' });
-    const other = await visit('/api/me', { headers: await signedIn({ email: OTHER }) });
+    expect(asked).toEqual([`${PUBLIC}/.well-known/cloudflare-access-protected-resource/`]);
+    expect(await stored()).toEqual({ team: TEAM, aud: [AUD], emails: [OWNER] });
+
+    const other = await visit('/api/me', await signedIn({ email: OTHER }));
     expect(other.status).toBe(403);
     expect(other.body.error).toBe('not_allowed');
     // Signed out (no token): the address isn't open to anyone.
     expect((await visit('/api/me')).status).toBe(403);
+    expect(await stored()).toMatchObject({ emails: [OWNER] });
+    // Asked once: from then on it knows.
+    expect(asked).toHaveLength(1);
   });
 
-  it('refuses a wrong password, and stops listening after too many', async () => {
-    const wrong = await claim('not the password at all', await signedIn());
-    expect(wrong.status).toBe(403);
-    expect(wrong.body).toContain('That isn’t the setup password.');
-    for (let i = 1; i < MAX_SETUP_FAILURES; i++) await claim(`wrong guess number ${i}`, await signedIn());
-    const locked = await claim(PASSWORD, await signedIn());
-    expect(locked.status).toBe(429);
-    expect(locked.body).toContain('Too many wrong setup passwords');
-    expect(await stored()).toBeNull();
-    expect((await visit('/api/me', { headers: await signedIn() })).status).toBe(503);
-  });
-
-  it('counts guesses sent all at once, so they can’t get past the limit together', async () => {
-    const headers = await signedIn();
-    const guesses = await Promise.all(Array.from({ length: 3 * MAX_SETUP_FAILURES }, (_, i) => claim(`parallel guess ${i}`, headers)));
-    expect(guesses.filter((g) => g.status === 403)).toHaveLength(MAX_SETUP_FAILURES);
-    expect(guesses.filter((g) => g.status === 429)).toHaveLength(2 * MAX_SETUP_FAILURES);
-    // The right password, straight after: still refused for the hour.
-    expect((await claim(PASSWORD, headers)).status).toBe(429);
-    expect(await stored()).toBeNull();
-  });
-
-  it('counts only guesses from a verified sign-in, so others can’t use up the owner’s attempts', async () => {
-    for (let i = 0; i < 2 * MAX_SETUP_FAILURES; i++) {
-      await claim('guess without a real sign-in', { 'cf-access-jwt-assertion': 'not.a.token' });
+  it('isn’t claimed before Access guards the address, however real the sign-in', async () => {
+    front = unguarded;
+    for (const headers of [await signedIn(), await signedIn({ iss: STRANGER_TEAM, email: OTHER })]) {
+      const page = await visit('/', headers);
+      expect(page.status).toBe(503);
+      expect(page.body).toContain('Access isn’t guarding this address yet');
     }
-    const owner = await claim(PASSWORD, await signedIn());
-    expect(owner.status).toBe(303);
-    expect((await stored())?.emails).toEqual([OWNER]);
+    front = () => {
+      throw new Error('network');
+    };
+    expect((await visit('/api/me', await signedIn())).status).toBe(503);
+    expect(await stored()).toBeNull();
   });
 
-  it('counts guesses per Access team, so a stranger signed in through a team of their own can’t lock out the owner', async () => {
-    const stranger = await signedIn({ iss: 'https://stranger-team.cloudflareaccess.com', email: OTHER });
-    for (let i = 0; i <= MAX_SETUP_FAILURES; i++) expect((await claim(`stranger guess ${i}`, stranger)).status).toBe(i < MAX_SETUP_FAILURES ? 403 : 429);
-    const owner = await claim(PASSWORD, await signedIn());
-    expect(owner.status).toBe(303);
-    expect((await stored())?.emails).toEqual([OWNER]);
-    // A right password clears every team's count.
-    expect((await env.DB.prepare(`SELECT COUNT(*) AS n FROM kb_meta WHERE key LIKE 'setup_failures%'`).first<{ n: number }>())?.n).toBe(0);
+  it('refuses a stranger’s sign-in from a team of their own', async () => {
+    expect((await visit('/api/me', await signedIn({ iss: STRANGER_TEAM, email: OTHER }))).status).toBe(503);
+    expect(await stored()).toBeNull();
+    expect((await visit('/api/me', await signedIn())).status).toBe(200);
   });
 
-  it('takes no sign-in it can’t verify: forged, from a team whose keys don’t match, or without an email', async () => {
-    const real = await accessToken();
-    const [head, , sig] = real.split('.');
-    const forgedBody = btoa(JSON.stringify({ aud: [AUD], iss: TEAM, email: 'attacker@example.com', exp: Math.floor(Date.now() / 1000) + 600 }))
+  it('refuses a forged or expired sign-in, and one without an email', async () => {
+    const [head, , sig] = (await accessToken()).split('.');
+    const body = btoa(JSON.stringify({ aud: [AUD], iss: TEAM, email: 'attacker@example.com', exp: Math.floor(Date.now() / 1000) + 600 }))
       .replace(/=+$/, '')
       .replace(/\+/g, '-')
       .replace(/\//g, '_');
-    const forged = await claim(PASSWORD, { 'cf-access-jwt-assertion': `${head}.${forgedBody}.${sig}` });
-    expect(forged.status).toBe(401);
-    // Another team's token: its keys are fetched from that team, and these aren't them.
-    const otherTeam = await claim(PASSWORD, await signedIn({ iss: 'https://another-team.cloudflareaccess.com' }));
-    expect(otherTeam.status).toBe(401);
-    const noEmail = await claim(PASSWORD, await signedIn({ email: undefined, common_name: 'a-service-token' }));
-    expect(noEmail.status).toBe(403);
-    expect(noEmail.body).toContain('Sign in with an email address');
+    const bad = [
+      { 'cf-access-jwt-assertion': `${head}.${body}.${sig}` },
+      { 'cf-access-jwt-assertion': 'not.a.token' },
+      await signedIn({ exp: 1000 }),
+      await signedIn({ email: undefined, common_name: 'a-service-token' }),
+      await signedIn({ email: '"><img src=x>@example.com' }),
+      await signedIn({ aud: ['<img src=x>'] }),
+    ];
+    for (const headers of bad) {
+      const page = await visit('/', headers);
+      expect(page.status).toBe(503);
+      expect(page.body).not.toContain('<img');
+    }
     expect(await stored()).toBeNull();
   });
 
-  it('needs the sign-in at all, and a post from its own page', async () => {
-    const notSignedIn = await claim(PASSWORD);
-    expect(notSignedIn.status).toBe(403);
-    expect(notSignedIn.body).toContain('Protect this Worker behind Access');
-    const crossSite = await claim(PASSWORD, { ...(await signedIn()), origin: 'https://evil.example' });
-    expect(crossSite.status).toBe(403);
-    const crossSiteFetch = await claim(PASSWORD, { ...(await signedIn()), origin: 'null', 'sec-fetch-site': 'cross-site' });
-    expect(crossSiteFetch.status).toBe(403);
+  it('takes only a plain yes from Cloudflare as the answer', async () => {
+    const team_domain = new URL(TEAM).hostname;
+    for (const answer of [
+      { team_domain },
+      { protected: false, team_domain },
+      { protected: 'true', team_domain },
+      { protected: true },
+      { protected: true, team_domain: 'evil.example' },
+      { protected: true, team_domain: `${team_domain}.evil.example` },
+      { protected: true, team_domain: `http://${team_domain}` },
+      null,
+    ]) {
+      front = () => Response.json(answer);
+      expect((await visit('/api/me', await signedIn())).status, JSON.stringify(answer)).toBe(503);
+    }
+    front = () => new Response(null, { status: 302, headers: { location: 'https://evil.example/' } });
+    expect((await visit('/api/me', await signedIn())).status).toBe(503);
     expect(await stored()).toBeNull();
   });
 
-  it('takes its own form as a browser sends it: Origin "null" (the page sends no referrer), same-origin fetch', async () => {
-    const res = await claim(PASSWORD, { ...(await signedIn()), origin: 'null', 'sec-fetch-site': 'same-origin' });
-    expect(res.status).toBe(303);
-    expect(await stored()).toMatchObject({ emails: [OWNER] });
-  });
-
-  it('counts only the first claim: after it, the form is gone and another account changes nothing', async () => {
-    expect((await claim(PASSWORD, await signedIn())).status).toBe(303);
-    const page = await visit('/', { headers: await signedIn({ email: OTHER }) });
-    expect(page.body).not.toContain('<form');
-    const second = await claim(PASSWORD, await signedIn({ email: OTHER }));
-    expect(second.status).toBe(303);
-    expect(await stored()).toMatchObject({ emails: [OWNER] });
-    expect((await visit('/api/me', { headers: await signedIn({ email: OTHER }) })).status).toBe(403);
+  it('keeps the first owner when another claim lands between looking and writing', async () => {
+    const first = JSON.stringify({ team: TEAM, aud: [AUD], emails: [OWNER] });
+    const DB = new Proxy(env.DB, {
+      get(db, key) {
+        if (key !== 'prepare') return Reflect.get(db, key).bind(db);
+        return (sql: string) => {
+          if (!sql.startsWith('INSERT INTO kb_meta')) return db.prepare(sql);
+          const run = async (...values: unknown[]) => {
+            await db.prepare(`INSERT INTO kb_meta (key, value) VALUES ('access_config', ?)`).bind(first).run();
+            return db.prepare(sql).bind(...values).run();
+          };
+          return { bind: (...values: unknown[]) => ({ run: () => run(...values) }) };
+        };
+      },
+    });
+    const late = await visit('/api/me', await signedIn({ email: OTHER }), { ...FRESH, DB });
+    expect([late.status, late.body.error]).toEqual([403, 'not_allowed']);
+    expect(await stored()).toEqual(JSON.parse(first));
   });
 
   it('lets the variables have the last word: they replace a claimed setup, and the allow list alone overrides its account', async () => {
-    await claim(PASSWORD, await signedIn());
+    await visit('/api/me', await signedIn());
     const vars = { ...FRESH, ACCESS_TEAM_DOMAIN: TEAM, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: OTHER };
-    expect((await visit('/api/me', { headers: await signedIn() }, vars)).status).toBe(403);
-    expect((await visit('/api/me', { headers: await signedIn({ email: OTHER }) }, vars)).status).toBe(200);
+    expect((await visit('/api/me', await signedIn(), vars)).status).toBe(403);
+    expect((await visit('/api/me', await signedIn({ email: OTHER }), vars)).status).toBe(200);
     const listOnly = { ...FRESH, ACCESS_ALLOWED_EMAILS: `${OTHER}, ${OWNER}` };
-    expect((await visit('/api/me', { headers: await signedIn({ email: OTHER }) }, listOnly)).status).toBe(200);
+    expect((await visit('/api/me', await signedIn({ email: OTHER }), listOnly)).status).toBe(200);
+  });
+});
+
+describe('a new Access application (turned off and on again, or on a second address)', () => {
+  beforeEach(async () => {
+    expect((await visit('/api/me', await signedIn())).status).toBe(200);
+  });
+
+  it('is taken on when the owner signs in, and the old one still counts', async () => {
+    expect((await visit('/api/me', await signedIn({ aud: [NEW_AUD] }))).status).toBe(200);
+    expect(await stored()).toEqual({ team: TEAM, aud: [AUD, NEW_AUD], emails: [OWNER] });
+    expect((await visit('/api/me', await signedIn())).status).toBe(200);
+  });
+
+  it('isn’t for anyone else, nor for one that doesn’t guard this address', async () => {
+    const other = await visit('/api/me', await signedIn({ aud: [NEW_AUD], email: OTHER }));
+    expect([other.status, other.body.error]).toEqual([403, 'not_allowed']);
+    // Another team in front of the address: not the one it was set up with.
+    front = guardedBy(STRANGER_TEAM);
+    expect((await visit('/api/me', await signedIn({ aud: [NEW_AUD], iss: STRANGER_TEAM }))).status).toBe(401);
+    front = unguarded;
+    expect((await visit('/api/me', await signedIn({ aud: [NEW_AUD] }))).status).toBe(401);
+    // An expired sign-in is just that: no reason to ask Cloudflare again.
+    asked = [];
+    expect((await visit('/api/me', await signedIn({ aud: [NEW_AUD], exp: 1000 }))).status).toBe(401);
+    expect(asked).toEqual([]);
+    expect(await stored()).toEqual({ team: TEAM, aud: [AUD], emails: [OWNER] });
+  });
+
+  it('changes nothing when the variables are set', async () => {
+    const vars = { ...FRESH, ACCESS_TEAM_DOMAIN: TEAM, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: OWNER };
+    asked = [];
+    expect((await visit('/api/me', await signedIn({ aud: [NEW_AUD] }), vars)).status).toBe(401);
+    expect(asked).toEqual([]);
   });
 });

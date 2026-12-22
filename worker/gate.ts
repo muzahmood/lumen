@@ -4,24 +4,15 @@
  */
 import type { Context } from 'hono';
 import type { AppEnv, Env, User } from './env';
-import { isPlainEmail, readAccessToken, unverifiedSetupHint, verifyAccessJwt, type SetupHint } from './auth';
-import {
-  accessConfig,
-  MAX_SETUP_FAILURES,
-  MIN_SETUP_PASSWORD,
-  reserveSetupAttempt,
-  saveClaim,
-  setupPasswordMatches,
-  setupPasswordState,
-  type AccessConfig,
-} from './setup';
+import { readAccessToken, verifyAccessJwt, WrongAudience } from './auth';
+import { accessConfig, claim, type AccessConfig } from './setup';
 import { isDailyQuota, QUOTA_MESSAGE, quotaReset } from './util';
 
 type Ctx = Context<AppEnv>;
 
 export type GateResult =
   | { ok: true; user: User }
-  | { ok: false; status: 401 | 403 | 429 | 503; code: string; title: string; message: string; hint?: SetupHint; resetAt?: number };
+  | { ok: false; status: 401 | 403 | 429 | 503; code: string; title: string; message: string; resetAt?: number };
 
 const QUOTA_TITLE = 'Lumen has used up today’s free allowance';
 
@@ -102,6 +93,7 @@ export async function authenticate(c: Ctx): Promise<GateResult> {
   let config: AccessConfig | null;
   try {
     config = await accessConfig(env);
+    if (!config && token) config = await claim(env, c.req.url, token);
   } catch (err) {
     return settingsUnreadable(err);
   }
@@ -113,7 +105,6 @@ export async function authenticate(c: Ctx): Promise<GateResult> {
       code: 'access_not_configured',
       title: 'Lumen isn’t connected to Cloudflare Access yet',
       message: 'Nothing is served until this Lumen is connected to Cloudflare Access. Open it in a browser to finish setting it up.',
-      hint: unverifiedSetupHint(token),
     };
   }
 
@@ -123,7 +114,7 @@ export async function authenticate(c: Ctx): Promise<GateResult> {
       status: 403,
       code: 'access_required',
       title: 'This address isn’t protected by Cloudflare Access',
-      message: 'Lumen only opens through Cloudflare Access. Turn on Access for this hostname (or for the whole Worker), then reload.',
+      message: 'Lumen only opens through Cloudflare Access. Turn on Access for this Worker with the scope All traffic (not Previews only), then reload.',
     };
   }
 
@@ -131,7 +122,11 @@ export async function authenticate(c: Ctx): Promise<GateResult> {
   /** Who's shown as signed in: a service token or certificate has a name in place of an email. */
   let name: string | null;
   try {
-    const payload = await verifyAccessJwt(token, config.team, config.audiences);
+    const payload = await verifyAccessJwt(token, config.team, config.audiences).catch(async (err) => {
+      const renewed = err instanceof WrongAudience ? await claim(env, c.req.url, token) : null;
+      if (!renewed) throw err;
+      return verifyAccessJwt(token, renewed.team, renewed.audiences);
+    });
     email = typeof payload.email === 'string' && payload.email ? payload.email : null;
     name = email ?? payload.common_name ?? null;
   } catch (err) {
@@ -183,7 +178,7 @@ const APP_CSP = [
 /** For everything that isn't a page or a script (data, fonts, the manifest): opened directly, it can do nothing. */
 const DATA_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-const PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 const COMMON_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
@@ -245,26 +240,34 @@ export async function serveAsset(c: Ctx): Promise<Response> {
 const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
 
-export const SETUP_PATH = '/__setup';
+/** To another site, in a tab of its own so the steps stay open. */
+const link = (href: string, text: string) => `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(text)}</a>`;
 
-/** Not signed in through Access: how to turn it on; signed in: the setup password, or how to add one. */
-function setupBody(c: Ctx, hint: SetupHint, error?: string): string {
-  if (!hint.team || !hint.aud.length) {
-    return `<p>Lumen isn’t connected to Cloudflare Access yet, so it shows only this page. In the Cloudflare dashboard, open this Worker → <b>Access</b>, choose <b>Protect this Worker behind Access</b> with a policy that lets in only you, then reload and sign in.</p>`;
+/** How to turn Access on; for someone signed in already, what may be keeping that from counting. */
+function setupBody(c: Ctx): string {
+  const { hostname } = new URL(c.req.url);
+  // On workers.dev the address starts with the Worker's name, so the link can open the very form.
+  const worker = /^([a-z0-9-]+)\.[a-z0-9-]+\.workers\.dev$/.exec(hostname)?.[1];
+  const open = worker
+    ? `Open ${link(`https://dash.cloudflare.com/?to=/:account/workers/services/view/${worker}/production/security?add_policy`, 'this Lumen’s access settings')} in Cloudflare. If no form opens, choose <b>Enable access</b>.`
+    : `Open ${link('https://dash.cloudflare.com/?to=/:account/workers-and-pages', 'Workers & Pages')} in Cloudflare, choose this Worker, then <b>Security</b> and <b>Enable access</b>.`;
+  return `${
+    readAccessToken(c.req.raw)
+      ? '<p role="alert"><b>You’re signed in, but Access isn’t guarding this address yet.</b> Check that its scope is <b>All traffic</b>, wait a minute, then reload.</p>'
+      : '<p>One thing is left: turning on Cloudflare Access, the sign-in that lets in only you. Lumen isn’t connected to Cloudflare Access yet, so it shows only this page.</p>'
   }
-  const password = setupPasswordState(c.env);
-  if (password !== 'ok') {
-    return `<p>${
-      password === 'short' ? `The setup password is shorter than ${MIN_SETUP_PASSWORD} characters. Replace` : 'Add a setup password: set'
-    } the Worker secret <code>SETUP_PASSWORD</code> (${MIN_SETUP_PASSWORD} or more characters), then reload.</p>`;
-  }
-  return `<p>Type the setup password.${hint.email ? ` From then on only <b>${escapeHtml(hint.email)}</b> can open this Lumen.` : ''}</p>
-  ${error ? `<p role="alert"><b>${escapeHtml(error)}</b></p>` : ''}
-  <form method="post" action="${SETUP_PATH}">
-    <label for="setup-password">Setup password</label>
-    <input id="setup-password" name="password" type="password" required minlength="${MIN_SETUP_PASSWORD}" autocomplete="off" autofocus>
-    <button type="submit">Finish setup</button>
-  </form>`;
+  <ol>
+    <li>${open}</li>
+    <li><b>Change the scope to All traffic.</b> Cloudflare picks <b>Previews only</b> for you, which doesn’t protect this address.</li>
+    <li>Add a policy that lets in only you. <b>Cloudflare account</b> does, if nobody else uses your Cloudflare account. Then choose <b>Apply Access</b>.</li>
+    <li>Wait a minute, <a href="/">reload this page</a> and sign in. The first account to sign in owns this Lumen: nobody else can open it.</li>
+  </ol>
+  <p>Still this page after a few minutes? The scope is most likely still <b>Previews only</b>: go back to step 2.</p>
+  <details><summary>Cloudflare asks for Zero Trust, or that form isn’t there?</summary>
+    <p>Access is part of Zero Trust. If you’ve never used it, open ${link('https://one.dash.cloudflare.com/', 'Zero Trust')}, choose any team name, then the <b>Free</b> plan. Cloudflare may ask for a payment card, but the Free plan isn’t charged. Then start again above.</p>
+    <p>No such form? In Zero Trust, choose <b>Access controls</b>, <b>Applications</b>, <b>Create new application</b>, then <b>Self-hosted and private</b>. Add the public hostname <code>${escapeHtml(hostname)}</code> and an <b>Allow</b> policy for your own email address.</p>
+  </details>
+  <p>Stuck? The ${link('https://github.com/muzahmood/lumen/blob/main/docs/setup.md#protect-it-with-cloudflare-access', 'setup guide')} has more detail.</p>`;
 }
 
 /** A small self-contained page (nothing loaded from anywhere, no script). */
@@ -272,7 +275,7 @@ function page(status: number, title: string, body: string): Response {
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow"><title>Lumen</title>
-<style>:root { color-scheme: light dark } body { max-width: 36rem; margin: 10vh auto; padding: 0 16px; font: 16px/1.5 system-ui, sans-serif }</style></head>
+<style>:root { color-scheme: light dark } body { max-width: 36rem; margin: 10vh auto; padding: 0 16px; font: 16px/1.5 system-ui, sans-serif } li { margin: .75em 0 } summary { cursor: pointer } code { overflow-wrap: anywhere }</style></head>
 <body><main>
   <h1>${escapeHtml(title)}</h1>
   ${body}
@@ -281,10 +284,6 @@ function page(status: number, title: string, body: string): Response {
     status,
     headers: { 'Cache-Control': 'no-store', 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': PAGE_CSP },
   });
-}
-
-function setupPage(c: Ctx, status: number, hint: SetupHint, error?: string): Response {
-  return page(status, 'Finish setting up your Lumen', setupBody(c, hint, error));
 }
 
 /** Answers a refused request: JSON for the API, a small self-contained page for everything else. */
@@ -296,77 +295,10 @@ export function refuse(c: Ctx, result: Extract<GateResult, { ok: false }>): Resp
     const body = result.resetAt ? { error: result.code, message: result.message, resetAt: result.resetAt } : { error: result.code, message: result.message };
     return c.json(body, result.status, { 'Cache-Control': 'no-store', ...retry });
   }
-  if (result.code === 'access_not_configured' && result.hint) return setupPage(c, result.status, result.hint);
-  const res = page(result.status, result.title, `<p>${escapeHtml(result.message)}</p>`);
+  const setup = result.code === 'access_not_configured';
+  const res = page(result.status, setup ? 'Finish setting up your Lumen' : result.title, setup ? setupBody(c) : `<p>${escapeHtml(result.message)}</p>`);
   for (const [name, value] of Object.entries(retry)) res.headers.set(name, value);
   return res;
-}
-
-/* ------------------------------------------------------------- setup --- */
-
-/** A setup form is a password; anything much bigger isn't one. */
-const MAX_SETUP_BODY = 4096;
-
-/**
- * Needs, in order: no Access settings yet, an Access-signed sign-in (checked against its team's keys), a
- * setup password on the Worker, under MAX_SETUP_FAILURES wrong ones this hour, and the right one.
- */
-export async function claimSetup(c: Ctx): Promise<Response> {
-  const env = c.env;
-  const url = new URL(c.req.url);
-  // The password is the real guard, but only this page's form should post here. Its own Origin is "null"
-  // (no-referrer), so only a real other origin counts against it.
-  const site = c.req.header('sec-fetch-site');
-  const origin = c.req.header('origin');
-  if ((site && site !== 'same-origin' && site !== 'none') || (origin && origin !== 'null' && origin !== url.origin)) {
-    return page(403, 'That didn’t come from this Lumen', '<p>Open this Lumen’s own address and try again.</p>');
-  }
-  if (Number(c.req.header('content-length') ?? 0) > MAX_SETUP_BODY) return page(413, 'That’s too much', '<p>Go back and try again.</p>');
-
-  let config: AccessConfig | null;
-  try {
-    config = await accessConfig(env);
-  } catch (err) {
-    const refused = settingsUnreadable(err);
-    if (refused.status === 429) return refuse(c, refused);
-    return page(503, 'Lumen can’t read its settings just now', '<p>Its database didn’t answer. Go back and try again in a moment.</p>');
-  }
-  // Already set up: the gate decides who gets in.
-  if (config) return new Response(null, { status: 303, headers: { Location: '/', 'Cache-Control': 'no-store' } });
-
-  const token = readAccessToken(c.req.raw);
-  const hint = unverifiedSetupHint(token);
-  if (!token || !hint.team || !hint.aud.length || setupPasswordState(env) !== 'ok') return setupPage(c, 403, hint);
-
-  let email: string | null = null;
-  try {
-    const payload = await verifyAccessJwt(token, hint.team, hint.aud);
-    email = typeof payload.email === 'string' && isPlainEmail(payload.email) ? payload.email : null;
-  } catch (err) {
-    console.warn('Setup sign-in rejected:', (err as Error).message);
-    return setupPage(c, 401, hint, 'Your sign-in couldn’t be verified. Reload the page to sign in again.');
-  }
-  if (!email) return setupPage(c, 403, hint, 'Sign in with an email address to finish setup.');
-
-  let password = '';
-  try {
-    const form = await c.req.parseBody();
-    password = typeof form.password === 'string' ? form.password : '';
-  } catch {
-    password = '';
-  }
-  // Counted before checking, so parallel guesses can't all slip under the limit; after the sign-in
-  // checks and per team, so strangers can't use up the owner's attempts.
-  if ((await reserveSetupAttempt(env.DB, hint.team)) > MAX_SETUP_FAILURES) {
-    return setupPage(c, 429, hint, 'Too many wrong setup passwords. Try again in an hour.');
-  }
-  if (!(await setupPasswordMatches(password, env.SETUP_PASSWORD!))) {
-    return setupPage(c, 403, hint, 'That isn’t the setup password.');
-  }
-
-  // Only the first claim counts (another one may have landed meanwhile); either way the app is next.
-  if (await saveClaim(env.DB, { team: hint.team, aud: hint.aud, email })) console.log('Lumen was set up from its setup page.');
-  return new Response(null, { status: 303, headers: { Location: '/', 'Cache-Control': 'no-store' } });
 }
 
 export type { Env };

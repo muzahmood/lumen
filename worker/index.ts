@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { type AppEnv, type Env } from './env';
 import { ensureSchema } from './schema';
-import { authenticate, claimSetup, foreignAction, fromAnotherSite, insecureTransport, refuse, secureResponse, serveAsset, SETUP_PATH } from './gate';
+import { authenticate, foreignAction, fromAnotherSite, insecureTransport, refuse, secureResponse, serveAsset } from './gate';
 import { api, handleError } from './api/context';
 import './api/bootstrap';
 import { purgeTrash, TRASH_RETENTION_MS } from './api/notes';
@@ -21,7 +21,6 @@ app.onError((err, c) => secureResponse(handleError(err, c)));
 app.use('*', async (c, next) => {
   const insecure = insecureTransport(c);
   if (insecure) return secureResponse(insecure);
-  if (c.req.method === 'POST' && new URL(c.req.url).pathname === SETUP_PATH) return secureResponse(await claimSetup(c));
   if (fromAnotherSite(c)) {
     return secureResponse(c.json({ error: 'forbidden', message: 'Requests from other sites aren’t allowed.' }, 403));
   }

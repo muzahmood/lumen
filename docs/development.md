@@ -43,7 +43,7 @@ Maths (KaTeX) and code colouring (highlight.js) are most of what showing a note 
 worker/            Cloudflare Worker (Access check + API)
   index.ts         the Worker: the gate, the API at /api, the app's own files, the nightly clean-up
   gate.ts          the Access check every request passes, security headers, setup page
-  setup.ts         which Access app to trust: the variables, or what the setup page recorded
+  setup.ts         which Access app to trust: the variables, or the one guarding its address when the owner first signed in
   auth.ts          Cloudflare Access token (JWT) verification
   api/             the API's routes, a file for each part: notes, folders, files, drawings,
                    backups, settings, the keyring (context.ts: what they all share)

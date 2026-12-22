@@ -46,21 +46,6 @@ describe('Cloudflare Access check', () => {
     }
   });
 
-  it('echoes nothing unsafe from an unverified token on the setup page', async () => {
-    const setup = { ACCESS_AUD: '', SETUP_PASSWORD: 'correct horse battery staple' };
-    const token = await accessToken({ iss: 'https://<script>alert(1)</script>.cloudflareaccess.com', aud: ['<img src=x>', 'b'.repeat(64)] });
-    const page = await withEnv(setup, `${PUBLIC}/`, { headers: { 'cf-access-jwt-assertion': token } });
-    expect(page.body).not.toContain('<script>alert');
-    expect(page.body).not.toContain('<img src=x>');
-    // The signed-in account is named as the one the claim lets in.
-    const ok = await withEnv(setup, `${PUBLIC}/`, { headers: { 'cf-access-jwt-assertion': await accessToken() } });
-    expect(ok.body).toContain(OWNER);
-    const sneaky = await accessToken({ email: '"><img src=x>@example.com' });
-    const page2 = await withEnv(setup, `${PUBLIC}/`, { headers: { 'cf-access-jwt-assertion': sneaky } });
-    expect(page2.body).toContain('<form');
-    expect(page2.body).not.toContain('<img src=x>');
-  });
-
   it('accepts a valid token from the header or the CF_Authorization cookie', async () => {
     const token = await accessToken();
     const viaHeader = await get('/me', withToken(token));
@@ -138,14 +123,6 @@ describe('when its settings can’t be read', () => {
     expect(shell.headers.get('content-type')).toContain('text/html');
     expect(shell.body).toContain('midnight UTC');
     expect(Number(shell.headers.get('retry-after'))).toBeGreaterThan(0);
-    const form = await withEnv({ ...fresh, SETUP_PASSWORD: 'correct horse battery staple', DB: readFails(QUOTA) }, `${PUBLIC}/__setup`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded', origin: PUBLIC },
-      body: 'password=x',
-      redirect: 'manual',
-    });
-    expect(form.status).toBe(429);
-    expect(form.body).toContain('midnight UTC');
   });
 
   it('still calls any other failure a passing one, to try again in a moment', async () => {

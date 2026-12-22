@@ -1,4 +1,0 @@
-# The Deploy to Cloudflare screen asks for this. Choose a password of 12 or more characters (a few random
-# words work well): you type it once, on your new Lumen's first page, to show it's yours. Not needed for
-# local development (npm run dev).
-SETUP_PASSWORD=

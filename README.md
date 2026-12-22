@@ -12,9 +12,9 @@ Everyone runs their own copy, in their own Cloudflare account: there's no shared
 
 **Your own Lumen in about ten minutes, free:**
 
-1. Click **Deploy to Cloudflare** above. Sign in to Cloudflare and GitHub, and choose a **setup password** when it asks (12 or more characters; a few random words work well).
-2. Open the address it gives you. The page there says how to put Cloudflare Access in front of it: a few clicks (the first time, Cloudflare also has you pick a Zero Trust team name). Access can take a minute to switch on, so if a reload doesn't ask you to sign in yet, give it a moment.
-3. Sign in, type your setup password, then choose the passphrase that encrypts your notes and save your recovery key. Your Lumen opens.
+1. Click **Deploy to Cloudflare** above, sign in to Cloudflare and GitHub, and deploy. The names it suggests are fine.
+2. When the build has finished, open the address it gives you (if Cloudflare still shows the address as off, reload Cloudflare's page). Lumen's page there links to the one form to fill in: it turns on Cloudflare Access, the sign-in that lets in only you. Change its scope to **All traffic**: Cloudflare picks **Previews only** for you, which doesn't protect your Lumen. If you've never used Access, Cloudflare first has you set up Zero Trust: a team name and the Free plan.
+3. Wait a minute, reload and sign in. Choose the passphrase that encrypts your notes, and save your recovery key. Your Lumen opens.
 
 **Keep that recovery key somewhere safe.** If you lose both it and the passphrase, nobody can recover your notes, this project included.
 

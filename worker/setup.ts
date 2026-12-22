@@ -1,11 +1,11 @@
 /**
  * Which Cloudflare Access application this Lumen trusts: valid ACCESS_TEAM_DOMAIN and ACCESS_AUD variables
- * win without reading the database; otherwise what the owner claimed on the setup page (gate.ts).
- * A new Lumen is reachable before Access is in front of it, and anyone can get a validly signed token from
- * a Zero Trust team of their own, so a claim also needs SETUP_PASSWORD, a secret only the deployer knows.
+ * win without reading the database; otherwise what was recorded when the owner first signed in (claim).
+ * Anyone can get a validly signed token from a Zero Trust team of their own, and a new Lumen is reachable
+ * before Access is in front of it. So the token isn't asked which application to trust: Cloudflare is (guardingTeam).
  */
 import type { Env } from './env';
-import { isAudTag, normalizeTeamDomain, parseList } from './auth';
+import { audiencesOf, isAudTag, isPlainEmail, normalizeTeamDomain, parseList, verifyAccessJwt } from './auth';
 import { ensureSchema } from './schema';
 
 export interface AccessConfig {
@@ -22,13 +22,10 @@ interface Claimed {
 }
 
 const CONFIG_KEY = 'access_config';
-const FAILURES_KEY = 'setup_failures';
 /** A claimed setting is read again this often, so starting setup over takes effect within a minute. */
 const CACHE_MS = 60_000;
-/** Shorter setup passwords are refused: the form is reachable by anyone until it's used. */
-export const MIN_SETUP_PASSWORD = 12;
-export const MAX_SETUP_FAILURES = 10;
-export const SETUP_FAILURE_WINDOW_MS = 60 * 60 * 1000;
+/** Access applications trusted at once: one for each address, and the ones they replaced. */
+const MAX_AUDIENCES = 5;
 
 let cache: { at: number; value: Claimed } | null = null;
 
@@ -74,65 +71,72 @@ async function readClaimed(db: D1Database): Promise<Claimed | null> {
   }
 }
 
+/** The variables' answer, which wins; null unless both required ones are set. */
+function fromVariables(env: Env): { team: string; audiences: string[] } | null {
+  const team = normalizeTeamDomain(env.ACCESS_TEAM_DOMAIN);
+  const audiences = parseList(env.ACCESS_AUD);
+  return team && audiences.length ? { team, audiences } : null;
+}
+
 /** Throws only if the database is needed and can't be read, which the gate turns into "try again". */
 export async function accessConfig(env: Env): Promise<AccessConfig | null> {
   const allowedVar = lower(parseList(env.ACCESS_ALLOWED_EMAILS));
-  const team = normalizeTeamDomain(env.ACCESS_TEAM_DOMAIN);
-  const audiences = parseList(env.ACCESS_AUD);
-  if (team && audiences.length) return { team, audiences, allowed: allowedVar };
+  const vars = fromVariables(env);
+  if (vars) return { ...vars, allowed: allowedVar };
   const claimed = await readClaimed(env.DB);
   if (!claimed) return null;
   return { team: claimed.team, audiences: claimed.aud, allowed: allowedVar.length ? allowedVar : claimed.emails };
 }
 
-/** Records the owner's claim. False if someone else's got there first (only the first one counts). */
-export async function saveClaim(db: D1Database, claim: { team: string; aud: string[]; email: string }): Promise<boolean> {
-  const value: Claimed = { team: claim.team, aud: claim.aud, emails: [claim.email.toLowerCase()] };
-  const res = await db
-    .prepare(`INSERT INTO kb_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`)
-    .bind(CONFIG_KEY, JSON.stringify(value))
-    .run();
-  forgetAccessConfig();
-  if (!res.meta.changes) return false;
-  // Every team's count, and the one count older versions kept for all.
-  await db.prepare(`DELETE FROM kb_meta WHERE key = ?1 OR key LIKE ?1 || ':%'`).bind(FAILURES_KEY).run();
-  return true;
+/** Where Cloudflare says, to anyone, whether Access guards an address and whose it is. Lumen has nothing there itself. */
+const GUARD_PATH = '/.well-known/cloudflare-access-protected-resource/';
+
+/**
+ * The Zero Trust team whose Access guards this address, from Cloudflare itself; null if none does. Only the
+ * owner's account can put Access in front of its own Worker, so that team is the owner's.
+ * The request must go in by the front door, which takes global_fetch_strictly_public (wrangler.jsonc).
+ */
+async function guardingTeam(url: string): Promise<string | null> {
+  try {
+    const res = await fetch(new URL(GUARD_PATH, url), { redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+    const about = (await res.json()) as { protected?: unknown; team_domain?: unknown };
+    return about.protected === true && typeof about.team_domain === 'string' ? normalizeTeamDomain(about.team_domain) : null;
+  } catch (err) {
+    console.warn('No answer about who guards this address:', (err as Error).message);
+    return null;
+  }
 }
 
 /**
- * Counts an attempt before it's checked, in one statement, so attempts sent at once can't all see the
- * old count and get through. A right password then clears the count (saveClaim). Counted per Access
- * team: anyone can sign in through a team of their own, and their guesses mustn't lock out the owner.
+ * The first account Access lets in to a new Lumen becomes its owner. For the owner, it also takes on an
+ * application that is new since: Access turned off and on again, or guarding a second address.
+ * Someone else gets the owner's settings back, for the gate to refuse them by. Null if the sign-in isn't
+ * one through the application guarding this address. Throws only if the database can't be used.
  */
-export async function reserveSetupAttempt(db: D1Database, team: string): Promise<number> {
-  const now = Date.now();
-  const row = await db
-    .prepare(
-      `INSERT INTO kb_meta (key, value) VALUES (?1, ?2)
-       ON CONFLICT(key) DO UPDATE SET value = CASE
-         WHEN json_valid(value) AND ?3 - COALESCE(json_extract(value, '$.since'), 0) < ?4
-           THEN json_set(value, '$.count', COALESCE(json_extract(value, '$.count'), 0) + 1)
-         ELSE ?2
-       END
-       RETURNING json_extract(value, '$.count') AS count`,
-    )
-    .bind(`${FAILURES_KEY}:${team}`, JSON.stringify({ count: 1, since: now }), now, SETUP_FAILURE_WINDOW_MS)
-    .first<{ count: number }>();
-  return Number(row?.count ?? 1);
-}
-
-export function setupPasswordState(env: Env): 'ok' | 'missing' | 'short' {
-  const p = env.SETUP_PASSWORD ?? '';
-  if (!p.trim()) return 'missing';
-  return p.length < MIN_SETUP_PASSWORD ? 'short' : 'ok';
-}
-
-/** Compares in constant time (by their SHA-256 digests, so the lengths don't show either). */
-export async function setupPasswordMatches(given: string, expected: string): Promise<boolean> {
-  const enc = new TextEncoder();
-  const [a, b] = await Promise.all([
-    crypto.subtle.digest('SHA-256', enc.encode(given)),
-    crypto.subtle.digest('SHA-256', enc.encode(expected)),
-  ]);
-  return crypto.subtle.timingSafeEqual(a, b);
+export async function claim(env: Env, url: string, token: string): Promise<AccessConfig | null> {
+  if (fromVariables(env)) return null;
+  const team = await guardingTeam(url);
+  if (!team) return null;
+  let email: string;
+  let aud: string[];
+  try {
+    const payload = await verifyAccessJwt(token, team, null);
+    // A service token has no email, and can't own a Lumen.
+    if (typeof payload.email !== 'string' || !isPlainEmail(payload.email)) return null;
+    email = payload.email.toLowerCase();
+    aud = audiencesOf(payload).filter(isAudTag);
+  } catch (err) {
+    console.warn('Setup sign-in rejected:', (err as Error).message);
+    return null;
+  }
+  const before = await readClaimed(env.DB);
+  if (!aud.length || (before && before.team !== team)) return null;
+  if (before && !before.emails.includes(email)) return { team, audiences: aud, allowed: before.emails };
+  const value: Claimed = { team, aud: [...new Set([...(before?.aud ?? []), ...aud])].slice(-MAX_AUDIENCES), emails: [email] };
+  // Only the first claim counts: one that lands meanwhile stays.
+  await env.DB.prepare(before ? `UPDATE kb_meta SET value = ?2 WHERE key = ?1` : `INSERT INTO kb_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING`)
+    .bind(CONFIG_KEY, JSON.stringify(value))
+    .run();
+  forgetAccessConfig();
+  return accessConfig(env);
 }
