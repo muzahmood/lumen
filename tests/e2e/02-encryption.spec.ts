@@ -19,8 +19,10 @@ import {
   openApp,
   openEncrypted,
   openSettings,
+  preview,
   rawNote,
   saveSecrets,
+  setMode,
   sidebar,
   toasts,
   unlock,
@@ -172,6 +174,46 @@ test('Lock automatically: the device locks itself after the chosen time without 
   await expect(auto).toHaveValue('15');
   await auto.selectOption({ label: 'Never' });
   await page.getByRole('button', { name: 'Close settings' }).click();
+});
+
+test('files and pictures opened in tabs of their own close as Lumen locks', async ({ page, context }) => {
+  const { passphrase } = await openEncrypted(page);
+  await createNote(page, 'Payslips', 'For the accountant');
+  await focusEnd(page);
+  for (const file of [
+    { name: 'payslip.png', mimeType: 'image/png', buffer: PNG },
+    { name: 'net-pay.txt', mimeType: 'text/plain', buffer: Buffer.from('Net pay 1234') },
+  ]) {
+    const choosing = page.waitForEvent('filechooser');
+    await page.getByRole('toolbar', { name: 'Formatting' }).getByRole('button', { name: 'Image' }).click();
+    await (await choosing).setFiles(file);
+    await expectSaved(page);
+  }
+  await setMode(page, 'Read');
+  const opened = async (click: () => Promise<void>) => {
+    const opening = context.waitForEvent('page');
+    await click();
+    const tab = await opening;
+    await tab.waitForURL(/^blob:/);
+    return tab;
+  };
+  const file = await opened(() => preview(page).getByRole('link', { name: /net-pay/ }).click());
+  await expect(file.locator('body')).toContainText('Net pay 1234');
+  await page.bringToFront();
+  // One pixel: too small for Firefox to click.
+  await preview(page).getByRole('img', { name: 'payslip' }).dispatchEvent('click');
+  const picture = await opened(() => page.getByRole('button', { name: 'Open original' }).click());
+  await page.bringToFront();
+  await page.keyboard.press('Escape');
+
+  // Locked from another Lumen tab: the one that opened them hears of it.
+  const tab = await context.newPage();
+  expect(await openApp(tab)).toBe('ready');
+  await openSettings(tab, 'Security');
+  await tab.getByRole('button', { name: 'Lock now' }).click();
+  await expect.poll(() => [file.isClosed(), picture.isClosed()]).toEqual([true, true]);
+  await expect(page.getByRole('heading', { name: 'Unlock your notes' })).toBeVisible({ timeout: 15_000 });
+  await unlock(page, passphrase);
 });
 
 test('locking one tab locks the others, unlocking one opens them, and signing out clears this browser', async ({ page, context }) => {

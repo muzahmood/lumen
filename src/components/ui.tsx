@@ -17,6 +17,7 @@ import { createPortal } from 'react-dom';
 import { useBackLayer } from '../lib/backLayers';
 import { Check, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, Info, Minus, Plus, ScanSearch, X } from 'lucide-react';
 import { SAFE_TO_OPEN } from '../lib/assets';
+import { openFileTab } from '../lib/utils';
 import { useSettings, type Settings } from '../lib/settings';
 import { dismissToast, holdToasts, useApp } from '../lib/store';
 
@@ -1046,11 +1047,16 @@ export function Lightbox() {
           <Plus size={18} />
         </IconButton>
         <span className="spacer" />
-        {openable && (
-          <a className="btn btn-ghost btn-sm" href={lightbox.src} target="_blank" rel="noopener noreferrer">
-            Open original
-          </a>
-        )}
+        {openable &&
+          (src.startsWith('blob:') ? (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => openFileTab(src)}>
+              Open original
+            </button>
+          ) : (
+            <a className="btn btn-ghost btn-sm" href={src} target="_blank" rel="noopener noreferrer">
+              Open original
+            </a>
+          ))}
         <IconButton label="Close" onClick={close} shortcut="Esc">
           <X size={20} />
         </IconButton>

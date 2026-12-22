@@ -204,6 +204,25 @@ export function downloadBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+/** Tabs showing a decrypted file, which would go on showing it after Lumen locks. */
+const fileTabs = new Set<Window>();
+
+/** From a click: a tab cut off from Lumen, but closed along with the device's key (vault.ts). */
+export function openFileTab(url = 'about:blank'): Window | null {
+  const tab = window.open(url, '_blank');
+  if (tab) {
+    tab.opener = null;
+    fileTabs.add(tab);
+  }
+  return tab;
+}
+
+// shortcut: a tab opened before this page last reloaded isn't known here and stays open (the README says so); track them in the service worker if that matters.
+export function closeFileTabs() {
+  fileTabs.forEach((tab) => tab.close());
+  fileTabs.clear();
+}
+
 export function isMac(): boolean {
   return typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 }

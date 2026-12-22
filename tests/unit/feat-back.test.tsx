@@ -204,6 +204,15 @@ describe('Lumen’s pages', () => {
     expect(location.search).toBe('?folder=f9');
   });
 
+  it('keeps a tag’s name out of the browser’s storage too: a reload shows all notes', async () => {
+    await load('/');
+    store.setFilter({ kind: 'folder', id: 'f2' });
+    expect(sessionStorage.getItem('kb.filter')).toContain('f2');
+    store.setFilter({ kind: 'tag', tag: 'divorce' });
+    expect(app().filter).toEqual({ kind: 'tag', tag: 'divorce' });
+    expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain('divorce');
+  });
+
   it('a renamed tag or deleted folder corrects the step it was on, without adding one', async () => {
     store.setFilter({ kind: 'tag', tag: 'old' });
     const steps = history.length;

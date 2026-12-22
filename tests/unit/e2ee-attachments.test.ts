@@ -259,6 +259,15 @@ describe('showing attachments on the device (assets.ts)', () => {
     expect(downloads).toEqual([]);
   });
 
+  it('closes the tab again once the device’s key goes, as on locking or signing out', async () => {
+    await upload('pdfa000002', '%PDF-1.7', 'payslip.pdf', 'application/pdf');
+    assets.openAsset('/api/files/pdfa000002/payslip.pdf');
+    await vi.waitFor(() => expect(opened[0]?.location.href).toMatch(/^blob:/));
+    expect(opened[0].closed).toBe(false);
+    await (await import('../../src/lib/vault')).forgetDeviceKey();
+    expect(opened[0].closed).toBe(true);
+  });
+
   it('downloads, never opens as a page, a decrypted file that could run script, whatever its name says', async () => {
     await upload('htmla00001', '<script>steal()</script>', 'innocent.png', 'text/html');
     await upload('svga000001', '<svg onload="steal()"/>', 'logo.svg', 'image/svg+xml');

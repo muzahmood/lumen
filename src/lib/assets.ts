@@ -14,6 +14,7 @@
 import { api, ApiError, currentCodec, NetworkError } from './api';
 import { OPENS_IN_TAB } from '../../shared/media';
 import { toast, useApp } from './store';
+import { openFileTab } from './utils';
 
 const FILE = /^\/api\/files\/([A-Za-z0-9_-]{6,64})(?=[/?#]|$)/;
 const DRAWING = /^\/api\/drawings\/([A-Za-z0-9_-]{6,64})\.svg(?=[?#]|$)/;
@@ -292,8 +293,7 @@ export function openAsset(href: string) {
     /* keep it */
   }
   // The tab opens now, while the click still counts as one; it's pointed at the file once decrypted.
-  const tab = OPENS_IN_TAB.test(path) ? window.open('about:blank', '_blank') : null;
-  if (tab) tab.opener = null;
+  const tab = OPENS_IN_TAB.test(path) ? openFileTab() : null;
   load(ref).then(
     (entry) => {
       if (SAFE_TO_OPEN.test(entry.mime) && tab) {

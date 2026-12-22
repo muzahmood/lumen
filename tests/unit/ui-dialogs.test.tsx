@@ -424,9 +424,16 @@ describe('the lightbox', () => {
     await mount(<Lightbox />);
     await act(async () => useApp.setState({ lightbox: { kind: 'image', src: 'blob:http://localhost/photo-png', alt: 'photo' } }));
     await settle();
-    expect(queryByName('Open original', 'a')).not.toBeNull();
+    // Through Lumen, not a plain link, so the tab closes as Lumen locks.
+    const tab = { opener: 'lumen' as unknown };
+    const open = vi.fn(() => tab);
+    vi.stubGlobal('open', open);
+    await click(byName('Open original', 'button'));
+    expect(open).toHaveBeenCalledWith('blob:http://localhost/photo-png', '_blank');
+    expect(tab.opener).toBeNull();
     await act(async () => useApp.setState({ lightbox: { kind: 'image', src: 'blob:http://localhost/drawing-svg', alt: 'drawing' } }));
     await settle();
+    expect(queryByName('Open original', 'button')).toBeNull();
     expect(queryByName('Open original', 'a')).toBeNull();
   });
 });

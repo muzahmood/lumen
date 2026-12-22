@@ -94,7 +94,6 @@ interface AppState {
   settingsSection: string | null;
 }
 
-/** vault.ts forgets it on locking: a tag name says something. */
 function storedFilter(): ListFilter {
   try {
     const raw = sessionStorage.getItem('kb.filter');
@@ -106,9 +105,10 @@ function storedFilter(): ListFilter {
   return { kind: 'all' };
 }
 
+/** Never a tag's name, which says something and would be kept readable: a reload then shows all notes. */
 function rememberFilter(filter: ListFilter) {
   try {
-    sessionStorage.setItem('kb.filter', JSON.stringify(filter));
+    sessionStorage.setItem('kb.filter', JSON.stringify(filter.kind === 'tag' ? { kind: 'all' } : filter));
   } catch {
     /* ignore */
   }

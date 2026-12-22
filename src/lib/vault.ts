@@ -26,7 +26,7 @@ import { createCodec } from './e2ee';
 import { CAPTURE_KEYS, sealCapture } from './capture';
 import { isLocalSealed, isLockSealed, localKey, LOCK_SEALED, seal, sealKeptText, setLocalKeys, writeLocalText } from './localText';
 import { holdRemoteImages, useSettings } from './settings';
-import { keepStorage } from './utils';
+import { closeFileTabs, keepStorage } from './utils';
 import type { Keyring, KeyringData, Passkey } from './types';
 
 /** 'off': the server has no keyring yet, so the library is set up (a passphrase and recovery key) before anything else. */
@@ -105,6 +105,7 @@ const storeKey = async (key: CryptoKey, older: CryptoKey[]) => {
   await idbRun('readwrite', (s) => s.put({ older }, 'older'));
 };
 const dropStoredKey = async () => {
+  closeFileTabs();
   await idbRun('readwrite', (s) => s.delete('master')).catch(() => undefined);
   await idbRun('readwrite', (s) => s.delete('older')).catch(() => undefined);
 };
@@ -135,6 +136,7 @@ async function sealWith(key: CryptoKey, older: CryptoKey[]) {
 
 /** Used when signing out. */
 export function forgetDeviceKey(): Promise<void> {
+  closeFileTabs();
   masterKey = null;
   setCodec(null);
   setLocalKeys([]);
@@ -367,7 +369,7 @@ async function openLocalText(keys: CryptoKey[]) {
   sealKeptText(localTextKeys().filter((k) => k !== CAPTURE_KEYS[0]));
 }
 
-/** The note list's tag filter is kept for the tab's session, readable: a tag name says something. */
+/** The note list's filter: version 2.0.0 and earlier kept a tag's name in it, readable. */
 function forgetSessionText() {
   try {
     sessionStorage.removeItem('kb.filter');
