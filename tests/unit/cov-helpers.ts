@@ -216,8 +216,8 @@ async function sealAnswer(key: CryptoKey, value: any, noteId?: string): Promise<
 
 /**
  * A stand-in server, installed as fetch: notes in `rows` (list, get, batch, create, patch, trash,
- * restore, delete, empty the trash) refused and remembered as the Worker does (a stale save or a taken
- * id: 409; `?ifVersion=`), anything else from `on(...)`,
+ * restore, delete, empty the trash) refused and remembered as the Worker does (a stale save, a taken
+ * id or deleting a note that isn't in the trash: 409; `?ifVersion=`), anything else from `on(...)`,
  * which tests add (checked first, newest first).
  *
  * With `key` set (the key the test unlocked the app with), it reads what the app encrypts: notes,
@@ -283,6 +283,7 @@ export function standInServer() {
     }
     if (one && req.method === 'DELETE') {
       const ifVersion = req.query.get('ifVersion');
+      if (ifVersion === null && rows.has(one[1]) && !rows.get(one[1])!.deleted_at) return json(409, { error: 'not_in_trash', message: 'Not in the trash.' });
       const deleted = rows.has(one[1]) && (ifVersion === null || Number(ifVersion) === rows.get(one[1])!.version);
       if (deleted) rows.delete(one[1]);
       return json(200, { ok: true, deleted });

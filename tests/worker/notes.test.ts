@@ -236,10 +236,21 @@ describe('trash', () => {
   it('deletes forever, with history', async () => {
     const note = await newNote();
     await save(note.id, cipher());
+    await post(`/notes/${note.id}/trash`);
     expect((await del(`/notes/${note.id}`)).status).toBe(200);
     expect((await get(`/notes/${note.id}`)).status).toBe(404);
     const left = await env.DB.prepare('SELECT COUNT(*) AS n FROM note_versions WHERE note_id = ?').bind(note.id).first<{ n: number }>();
     expect(left?.n).toBe(0);
+  });
+
+  it('won’t delete forever a note another device has restored', async () => {
+    const note = await newNote();
+    await save(note.id, cipher());
+    await post(`/notes/${note.id}/trash`);
+    await post(`/notes/${note.id}/restore`);
+    expect(await del(`/notes/${note.id}`)).toMatchObject({ status: 409, body: { error: 'not_in_trash' } });
+    expect((await get(`/notes/${note.id}`)).body.deleted_at).toBeNull();
+    expect((await get(`/notes/${note.id}/versions`)).body.versions).toHaveLength(1);
   });
 
   it('deletes an empty note only if no other device has saved into it since', async () => {

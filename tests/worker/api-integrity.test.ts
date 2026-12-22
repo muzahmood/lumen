@@ -300,6 +300,7 @@ describe('history', () => {
     await save(a.id, cipher());
     const b = await newNote();
     await save(b.id, cipher());
+    await post(`/notes/${b.id}/trash`);
     await del(`/notes/${b.id}`);
     expect(await history(a.id)).toEqual([a1]);
     expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM note_versions').first('n')).toBe(1);

@@ -95,6 +95,7 @@ describe('a database made by the first version', () => {
     expect((await post('/trash/empty')).body.deleted).toBe(1);
     expect((await patch('/notes/oldnote1', { content: 'Fog horn drill on Tuesdays', baseVersion: 3 })).body.error).toBe('encryption_required');
     expect((await patch('/notes/oldnote1', { pinned: false })).body.pinned).toBe(false);
+    await post('/notes/oldnote1/trash');
     expect((await del('/notes/oldnote1')).body).toEqual({ ok: true, deleted: true });
   });
 

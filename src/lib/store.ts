@@ -1067,6 +1067,7 @@ export async function deleteNotesForever(chosen: string[]): Promise<boolean> {
   });
   await forgetEdits(deleted);
   deleted.forEach(removeMeta);
+  if (failure instanceof ApiError && failure.code === 'not_in_trash') void loadAll(true);
   if (deleted.includes(get().noteId ?? '')) goBack();
   const counted = (k: number) => `${k} ${k === 1 ? 'note' : 'notes'}`;
   if (failure && deleted.length) toast(`Deleted ${counted(deleted.length)} forever; ${counted(ids.length - deleted.length)} couldn’t be: ${errorMessage(failure)}`, { kind: 'error' });
@@ -1201,6 +1202,7 @@ export async function deleteNoteForever(id: string) {
     toast('Note deleted forever', { kind: 'success', ...offer });
   } catch (err) {
     toastError(err);
+    if (err instanceof ApiError && err.code === 'not_in_trash') void loadAll(true);
   }
 }
 

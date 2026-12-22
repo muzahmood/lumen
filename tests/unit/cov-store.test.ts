@@ -347,6 +347,22 @@ describe('the trash', () => {
     expect(toasts().map((t) => t.message)).toContain('Can’t reach the server. Check your connection.');
   });
 
+  it.each([
+    ['one note', () => store.deleteNoteForever('n1')],
+    ['several', () => store.deleteNotesForever(['n1', 'n2'])],
+  ])('deleting %s forever keeps a note another device has restored, and shows it again', async (_, run) => {
+    seed('n1', { deleted_at: NOW });
+    seed('n2', { deleted_at: NOW });
+    server.rows.get('n1')!.deleted_at = null; // restored on the phone; this list hasn't heard
+    const done = run();
+    await answer(true);
+    await done;
+    await settle();
+    expect(server.rows.has('n1')).toBe(true);
+    expect(toasts().map((t) => t.message).join()).toContain('Not in the trash.');
+    expect(store.useApp.getState().notes.n1?.deleted_at).toBeNull();
+  });
+
   it('offline, a note list from the service worker’s copy loses no note known here and takes none back a version', async () => {
     seed('a1', { version: 3, title: 'Newer here' });
     seed('b1', { version: 1 });

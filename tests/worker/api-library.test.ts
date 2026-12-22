@@ -178,6 +178,7 @@ describe('the notes a device fetches for its own copy', () => {
     const trashed = await newNote({ content: binned });
     await post(`/notes/${trashed.id}/trash`);
     const gone = await newNote();
+    await post(`/notes/${gone.id}/trash`);
     await del(`/notes/${gone.id}`);
     const { notes } = (await post('/notes/batch', { ids: [trashed.id, gone.id] })).body;
     expect(notes).toHaveLength(1);

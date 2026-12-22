@@ -319,7 +319,10 @@ api.post('/notes/:id/restore', async (c) => {
   return c.json(toMeta(row));
 });
 
-/** `?ifVersion=` deletes only at that version: older app versions' empty-note clean-up can't delete text another device saved since. */
+/**
+ * Only a note in the trash: the device asking may not know yet that another one restored it. `?ifVersion=` deletes
+ * only at that version instead: older app versions' empty-note clean-up can't delete text another device saved since.
+ */
 api.delete('/notes/:id', async (c) => {
   const id = idParam(c);
   const db = c.env.DB;
@@ -327,9 +330,15 @@ api.delete('/notes/:id', async (c) => {
   const expected = ifVersion === undefined ? null : Number(ifVersion);
   assert(expected === null || Number.isInteger(expected), 400, 'bad_version', 'Invalid version.');
   const [deleted] = await db.batch([
-    db.prepare(`DELETE FROM notes WHERE id = ?1 AND (?2 IS NULL OR version = ?2) RETURNING id`).bind(id, expected),
+    db
+      .prepare(`DELETE FROM notes WHERE id = ?1 AND CASE WHEN ?2 IS NULL THEN deleted_at IS NOT NULL ELSE version = ?2 END RETURNING id`)
+      .bind(id, expected),
     db.prepare('DELETE FROM note_versions WHERE note_id = ?1 AND NOT EXISTS (SELECT 1 FROM notes WHERE id = ?1)').bind(id),
   ]);
+  if (!deleted.results.length && expected === null) {
+    const kept = await db.prepare('SELECT 1 FROM notes WHERE id = ?').bind(id).first();
+    assert(!kept, 409, 'not_in_trash', 'That note isn’t in the trash any more, so it wasn’t deleted. It may have been restored on another device.');
+  }
   return c.json({ ok: true, deleted: deleted.results.length > 0 });
 });
 
