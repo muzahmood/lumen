@@ -34,23 +34,9 @@
   "d1_databases": [{ "binding": "DB" }],
   "kv_namespaces": [{ "binding": "FILES_KV" }],
 
-  // Optional upgrades, each an R2 bucket (R2 gives 10 GB free; it needs R2 enabled on
-  // your account first). Uncomment the ones you want; the next deploy creates them.
-  //  - FILES_BUCKET: new uploads go to R2 (larger uploads); existing KV files keep working.
-  //  - BACKUP_BUCKET: automatic weekly backups, kept off-database (the newest 8). The app
-  //    makes them, encrypted on your device when the library is; see Settings → Data.
-  // "r2_buckets": [
-  //   {
-  //     "binding": "FILES_BUCKET"
-  //   },
-  //   {
-  //     "binding": "BACKUP_BUCKET"
-  //   }
-  // ],
-
   // Security: the Worker verifies the Cloudflare Access sign-in on every request.
-  // Until both required settings are set it serves nothing but a setup page, which
-  // also shows the exact values to use once Access is turned on (see README).
+  // Until both required settings are set it serves nothing but a setup page, where
+  // the setup password (SETUP_PASSWORD) claims it for the account signed in (see README).
   //   ACCESS_TEAM_DOMAIN     required, e.g. "https://<your-team>.cloudflareaccess.com"
   //   ACCESS_AUD             required, the Access application's Audience (AUD) tag;
   //                          list several separated by commas (e.g. workers.dev + custom domain)
@@ -67,7 +53,13 @@
     "crons": ["17 3 * * *"]
   },
 
+  // Workers Logs: errors and what the Worker says about them. Not a line for every request, which would
+  // keep each address asked for (which note was opened when) beside where it was asked from.
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    }
   }
 }

@@ -1,6 +1,6 @@
 /**
- * The assisted setup (worker/setup.ts and the setup page in worker/gate.ts): a Lumen deployed from the
- * public repository has no Access variables, shows only the setup page, and is claimed there by the
+ * The setup claim (worker/setup.ts and the setup page in worker/gate.ts): a Lumen deployed without
+ * Access variables shows only the setup page, and is claimed there by the
  * first person who signs in through Access and types the setup password. These run the real Worker
  * with the Access variables taken away, as on a fresh deploy.
  */
@@ -14,7 +14,7 @@ import { accessToken, AUD, OWNER, PUBLIC, read, TEAM } from './helpers';
 
 const PASSWORD = 'correct horse battery staple';
 const OTHER = 'someone-else@example.com';
-/** As deployed from the public repository: no Access variables, and the setup password chosen then. */
+/** As first deployed: no Access variables, and the setup password chosen then. */
 const FRESH: Partial<Cloudflare.Env> = { ACCESS_TEAM_DOMAIN: '', ACCESS_AUD: '', ACCESS_ALLOWED_EMAILS: '', SETUP_PASSWORD: PASSWORD };
 
 async function visit(path: string, init: RequestInit = {}, overrides: Partial<Cloudflare.Env> = FRESH) {
@@ -47,21 +47,18 @@ async function stored() {
 
 beforeEach(async () => {
   await ensureSchema(env.DB);
-  await env.DB.prepare(`DELETE FROM kb_meta WHERE key IN ('access_config', 'setup_failures')`).run();
+  await env.DB.prepare(`DELETE FROM kb_meta WHERE key = 'access_config' OR key LIKE 'setup_failures%'`).run();
   forgetAccessConfig();
 });
 
 describe('the setup page', () => {
-  it('walks a new Lumen through turning on Access, Zero Trust included, before asking for anything', async () => {
+  it('says to turn on Access before asking for anything', async () => {
     const page = await visit('/');
     expect(page.status).toBe(503);
     expect(page.headers.get('cache-control')).toBe('no-store');
     expect(page.body).toContain('Finish setting up your Lumen');
     expect(page.body).toContain('isn’t connected to Cloudflare Access');
     expect(page.body).toContain('Protect this Worker behind Access');
-    expect(page.body).toContain('Zero Trust');
-    // Access takes a moment to apply; a reload too soon still shows this step.
-    expect(page.body).toContain('Access can take a minute to switch on');
     expect(page.body).not.toContain('<form');
     // The API stays closed and says so in JSON.
     const api = await visit('/api/bootstrap');
@@ -80,7 +77,7 @@ describe('the setup page', () => {
     expect(page.headers.get('content-security-policy')).toContain("default-src 'none'");
   });
 
-  it('without a usable setup password, says how to add one, or which values to set by hand', async () => {
+  it('without a usable setup password, says how to add one', async () => {
     for (const [SETUP_PASSWORD, says] of [
       ['', 'Add a setup password'],
       ['short-one', 'shorter than 12 characters'],
@@ -88,8 +85,6 @@ describe('the setup page', () => {
       const page = await visit('/', { headers: await signedIn() }, { ...FRESH, SETUP_PASSWORD });
       expect(page.body).not.toContain('<form');
       expect(page.body).toContain(says);
-      expect(page.body).toContain(TEAM);
-      expect(page.body).toContain(AUD);
     }
   });
 });
@@ -121,6 +116,35 @@ describe('claiming a new Lumen', () => {
     expect(locked.body).toContain('Too many wrong setup passwords');
     expect(await stored()).toBeNull();
     expect((await visit('/api/me', { headers: await signedIn() })).status).toBe(503);
+  });
+
+  it('counts guesses sent all at once, so they can’t get past the limit together', async () => {
+    const headers = await signedIn();
+    const guesses = await Promise.all(Array.from({ length: 3 * MAX_SETUP_FAILURES }, (_, i) => claim(`parallel guess ${i}`, headers)));
+    expect(guesses.filter((g) => g.status === 403)).toHaveLength(MAX_SETUP_FAILURES);
+    expect(guesses.filter((g) => g.status === 429)).toHaveLength(2 * MAX_SETUP_FAILURES);
+    // The right password, straight after: still refused for the hour.
+    expect((await claim(PASSWORD, headers)).status).toBe(429);
+    expect(await stored()).toBeNull();
+  });
+
+  it('counts only guesses from a verified sign-in, so others can’t use up the owner’s attempts', async () => {
+    for (let i = 0; i < 2 * MAX_SETUP_FAILURES; i++) {
+      await claim('guess without a real sign-in', { 'cf-access-jwt-assertion': 'not.a.token' });
+    }
+    const owner = await claim(PASSWORD, await signedIn());
+    expect(owner.status).toBe(303);
+    expect((await stored())?.emails).toEqual([OWNER]);
+  });
+
+  it('counts guesses per Access team, so a stranger signed in through a team of their own can’t lock out the owner', async () => {
+    const stranger = await signedIn({ iss: 'https://stranger-team.cloudflareaccess.com', email: OTHER });
+    for (let i = 0; i <= MAX_SETUP_FAILURES; i++) expect((await claim(`stranger guess ${i}`, stranger)).status).toBe(i < MAX_SETUP_FAILURES ? 403 : 429);
+    const owner = await claim(PASSWORD, await signedIn());
+    expect(owner.status).toBe(303);
+    expect((await stored())?.emails).toEqual([OWNER]);
+    // A right password clears every team's count.
+    expect((await env.DB.prepare(`SELECT COUNT(*) AS n FROM kb_meta WHERE key LIKE 'setup_failures%'`).first<{ n: number }>())?.n).toBe(0);
   });
 
   it('takes no sign-in it can’t verify: forged, from a team whose keys don’t match, or without an email', async () => {

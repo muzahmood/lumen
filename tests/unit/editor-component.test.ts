@@ -4,11 +4,11 @@
  * reports, the selection it reports for the word count, the README's keyboard shortcuts, and changes
  * made outside it (a task ticked in reading view, a restore) applied without disturbing the cursor.
  */
-import { act, createElement, createRef } from 'react';
+import { act, createElement, createRef, Fragment, useLayoutEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { EditorSelection } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Editor, type EditorHandle } from '../../src/components/Editor';
 import type { HostRef } from '../../src/lib/editorExtensions';
 import { wordCount } from '../../src/lib/utils';
@@ -33,7 +33,7 @@ async function mount(value: string) {
   document.body.appendChild(container);
   const root = createRoot(container);
   roots.push(root);
-  const host = { current: { noteTitles: () => [], templates: () => [] } } as unknown as HostRef;
+  const host = { current: { noteTitles: () => [], templates: () => [], noteExists: () => false } } as unknown as HostRef;
   const render = (v: string) =>
     act(async () => {
       root.render(
@@ -44,7 +44,6 @@ async function mount(value: string) {
           onChange: (text: string) => changes.push(text),
           host,
           spellcheck: false,
-          showImages: false,
           livePreview: false,
           onSelectionText: (text: string) => selections.push(text),
         }),
@@ -52,7 +51,7 @@ async function mount(value: string) {
     });
   await render(value);
   const view = () => ref.current!.view() as EditorView;
-  return { view, changes, selections, rerender: render, text: () => view().state.doc.toString(), unmount: () => act(async () => root.unmount()) };
+  return { view, handle: () => ref.current!, changes, selections, rerender: render, text: () => view().state.doc.toString(), unmount: () => act(async () => root.unmount()) };
 }
 
 const KEY_CODES: Record<string, number> = { Enter: 13, '0': 48, '1': 49, '2': 50, b: 66, i: 73, h: 72, k: 75 };
@@ -99,6 +98,36 @@ describe('the editor', () => {
     await e.rerender('- [x] one\n- [ ] two\nend');
     expect(e.text()).toBe('- [x] one\n- [ ] two\nend');
     expect(e.view().state.selection.main.head).toBe(22);
+  });
+
+  it('keeps a letter typed between a redraw and its effects (fast typing, a busy phone)', async () => {
+    const ref = createRef<EditorHandle>();
+    const type = (text: string) => ref.current!.view()!.dispatch({ changes: { from: ref.current!.view()!.state.doc.length, insert: text } });
+    const host = { current: { noteTitles: () => [], templates: () => [], noteExists: () => false } } as unknown as HostRef;
+    let saved = '';
+    function Note() {
+      const [text, setText] = useState('');
+      // Layout effects run once the page is redrawn, before the editor's own (passive) effects.
+      useLayoutEffect(() => {
+        if (text === 'a') type('b');
+      }, [text]);
+      return createElement(Fragment, null, createElement(Editor, { ref, docKey: 'n', value: text, onChange: (t: string) => ((saved = t), setText(t)), host, spellcheck: false, livePreview: false }));
+    }
+    const root = createRoot(document.body.appendChild(document.createElement('div')));
+    roots.push(root);
+    await act(async () => root.render(createElement(Note)));
+    await act(async () => type('a'));
+    expect(ref.current!.view()!.state.doc.toString()).toBe('ab');
+    expect(saved).toBe('ab');
+  });
+
+  it('takes a change made elsewhere as an edit when asked: reported, and a step to undo', async () => {
+    const e = await mount('one ![Uploading](x) two');
+    await act(async () => e.handle().replaceAll('one ![pic](y) two', true));
+    expect(e.text()).toBe('one ![pic](y) two');
+    expect(e.changes).toEqual(['one ![pic](y) two']);
+    await act(async () => e.handle().undo());
+    expect(e.text()).toBe('one ![Uploading](x) two');
   });
 
   it('reports the selected text for the word count, and nothing once it’s gone', async () => {
@@ -166,5 +195,38 @@ describe('keyboard shortcuts from the README', () => {
     await select();
     press(e.view(), 'k', { ctrl: true, shift: true });
     expect(e.text()).toBe('[word](https://)');
+  });
+});
+
+describe('code in the editor', () => {
+  it('is left alone by the spelling check and a phone’s autocorrect', async () => {
+    const e = await mount('Some prose\n\n```js\nconst fooBar = 1;\n```\n');
+    const line = [...e.view().dom.querySelectorAll<HTMLElement>('.cm-line')].find((l) => l.textContent === 'const fooBar = 1;')!;
+    expect(line.getAttribute('spellcheck')).toBe('false');
+    expect(line.getAttribute('autocorrect')).toBe('off');
+    const prose = [...e.view().dom.querySelectorAll<HTMLElement>('.cm-line')].find((l) => l.textContent === 'Some prose')!;
+    expect(prose.hasAttribute('spellcheck')).toBe(false);
+  });
+});
+
+describe('warming up', () => {
+  it('makes one editor unseen and takes it away after a frame; none once a note has had one', async () => {
+    // A fresh copy of the module, which hasn't made an editor yet (the tests above made theirs).
+    vi.resetModules();
+    const fresh = await import('../../src/components/Editor');
+    const editors = () => document.querySelectorAll('.cm-editor').length;
+    const before = editors();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      fresh.warmEditor();
+      expect(editors()).toBe(before + 1);
+      expect([...document.querySelectorAll('.cm-editor')].at(-1)!.closest('[aria-hidden="true"]')).not.toBeNull();
+      await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+      expect(editors()).toBe(before);
+      fresh.warmEditor();
+      expect(editors()).toBe(before);
+    } finally {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    }
   });
 });

@@ -3,8 +3,8 @@
  */
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { keyringData, post, resetLibrary, turnOnEncryption } from './helpers';
-import { encNote, replaceKey } from './api-helpers';
+import { keyringData, newNote, post, resetLibrary, turnOnEncryption } from './helpers';
+import { replaceKey } from './api-helpers';
 
 beforeEach(resetLibrary);
 
@@ -14,7 +14,7 @@ describe('a keyring put back after the server lost it', () => {
     await replaceKey();
     const gen = await replaceKey();
     expect(gen).toBe(2);
-    await encNote({ kgen: gen });
+    await newNote({ kgen: gen });
     await env.DB.prepare('DELETE FROM keyring').run();
 
     // An older keyring can't come back over newer ciphertext.
@@ -23,7 +23,7 @@ describe('a keyring put back after the server lost it', () => {
 
     const back = await post('/keyring', { data: { ...keyringData(), gen: 2 }, replaces: null });
     expect(back.status).toBe(201);
-    // Writes under the put-back key go through again (encNote throws unless the note is created).
-    await expect(encNote({ kgen: 2 })).resolves.toMatchObject({ enc: true });
+    // Writes under the put-back key go through again (newNote throws unless the note is created).
+    await expect(newNote({ kgen: 2 })).resolves.toMatchObject({ enc: true });
   });
 });

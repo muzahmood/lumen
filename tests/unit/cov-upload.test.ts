@@ -72,6 +72,43 @@ describe('shrinking photos before upload', () => {
     expect(await upload.prepareImage(f)).toBe(f);
   });
 
+  it('converts a HEIC photo wherever it can be read, small, already small enough, or coming out larger', async () => {
+    encodes['image/webp'] = null;
+    encodes['image/jpeg'] = 900_000;
+    bitmap.width = 1200;
+    bitmap.height = 900;
+    // Small, not to be scaled, and larger as JPEG (HEIC packs tighter): converted all the same.
+    const out = await upload.prepareImage(fileOf(300_000, 'image/heic', 'IMG_0042.HEIC'));
+    expect(out).toMatchObject({ name: 'IMG_0042.jpg', type: 'image/jpeg', size: 900_000 });
+    expect(drawn).toEqual([{ w: 1200, h: 900 }]);
+    // Known by its name when the browser gave no type.
+    expect(await upload.prepareImage(fileOf(300_000, '', 'IMG_0043.heic'))).toMatchObject({ name: 'IMG_0043.jpg', type: 'image/jpeg' });
+  });
+
+  it('leaves animated WebP, PNG and AVIF alone, which shrinking would flatten to their first frame', async () => {
+    const bytes = (size: number, head: number[]) => {
+      const b = new Uint8Array(size);
+      b.set(head);
+      return b;
+    };
+    const text = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
+    const u32 = (n: number) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+    const webp = (flags: number) => new File([bytes(5_000_000, [...text('RIFF'), 0, 0, 0, 0, ...text('WEBPVP8X'), 10, 0, 0, 0, flags])], 'a.webp', { type: 'image/webp' });
+    const PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
+    const chunk = (type: string, length: number) => [...u32(length), ...text(type), ...new Array(length + 4).fill(0)];
+    const png = (...chunks: number[][]) => new File([bytes(5_000_000, [...PNG_SIG, ...chunks.flat()])], 'a.png', { type: 'image/png' });
+    const animatedWebp = webp(0x02);
+    expect(await upload.prepareImage(animatedWebp)).toBe(animatedWebp);
+    const apng = png(chunk('IHDR', 13), chunk('tEXt', 2000), chunk('acTL', 8), chunk('IDAT', 100));
+    expect(await upload.prepareImage(apng)).toBe(apng);
+    const avis = new File([bytes(5_000_000, [0, 0, 0, 32, ...text('ftypavis')])], 'a.avif', { type: 'image/avif' });
+    expect(await upload.prepareImage(avis)).toBe(avis);
+    expect(createImageBitmap).not.toHaveBeenCalled();
+    // Still ones are shrunk as before.
+    expect((await upload.prepareImage(webp(0x10))).size).toBe(300_000);
+    expect((await upload.prepareImage(png(chunk('IHDR', 13), chunk('IDAT', 100), chunk('acTL', 8)))).size).toBe(300_000);
+  });
+
   it('without WebP, a photo goes as JPEG, but a PNG stays a PNG so it keeps its transparency', async () => {
     encodes['image/webp'] = null;
     const photo = await upload.prepareImage(fileOf(5_000_000, 'image/jpeg', 'a.jpeg'));
@@ -98,19 +135,55 @@ describe('the Markdown for an upload', () => {
   it('shows images, video and audio, and links anything else', () => {
     expect(upload.markdownFor({ mime: 'image/png', name: 'my_holiday-photo.png', url: '/api/files/f1/my_holiday-photo.png' })).toBe('![my holiday photo](/api/files/f1/my_holiday-photo.png)');
     expect(upload.markdownFor({ mime: 'video/mp4', name: 'clip.mp4', url: '/api/files/f2/clip.mp4' })).toBe('![clip](/api/files/f2/clip.mp4)');
-    expect(upload.markdownFor({ mime: 'audio/mpeg', name: 'memo.mp3', url: '/api/files/f3' })).toBe('![memo](/api/files/f3)');
+    expect(upload.markdownFor({ mime: 'audio/mpeg', name: 'memo.mp3', url: '/api/files/f3/memo.mp3' })).toBe('![memo](/api/files/f3/memo.mp3)');
+    expect(upload.markdownFor({ mime: 'audio/ogg', name: 'PTT-20261122.opus', url: '/api/files/f5/PTT-20261122.opus' })).toBe('![PTT 20261122](/api/files/f5/PTT-20261122.opus)');
     expect(upload.markdownFor({ mime: 'application/pdf', name: 'Invoice 7.pdf', url: '/api/files/f4/Invoice%207.pdf' })).toBe('[📎 Invoice 7.pdf](/api/files/f4/Invoice%207.pdf)');
+    // Android's camera and photo picker name files by number alone.
+    expect(upload.markdownFor({ mime: 'image/webp', name: '1000000037.webp', url: '/api/files/f6/1000000037.webp' })).toBe('![Photo](/api/files/f6/1000000037.webp)');
+    expect(upload.markdownFor({ mime: 'video/mp4', name: '20261218_101500.mp4', url: '/api/files/f7/20261218_101500.mp4' })).toBe('![Video](/api/files/f7/20261218_101500.mp4)');
     // A name that's all separators keeps its own name as the label.
     expect(upload.markdownFor({ mime: 'image/png', name: '__.png', url: '/u' })).toBe('![__.png](/u)');
   });
 
-  it('uploads with a safe name (a pasted image has none) for the note it goes in', async () => {
-    server.on('POST', '/api/files', (req) => json(201, { id: 'file01', name: decodeURIComponent(req.headers['x-file-name']), mime: 'image/png', url: '/api/files/file01/x' }));
-    const res = await upload.uploadForNote(new File([new Uint8Array(10)], '', { type: 'image/png' }), 'note01', false);
-    const [sent] = server.requests('POST', '/api/files');
-    expect(sent.headers['x-note-id']).toBe('note01');
-    expect(decodeURIComponent(sent.headers['x-file-name'])).toBe('pasted-image.png');
-    expect(res.markdown).toBe('![pasted image](/api/files/file01/x)');
+  it('links, rather than embeds, what a note couldn’t show: a HEIC photo, a .3gp video, audio a note can’t tell is audio', () => {
+    expect(upload.markdownFor({ mime: 'image/heic', name: 'IMG_0042.HEIC', url: '/api/files/f6/IMG_0042.HEIC' })).toBe('[📎 IMG_0042.HEIC](/api/files/f6/IMG_0042.HEIC)');
+    expect(upload.markdownFor({ mime: 'image/tiff', name: 'scan.tif', url: '/api/files/f7/scan.tif' })).toBe('[📎 scan.tif](/api/files/f7/scan.tif)');
+    expect(upload.markdownFor({ mime: 'video/3gpp', name: 'clip.3gp', url: '/api/files/f8/clip.3gp' })).toBe('[📎 clip.3gp](/api/files/f8/clip.3gp)');
+    expect(upload.markdownFor({ mime: 'audio/amr', name: 'call.amr', url: '/api/files/f9/call.amr' })).toBe('[📎 call.amr](/api/files/f9/call.amr)');
+    // Its address doesn't say it's audio, so a note would show it as a (broken) picture.
+    expect(upload.markdownFor({ mime: 'audio/mpeg', name: 'memo', url: '/api/files/fa/memo' })).toBe('[📎 memo](/api/files/fa/memo)');
+    // A type with parameters (an encrypted upload keeps the browser's own) is known by its kind.
+    expect(upload.markdownFor({ mime: 'audio/webm;codecs=opus', name: 'rec.weba', url: '/api/files/fb/rec.weba' })).toBe('![rec](/api/files/fb/rec.weba)');
+  });
+
+  /** Unlocked, with the server answering an upload as the Worker does: its name and type stay in `sealed`. */
+  async function unlocked() {
+    const [apiMod, e2ee, crypto] = await Promise.all([import('../../src/lib/api'), import('../../src/lib/e2ee'), import('../../src/lib/crypto')]);
+    apiMod.setCodec(e2ee.createCodec(await crypto.newMasterKey()));
+    server.on('POST', '/api/files', (req) => {
+      const id = req.headers['x-file-id'];
+      return json(201, { id, name: '', mime: 'application/octet-stream', enc: true, sealed: req.headers['x-kb-sealed'], url: `/api/files/${id}` });
+    });
+  }
+
+  it('gives a file its type from its name when the browser gave none, and a voice note the extension a note plays it by', async () => {
+    await unlocked();
+    const opus = await upload.uploadForNote(new File([new Uint8Array(10)], 'PTT-0001.opus', { type: '' }), true);
+    expect(opus.file.mime).toBe('audio/ogg');
+    expect(opus.markdown).toBe(`![PTT 0001](/api/files/${opus.file.id}/PTT-0001.opus)`);
+    const memo = await upload.uploadForNote(new File([new Uint8Array(10)], 'Voice 001', { type: 'audio/mp4' }), true);
+    expect(memo.file.name).toBe('Voice-001.m4a');
+    expect(memo.markdown).toBe(`![Voice 001](/api/files/${memo.file.id}/Voice-001.m4a)`);
+    // Named as what it is already: left so.
+    const song = await upload.uploadForNote(new File([new Uint8Array(10)], 'song.mp3', { type: 'audio/mpeg' }), true);
+    expect(song.file.name).toBe('song.mp3');
+  });
+
+  it('uploads with a safe name (a pasted image has none)', async () => {
+    await unlocked();
+    const res = await upload.uploadForNote(new File([new Uint8Array(10)], '', { type: 'image/png' }), false);
+    expect(res.file.name).toBe('pasted-image.png');
+    expect(res.markdown).toBe(`![pasted image](/api/files/${res.file.id}/pasted-image.png)`);
     expect(createImageBitmap).not.toHaveBeenCalled();
   });
 });
@@ -120,7 +193,7 @@ describe('the file picker', () => {
     const click = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(function (this: HTMLInputElement) {
       queueMicrotask(() => this.dispatchEvent(new Event('cancel')));
     });
-    const none = await upload.pickFiles('image/*', false, 'environment');
+    const none = await upload.pickFiles('image/*', false, 'camera');
     expect(none).toEqual([]);
     const input = click.mock.contexts[0] as HTMLInputElement;
     expect(input).toMatchObject({ type: 'file', accept: 'image/*', multiple: false });
@@ -136,6 +209,9 @@ describe('the file picker', () => {
       });
     });
     expect(await upload.pickFiles('.md')).toEqual(chosen);
+    expect((click.mock.contexts[1] as HTMLInputElement).webkitdirectory).toBe(false);
+    expect(await upload.pickFiles('.md', true, 'folder')).toEqual(chosen);
+    expect((click.mock.contexts[2] as HTMLInputElement).webkitdirectory).toBe(true);
     expect(document.querySelectorAll('input[type=file]')).toHaveLength(0);
   });
 });

@@ -400,6 +400,22 @@ describe('images, media and drawings', () => {
     expect(div.querySelectorAll('img')).toHaveLength(1);
   });
 
+  it('play voice notes (.opus, .weba), and link an upload no browser could show instead of a broken picture', () => {
+    const { div } = render(
+      '![note](/api/files/abcdef12/PTT-0001.opus) ![rec](/api/files/abcdef12/rec.weba) ![IMG 0042](/api/files/abcdef12/IMG_0042.HEIC) ![x](/api/files/abcdef12/My%20clip.3gp)',
+    );
+    expect(Array.from(div.querySelectorAll('audio.kb-media'), (a) => a.getAttribute('src'))).toEqual(['/api/files/abcdef12/PTT-0001.opus', '/api/files/abcdef12/rec.weba']);
+    expect(div.querySelectorAll('img')).toHaveLength(0);
+    const links = Array.from(div.querySelectorAll('a'), (a) => [a.getAttribute('href'), a.textContent]);
+    expect(links).toEqual([
+      ['/api/files/abcdef12/IMG_0042.HEIC', '📎 IMG_0042.HEIC'],
+      ['/api/files/abcdef12/My%20clip.3gp', '📎 My clip.3gp'],
+    ]);
+    // In an encrypted library the link opens through the app, by id, as any link to an upload does.
+    const enc = render('![IMG 0042](/api/files/abcdef12/IMG_0042.HEIC)', {}, { assets: 'decrypt' }).div.querySelector('a')!;
+    expect([enc.getAttribute('href'), enc.getAttribute('data-kb-file')]).toEqual(['/api/files/abcdef12', '/api/files/abcdef12/IMG_0042.HEIC']);
+  });
+
   it('show drawings at their latest version, with an Edit button', () => {
     const { div } = render('![|200](/api/drawings/draw_123.svg)', { drawingRevs: { draw_123: 7 } });
     const wrap = div.querySelector<HTMLElement>('.kb-drawing')!;
@@ -419,14 +435,13 @@ describe('images, media and drawings', () => {
   });
 
   it('in an encrypted library, name uploads and drawings for decrypting instead of loading them', () => {
-    const src = '![p](/api/files/abcdef12/p.png) ![v](/api/files/abcdef12/v.webm) ![d](/api/drawings/abcdef1.svg) ![w](https://img.example/x.png)\n\n<img src="/api/files/abcdef12/raw.png">';
+    const src = '![p](/api/files/abcdef12/p.png) ![v](/api/files/abcdef12/v.webm) ![d](/api/drawings/abcdef1.svg) ![w](https://img.example/x.png)';
     const { div } = render(src, {}, { assets: 'decrypt' });
     const pending = [...div.querySelectorAll<HTMLElement>('[data-kb-asset]')];
     expect(pending.map((el) => el.dataset.kbAsset)).toEqual([
       '/api/files/abcdef12/p.png',
       '/api/files/abcdef12/v.webm',
       '/api/drawings/abcdef1.svg',
-      '/api/files/abcdef12/raw.png',
     ]);
     for (const el of pending) {
       expect(el.getAttribute('src')).toBeNull();
@@ -448,10 +463,7 @@ describe('links, line breaks and typography', () => {
     expect([auto.getAttribute('href'), auto.target]).toEqual(['https://auto.example/path', '_blank']);
   });
 
-  it('starts a new line wherever Enter was pressed, unless Settings say otherwise', () => {
-    expect(render('one\ntwo').div.querySelector('br')).not.toBeNull();
-    expect(render('one\ntwo', {}, { breaks: false }).div.querySelector('br')).toBeNull();
-    // The setting doesn't stick to the next render.
+  it('starts a new line wherever Enter was pressed', () => {
     expect(render('one\ntwo').div.querySelector('br')).not.toBeNull();
   });
 
@@ -463,5 +475,23 @@ describe('links, line breaks and typography', () => {
     const { div } = render('<details>\n<summary>More</summary>\n\n**Hidden** text\n\n</details>');
     expect(div.querySelector('details > summary')!.textContent).toBe('More');
     expect(div.querySelector('details strong')!.textContent).toBe('Hidden');
+  });
+
+  it('keeps HTML written in a note as bare tags of a short list, a link’s address checked as a Markdown link’s', () => {
+    const { div } = render(
+      [
+        '<p style="color:red" class="x" id="y">Press <kbd title="t">Ctrl</kbd> <SUP>2</SUP> <a href="https://example.com/x" style="position:fixed" onclick="x()">site</a> <a title=\'href="/note/fake"\' href=\'/note/abc123def\'>note</a> <a href="javascript:alert(1)">bad</a> <img src="/api/files/abcdef12/a.png"> <font color="red">font</font><!-- hidden --> 1 < 2 <b class="c">bold<br/></b></p>',
+        '<style>p { color: red }</style>',
+        'Inline <span style="color:red">span</span> and <u>under</u>',
+      ].join('\n\n'),
+    );
+    expect(div.querySelector('[style], [class], [id], [title], [onclick], img, font, style')).toBeNull();
+    expect(div.textContent!.replace(/\s+/g, ' ')).toContain('Press Ctrl 2 site note bad font 1 < 2 bold');
+    expect(div.textContent).not.toMatch(/hidden|color/);
+    expect([...div.querySelectorAll('kbd, sup, b, br, span, u')].map((el) => el.tagName)).toEqual(['KBD', 'SUP', 'B', 'BR', 'SPAN', 'U']);
+    const [site, note, bad] = div.querySelectorAll('a');
+    expect([site.getAttribute('href'), site.getAttribute('target')]).toEqual(['https://example.com/x', '_blank']);
+    expect(note.getAttribute('href')).toBe('/note/abc123def');
+    expect(bad.hasAttribute('href')).toBe(false);
   });
 });

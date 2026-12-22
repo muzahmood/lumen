@@ -1,8 +1,8 @@
 /**
- * Journey 3, end-to-end encryption (run second, so every later journey works on an encrypted library,
- * as the owner keeps it): set up with a passphrase and recovery key; the server then hands out only
- * ciphertext; lock; a wrong passphrase is refused; unlock; and a second device that has only the
- * recovery key gets in and sets a new passphrase, which from then on replaces the old one.
+ * Journey 2, end-to-end encryption on the library set up in journey 1: the server only ever hands out
+ * ciphertext (note text, titles, tags, folder names, history, images); lock; a wrong passphrase is
+ * refused; unlock; and a second device that has only the recovery key gets in and sets a new
+ * passphrase, which from then on replaces the old one.
  */
 import {
   bootstrap,
@@ -19,10 +19,8 @@ import {
   openApp,
   openEncrypted,
   openSettings,
-  PASSPHRASE,
   rawNote,
   saveSecrets,
-  setUpEncryption,
   sidebar,
   toasts,
   unlock,
@@ -40,71 +38,52 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR
 const fileBytes = (page: import('@playwright/test').Page, id: string) =>
   page.evaluate(async (fileId) => Array.from(new Uint8Array(await (await fetch(`/api/files/${fileId}?fresh=${Date.now()}`)).arrayBuffer()).slice(0, 8)), id);
 
-test('encrypt the library, lock it, and unlock it on this and a second device', async ({ page, device }) => {
-  expect(await openApp(page)).toBe('ready');
+test('only ciphertext reaches the server; lock, and unlock on this and a second device', async ({ page, device }) => {
+  const { passphrase, recoveryKey } = await openEncrypted(page);
   const id = await createNote(page, SECRET_TITLE, SECRET_TEXT);
-  // Before encryption the note is filed in a folder, tagged, and has an image: all stored as they are.
+  // The note is filed in a folder, tagged, and has an image.
   await newFolder(page, 'Hideout');
   await listRow(page, SECRET_TITLE).click();
   await page.getByRole('button', { name: 'No folder, change folder' }).click();
   await menuItem(page, 'Hideout').click();
-  await page.getByRole('textbox', { name: 'Add tag' }).fill('pirate');
-  await page.getByRole('textbox', { name: 'Add tag' }).press('Enter');
+  await page.getByRole('combobox', { name: 'Add tag' }).fill('pirate');
+  await page.getByRole('combobox', { name: 'Add tag' }).press('Enter');
   await focusEnd(page);
   const choosing = page.waitForEvent('filechooser');
   await page.getByRole('toolbar', { name: 'Formatting' }).getByRole('button', { name: 'Image' }).click();
   await (await choosing).setFiles({ name: 'compass-rose.png', mimeType: 'image/png', buffer: PNG });
-  await expect.poll(async () => (await rawNote(page, id)).content, { timeout: 15_000 }).toMatch(/!\[compass rose\]\(\/api\/files\/[A-Za-z0-9_-]+/);
+  // Shown decrypted once it's in the note.
+  await page.getByRole('radiogroup', { name: 'View' }).getByRole('radio', { name: 'Read' }).click();
+  const image = page.locator('.kb-prose').getByRole('img', { name: 'compass rose' });
+  await expect(image).toHaveAttribute('src', /^blob:/, { timeout: 15_000 });
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth)).toBe(1);
   await expectSaved(page);
-  const plain = await rawNote(page, id);
-  expect(plain.title).toBe(SECRET_TITLE);
-  expect(plain.tags).toEqual(['pirate']);
-  const fileId = /\/api\/files\/([A-Za-z0-9_-]+)/.exec(plain.content)![1];
-  expect(await fileBytes(page, fileId)).toEqual([...PNG.subarray(0, 8)]);
-  expect(JSON.stringify((await bootstrap(page)).folders)).toContain('Hideout');
 
-  // A passphrase that's too short, or typed differently twice, is caught before anything changes.
-  await openSettings(page, 'Security');
-  await page.getByRole('button', { name: 'Set up encryption' }).click();
-  await page.getByRole('textbox', { name: 'Passphrase', exact: true }).fill(PASSPHRASE);
-  await page.getByRole('textbox', { name: 'Passphrase again' }).fill(`${PASSPHRASE}!`);
-  await page.getByRole('button', { name: 'Continue' }).click();
-  await expect(page.getByRole('alert')).toHaveText('The two passphrases don’t match.');
-  await page.getByRole('button', { name: 'Cancel' }).click();
-  await page.getByRole('button', { name: 'Close settings' }).click();
-
-  const recoveryKey = await setUpEncryption(page, PASSPHRASE);
-  expect(recoveryKey).toMatch(/^[A-Z0-9]{4}(-[A-Z0-9]{4})+$/);
-
-  // This device shows everything decrypted: the note, its folder, its tag and its image.
+  // This device shows everything decrypted: the note, its folder and its tag.
   await expect(listRow(page, SECRET_TITLE)).toBeVisible();
-  await listRow(page, SECRET_TITLE).click();
   await expect(noteTitle(page)).toHaveValue(SECRET_TITLE);
   await expect(page.locator('.note-pane')).toContainText(SECRET_TEXT);
   await expect(page.getByRole('button', { name: 'Hideout, change folder' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Remove tag pirate' })).toBeVisible();
   await expect(folderItem(page, 'Hideout')).toBeVisible();
   await expect(sidebar(page).getByRole('region', { name: 'Tags' }).getByRole('button', { name: /^pirate/ })).toBeVisible();
-  await page.getByRole('radiogroup', { name: 'View' }).getByRole('radio', { name: 'Read' }).click();
-  const image = page.locator('.kb-prose').getByRole('img', { name: 'compass rose' });
-  await expect(image).toHaveAttribute('src', /^blob:/, { timeout: 15_000 });
-  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth)).toBe(1);
 
   // …while the server only ever hands out ciphertext: titles, previews, tags and text.
   const data = await bootstrap(page);
-  expect(data.encryption?.on).toBe(true);
   expect(data.notes.length).toBeGreaterThan(0);
   const everything = JSON.stringify(data);
-  for (const plain of [SECRET_TITLE, 'buried under', 'Welcome to Lumen', '"guide"', 'Hideout', 'pirate', 'compass']) expect(everything).not.toContain(plain);
+  for (const plain of [SECRET_TITLE, 'buried under', 'Hideout', 'pirate', 'compass']) expect(everything).not.toContain(plain);
   for (const f of data.folders) {
     expect(f.enc, `folder ${f.id} is encrypted`).toBe(true);
     expect(f.name).toBe('');
   }
-  // The image too: no longer a PNG on the server.
+  // The image too: never a PNG on the server.
+  const raw = await rawNote(page, id);
+  const fileId = await page.evaluate(async () => (await (await fetch(`/api/files?fresh=${Date.now()}`)).json()).files[0].id as string);
   const stored = await fileBytes(page, fileId);
   expect(stored.length).toBeGreaterThan(0);
   expect(stored).not.toEqual([...PNG.subarray(0, 8)]);
-  // And the note's history, kept from before encryption.
+  // And the note's history.
   const versions = await page.evaluate(async (noteId) => (await fetch(`/api/notes/${noteId}/versions?fresh=1`, { headers: { 'x-kb-client': '1' } })).text(), id);
   expect(versions).not.toContain('oak tree');
   expect(versions).not.toContain(SECRET_TITLE);
@@ -118,7 +97,6 @@ test('encrypt the library, lock it, and unlock it on this and a second device', 
     expect(sealed.t).toMatch(/^e1:[A-Za-z0-9_-]+$/);
     for (const value of Object.values(sealed)) expect(value).toMatch(/^e1:/);
   }
-  const raw = await rawNote(page, id);
   expect(raw.enc).toBe(true);
   expect(raw.title).toBe('');
   expect(raw.content).toMatch(/^e1:[A-Za-z0-9_-]+$/);
@@ -137,7 +115,7 @@ test('encrypt the library, lock it, and unlock it on this and a second device', 
   await expect(page.getByRole('heading', { name: 'Unlock your notes' })).toBeVisible();
 
   // The right one opens the notes again.
-  await unlock(page, PASSPHRASE);
+  await unlock(page, passphrase);
   await expect(listRow(page, SECRET_TITLE)).toBeVisible();
 
   // A second device, with only the recovery key: it gets in and sets a new passphrase.
@@ -158,7 +136,7 @@ test('encrypt the library, lock it, and unlock it on this and a second device', 
   // From now on the new passphrase is the one: the old one no longer opens the library.
   await openSettings(second.page, 'Security');
   await second.page.getByRole('button', { name: 'Lock now' }).click();
-  await second.page.getByRole('textbox', { name: 'Passphrase' }).fill(PASSPHRASE);
+  await second.page.getByRole('textbox', { name: 'Passphrase' }).fill(passphrase);
   await second.page.getByRole('button', { name: 'Unlock', exact: true }).click();
   await expect(second.page.getByRole('alert')).toContainText('That passphrase didn’t unlock your notes');
   await unlock(second.page, NEW_PASSPHRASE);
@@ -233,7 +211,7 @@ test('locking one tab locks the others, unlocking one opens them, and signing ou
   // No key, no copy of the notes, no cached notes or files: the passphrase is needed again.
   expect(left.dbs).not.toContain('lumen-notes');
   expect(left.kept.filter((p) => p.startsWith('/api/notes') || p.startsWith('/api/files') || p.startsWith('/api/drawings'))).toEqual([]);
-  expect(left.storage.filter((k) => k.startsWith('kb.draft.') || k === 'kb.vault.sealed')).toEqual([]);
+  expect(left.storage.filter((k) => k.startsWith('kb.draft.'))).toEqual([]);
   await unlock(page, passphrase);
   await expect(listRow(page, 'Note in two tabs')).toBeVisible();
 });

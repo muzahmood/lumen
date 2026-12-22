@@ -4,10 +4,9 @@
  * links each note's preview lists (makeLinks).
  */
 import { outsideCode } from '../../shared/noteText';
+import { escapeRe } from './utils';
 
 export { outsideCode };
-
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const linkRe = (title: string) => new RegExp(`\\[\\[\\s*${escapeRe(title)}\\s*(?=\\||#|\\]\\])`, 'gi');
 
@@ -19,6 +18,8 @@ export function relinkText(src: string, from: string, to: string): string {
 
 /** Whether the text links to the note titled `title`. */
 export function linksTo(src: string, title: string): boolean {
+  // Most notes hold no [[link]]: a rename checks every note, so those skip the scan for code.
+  if (!src.includes('[[')) return false;
   let found = false;
   const re = linkRe(title);
   outsideCode(src, (part) => {

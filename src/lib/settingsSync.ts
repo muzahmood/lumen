@@ -1,65 +1,47 @@
 /**
- * Settings that follow you to every device: one record on the server (encrypted when the library is),
+ * Settings that follow you to every device: one record on the server, encrypted like the notes,
  * read with each refresh of the note list and saved a moment after a change.
  *
- * - Only SYNCED settings travel. Text size, pane widths, which folders are open and auto-lock stay
- *   with the device: they depend on its screen, or (auto-lock) on where it's used.
- * - Each save names the version it started from. If another device saved meanwhile, its values are
- *   taken for every setting this device hasn't changed since, and the save is tried again; so two
- *   devices changing different settings at once both keep their change.
- * - Nothing is sent while an encrypted library is locked; changes wait until it's unlocked.
+ * - Only SYNCED settings travel. Text size, pane widths, which folders are open and how the device locks
+ *   stay with the device. Keys an older version saved that this one no longer has are ignored (see RULES).
+ * - The whole record is sent on each change, and the last save wins: a record newer than the one this
+ *   device last had replaces this device's synced settings.
+ * - Nothing is sent while the library is locked; changes wait until it's unlocked.
  */
-import { api, ApiError, currentCodec, currentKeyGen, libraryEncrypted, NetworkError } from './api';
-import { settingsFromOtherTab, useSettings, validSettings, type Settings } from './settings';
+import { api, ApiError, currentCodec, NetworkError } from './api';
+import { settingsFromStorage, useSettings, validSettings, type Settings } from './settings';
 import type { StoredSettings } from './types';
 
 export const SYNCED_SETTINGS = [
   'theme',
-  'accent',
   'noteFont',
-  'readingWidth',
-  'defaultMode',
   'livePreview',
-  'lineBreaks',
-  'editorImages',
   'spellcheck',
-  'compressImages',
-  'workspaceName',
   'sort',
   'listPreviews',
-  'showOutline',
   'remoteImages',
-  'captureTo',
-  'exportFormat',
-  'exportPaper',
-  'exportTitle',
-  'exportDetails',
-  'exportAttachments',
-  'exportFrontMatter',
-  'savedSearches',
-  'taskDoneDates',
-  'autoBackup',
 ] as const satisfies ReadonlyArray<keyof Settings>;
 
 type SyncedKey = (typeof SYNCED_SETTINGS)[number];
 type Synced = Pick<Settings, SyncedKey>;
 
-/** What this device has: the version it last had in step with, and the settings changed here since. */
+/** What this device has: the server's time of the record it last had, and whether a change here is still to be sent. */
 interface Stamp {
   at: number;
-  dirty: SyncedKey[];
+  unsent: boolean;
 }
 
 const STAMP_KEY = 'kb.settings.sync';
 
 function readStamp(): Stamp {
   try {
-    const v = JSON.parse(localStorage.getItem(STAMP_KEY) || 'null') as Partial<Stamp> | null;
-    if (v && typeof v.at === 'number') return { at: v.at, dirty: (v.dirty ?? []).filter((k): k is SyncedKey => (SYNCED_SETTINGS as readonly string[]).includes(k)) };
+    const v = JSON.parse(localStorage.getItem(STAMP_KEY) || 'null') as { at?: unknown; unsent?: unknown; dirty?: unknown } | null;
+    // `dirty`: the settings an older version had left to send.
+    if (v && typeof v.at === 'number') return { at: v.at, unsent: v.unsent === true || (Array.isArray(v.dirty) && v.dirty.length > 0) };
   } catch {
     /* unreadable: start over */
   }
-  return { at: 0, dirty: [] };
+  return { at: 0, unsent: false };
 }
 
 function writeStamp(stamp: Stamp) {
@@ -79,15 +61,14 @@ function current(): Synced {
 
 /**
  * The values another device saved that this version can use (see RULES in settings.ts: an unknown
- * theme or view mode, say, is left out), that differ from what's here, skipping `except`.
+ * theme, say, is left out), that differ from what's here.
  */
-export function usable(values: unknown, except: readonly string[] = []): Partial<Synced> {
+export function usable(values: unknown): Partial<Synced> {
   const here = current();
   const valid = validSettings(values);
   const out: Record<string, unknown> = {};
   for (const k of SYNCED_SETTINGS) {
-    if (except.includes(k) || !Object.hasOwn(valid, k)) continue;
-    if (!same(valid[k], here[k])) out[k] = valid[k];
+    if (Object.hasOwn(valid, k) && !same(valid[k], here[k])) out[k] = valid[k];
   }
   return out as Partial<Synced>;
 }
@@ -104,7 +85,7 @@ function apply(values: Partial<Synced>) {
   }
 }
 
-/** Takes another device's settings (as stored) for everything not changed here since; false if unreadable. */
+/** Takes another device's settings (as stored); false if unreadable. */
 async function take(stored: StoredSettings): Promise<boolean> {
   const json = await api.openSettings(stored).catch(() => null);
   if (json === null) return false;
@@ -114,42 +95,32 @@ async function take(stored: StoredSettings): Promise<boolean> {
   } catch {
     return false;
   }
-  const stamp = readStamp();
   // A save from here finished while this was being read: what's stored is older than what this device
   // has now, so it's not taken (that would undo the change just sent).
-  if (stored.at <= stamp.at) return true;
-  apply(usable(values, stamp.dirty));
-  writeStamp({ ...readStamp(), at: stored.at });
+  if (stored.at <= readStamp().at) return true;
+  apply(usable(values));
+  writeStamp({ at: stored.at, unsent: false });
   return true;
 }
 
 let pushing: Promise<void> | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
-/** Saves this device's synced settings, merging with another device's save if one came first. */
+/** Saves this device's synced settings over whatever is stored. */
 function push(): Promise<void> {
   clearTimeout(timer);
   pushing ??= (async () => {
     // Locked: what's sent has to be encrypted, so it waits.
-    if (libraryEncrypted() && !currentCodec()) return;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const sent = current();
-      const res = await api.saveSettings(JSON.stringify(sent), readStamp().at);
-      if (res.ok) {
-        // Changes made while this was on its way stay to be sent.
-        const now = current();
-        writeStamp({ at: res.at, dirty: readStamp().dirty.filter((k) => !same(now[k], sent[k])) });
-        if (readStamp().dirty.length) schedule();
-        return;
-      }
-      if (!res.settings || !(await take(res.settings))) {
-        // Nothing readable there (gone, or under a key this device doesn't have): this device's replaces it.
-        writeStamp({ ...readStamp(), at: res.settings?.at ?? 0 });
-      }
-    }
+    if (!currentCodec()) return;
+    const sent = current();
+    const { at } = await api.saveSettings(JSON.stringify(sent));
+    // A change made while this was on its way is still to be sent.
+    const unsent = !same(current(), sent);
+    writeStamp({ at, unsent });
+    if (unsent) schedule();
   })()
     .catch((err) => {
-      // Offline, or the key changed: the changes stay marked and go with the next refresh.
+      // Offline, or the key changed: the change stays marked and goes with the next refresh.
       if (!(err instanceof NetworkError) && !(err instanceof ApiError)) console.warn('Settings not synced', err);
     })
     .finally(() => (pushing = null));
@@ -162,30 +133,25 @@ function schedule() {
 }
 
 /**
- * With each refresh of the note list: takes a newer version saved by another device, sends this
- * device's changes, and re-saves what's stored if it isn't encrypted the way the library now is
- * (encryption turned on, or the key replaced, since).
+ * With each refresh of the note list: takes a newer record saved by another device, sends this device's
+ * change, and re-saves what's stored if it isn't encrypted.
  */
-export async function receiveSettings(stored: StoredSettings | null | undefined, encryptionOn: boolean): Promise<void> {
+export async function receiveSettings(stored: StoredSettings | null | undefined): Promise<void> {
   if (stored === undefined) return; // an older server
-  const stamp = readStamp();
-  let resave = false;
-  if (!stored) {
-    // None saved yet: this device's become everyone's.
-    resave = true;
-  } else {
-    if (stored.at > stamp.at && !(await take(stored))) resave = true;
-    if (encryptionOn && (!stored.enc || stored.kgen < currentKeyGen())) resave = true;
-  }
-  if (resave || readStamp().dirty.length) await push();
+  // None saved yet: this device's become everyone's.
+  let resave = !stored || !stored.enc;
+  // Nothing readable there (under a key this device doesn't have, say): this device's replaces it.
+  if (stored && stored.at > readStamp().at && !(await take(stored))) resave = true;
+  if (resave || readStamp().unsent) await push();
 }
 
-/** Every change to a synced setting on this device is marked, and sent shortly. */
+/**
+ * Every change to a synced setting on this device is marked, and sent shortly. Not settings read back
+ * from storage (changed in another tab, which sends them).
+ */
 useSettings.subscribe((next, prev) => {
-  if (applying || settingsFromOtherTab) return;
-  const changed = SYNCED_SETTINGS.filter((k) => !same(next[k], prev[k]));
-  if (!changed.length) return;
-  const stamp = readStamp();
-  writeStamp({ ...stamp, dirty: [...new Set([...stamp.dirty, ...changed])] });
+  if (applying || settingsFromStorage) return;
+  if (SYNCED_SETTINGS.every((k) => same(next[k], prev[k]))) return;
+  writeStamp({ ...readStamp(), unsent: true });
   schedule();
 });

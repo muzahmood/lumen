@@ -27,8 +27,11 @@ interface Fixtures {
   device: (options?: BrowserContextOptions & { label?: string }) => Promise<Device>;
 }
 
-/** Noise from the browser itself, allowed in every test (none needed so far: the app runs clean). */
-const ALWAYS_ALLOWED: RegExp[] = [];
+/** Noise from the browser itself, allowed in every test. */
+const ALWAYS_ALLOWED: RegExp[] = [
+  // WebKit doesn't know index.html's `interactive-widget` viewport key (Chrome does) and says so on every load.
+  /console\.error: Viewport argument key "interactive-widget" not recognized and ignored\.( \(|$)/,
+];
 
 export const test = base.extend<Fixtures>({
   baseURL: async ({}, use) => {

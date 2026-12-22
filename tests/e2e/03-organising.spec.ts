@@ -70,12 +70,12 @@ test('folders, moving, tags, pins, trash and search filters', async ({ page }) =
 
   // Tags.
   await open(page, KICKOFF);
-  await page.getByRole('textbox', { name: 'Add tag' }).fill('work');
-  await page.getByRole('textbox', { name: 'Add tag' }).press('Enter');
+  await page.getByRole('combobox', { name: 'Add tag' }).fill('work');
+  await page.getByRole('combobox', { name: 'Add tag' }).press('Enter');
   await expect(page.getByRole('button', { name: 'Remove tag work' })).toBeVisible();
   await open(page, HOLIDAY);
-  await page.getByRole('textbox', { name: 'Add tag' }).fill('travel');
-  await page.getByRole('textbox', { name: 'Add tag' }).press('Enter');
+  await page.getByRole('combobox', { name: 'Add tag' }).fill('travel');
+  await page.getByRole('combobox', { name: 'Add tag' }).press('Enter');
   const tags = sidebar(page).getByRole('region', { name: 'Tags' });
   await expect(tags.getByRole('button', { name: /^work/ })).toBeVisible();
   await tags.getByRole('button', { name: /^travel/ }).click();
@@ -124,7 +124,7 @@ test('folders, moving, tags, pins, trash and search filters', async ({ page }) =
   await expect(listSearch(page)).toHaveValue('');
 });
 
-test('choosing several notes to move and tag together, and renaming a tag everywhere with Undo', async ({ page }) => {
+test('choosing several notes to move together, and renaming a tag everywhere with Undo', async ({ page }) => {
   await openEncrypted(page);
   const id = Math.random().toString(36).slice(2, 6);
   const names = [`Heron ${id} one`, `Heron ${id} two`, `Heron ${id} three`];
@@ -144,17 +144,13 @@ test('choosing several notes to move and tag together, and renaming a tag everyw
   await folderItem(page, `Birds ${id}`).click();
   await expect(noteList(page).locator('a.row')).toHaveCount(2);
 
-  // Tag both, from the bar.
-  await listRow(page, names[0]).click({ modifiers: ['Control'] });
-  await listRow(page, names[1]).click({ modifiers: ['Control'] });
-  await bar.getByRole('button', { name: 'Tags' }).click();
-  await menuItem(page, 'New tag…').click();
-  const ask = dialog(page, 'Tag 2 notes');
-  await ask.getByRole('textbox', { name: 'Tag name' }).fill(`wader-${id}`);
-  await ask.getByRole('button', { name: 'Add tag' }).click();
-  await expect(toasts(page).getByText(`Added #wader-${id} to 2 notes`)).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(bar).toBeHidden();
+  // Tag both, each on its own page.
+  for (const name of names.slice(0, 2)) {
+    await open(page, name);
+    await page.getByRole('combobox', { name: 'Add tag' }).fill(`wader-${id}`);
+    await page.getByRole('combobox', { name: 'Add tag' }).press('Enter');
+    await expect(page.getByRole('button', { name: `Remove tag wader-${id}` })).toBeVisible();
+  }
 
   // Rename the tag across every note that has it (from its menu in the sidebar), then Undo.
   const tags = sidebar(page).getByRole('region', { name: 'Tags' });
@@ -189,8 +185,9 @@ test('a search typed while the notes are still loading finds them once they arri
   const word = `kestrel${Math.random().toString(36).slice(2, 6)}`;
   await createNote(page, 'Slow start note', `Seen from the train: a ${word} hovering`);
 
-  // Another device on a slow connection: the note list takes a while to arrive after unlocking.
-  const other = await device({ label: 'device 2' });
+  // Another device on a slow connection: the note list takes a while to arrive after unlocking. (Without the
+  // service worker, which would have it on the device by the time the passphrase is typed.)
+  const other = await device({ label: 'device 2', serviceWorkers: 'block' });
   expect(await openApp(other.page)).toBe('locked');
   let release!: () => void;
   const held = new Promise<void>((resolve) => (release = resolve));

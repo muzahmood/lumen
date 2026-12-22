@@ -1,26 +1,22 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   CalendarDays,
-  Copy,
   CornerDownLeft,
-  Download,
   FilePlus,
   FileText,
+  Folder as FolderIcon,
   FolderPlus,
+  Hash,
   History,
   House,
   LayoutTemplate,
-  Link as LinkIcon,
   ListTodo,
-  Maximize2,
   Moon,
   PanelLeft,
   PenTool,
   Pin,
-  PinOff,
   Plus,
   Search,
-  SearchCode,
   Settings,
   Sun,
   TextSearch,
@@ -28,12 +24,12 @@ import {
   Workflow,
 } from 'lucide-react';
 import { searchNotes } from '../lib/search';
+import { tagCounts, titleIndex } from '../lib/titles';
 import { editJournalTemplate, newFromTemplate, newNoteTemplates, newTemplate } from '../lib/journal';
 import { useResolvedTheme, useSettings } from '../lib/settings';
 import {
   createFolder,
   createNote,
-  duplicateNote,
   goHome,
   newDiagramNote,
   newDrawingNote,
@@ -41,16 +37,17 @@ import {
   openDailyNote,
   openNote,
   openTasks,
+  searchAllNotes,
   setFilter,
-  toast,
   toastError,
-  trashNote,
-  updateNoteMeta,
   useApp,
 } from '../lib/store';
 import type { NoteMeta, SearchHit } from '../lib/types';
 import { modKey, noteTitle, shortTime, snippetToHtml } from '../lib/utils';
 import { useBackLayer } from '../lib/backLayers';
+import { viewedNotes } from '../lib/viewed';
+import { exportItems, noteMenuItems } from './NoteList';
+import { trapTab } from './ui';
 
 interface Item {
   key: string;
@@ -60,6 +57,8 @@ interface Item {
   detail?: string;
   snippet?: string;
   hint?: string;
+  /** Keys that do it ("Alt N"), shown only where there's a keyboard to press them on. */
+  keys?: string;
   run: () => void;
 }
 
@@ -70,7 +69,8 @@ function score(title: string, q: string): number {
   if (!q) return 1;
   const i = t.indexOf(q);
   if (i === 0) return 300 - t.length / 100;
-  if (i > 0) return (/\s|-|_/.test(t[i - 1]) ? 200 : 100) - i;
+  // The start of any word is as good as another (ties keep their order: notes by date, commands as listed).
+  if (i > 0) return /\s|-|_/.test(t[i - 1]) ? 200 : 100 - i;
   let pos = 0;
   for (const ch of q.replace(/\s+/g, '')) {
     pos = t.indexOf(ch, pos);
@@ -87,7 +87,6 @@ export function CommandPalette() {
   const openId = useApp((s) => s.noteId);
   const theme = useResolvedTheme();
   const updateSettings = useSettings((s) => s.update);
-  const savedSearches = useSettings((s) => s.savedSearches);
   const ready = useApp((s) => s.status === 'ready');
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchHit[]>([]);
@@ -95,8 +94,11 @@ export function CommandPalette() {
   const [index, setIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   const close = () => useApp.setState({ paletteOpen: false });
+  // A touch screen has no keyboard shortcuts to mention, and a phone's narrow box no room for the long hint.
+  const touchOnly = typeof window.matchMedia === 'function' && window.matchMedia('(hover: none)').matches;
   // Back (a phone's back gesture) closes it.
   useBackLayer(open, close);
   // Where focus was before the palette opened, to go back to when it closes (as a dialog does).
@@ -146,52 +148,22 @@ export function CommandPalette() {
 
   const current = openId ? notes[openId] : undefined;
 
+  // Worked out only while it's open: shut, it would do this over again for every save (it stays
+  // mounted, on a phone beside the note being written), templates and every note's title included.
   const commands: Item[] = useMemo(() => {
+    if (!open) return [];
     const m = modKey();
-    // Commands for the note that's open, so the keyboard reaches them without the menu.
+    // The open note's menu (NoteList's noteMenuItems), so the keyboard reaches it; not what opens a submenu.
     const noteCommands: Item[] =
       current && !current.deleted_at
-        ? [
-            {
-              key: 'n-pin',
-              group: 'This note',
-              icon: current.pinned ? <PinOff size={16} /> : <Pin size={16} />,
-              label: current.pinned ? 'Unpin this note' : 'Pin this note',
-              run: () => void updateNoteMeta(current.id, { pinned: !current.pinned }),
-            },
-            { key: 'n-history', group: 'This note', icon: <History size={16} />, label: 'Version history', run: () => useApp.setState({ historyFor: current.id }) },
-            { key: 'n-dup', group: 'This note', icon: <Copy size={16} />, label: 'Duplicate this note', run: () => void duplicateNote(current.id) },
-            {
-              key: 'n-export',
-              group: 'This note',
-              icon: <Download size={16} />,
-              label: 'Export as PDF or Markdown',
-              run: () => useApp.setState({ exportFor: current.id }),
-            },
-            {
-              key: 'n-link',
-              group: 'This note',
-              icon: <LinkIcon size={16} />,
-              label: 'Copy link to this note',
-              run: () => {
-                const url = `${location.origin}/note/${current.id}`;
-                // No clipboard here (an insecure page, an old browser): show the link to copy by hand.
-                if (!navigator.clipboard) {
-                  toast(url);
-                  return;
-                }
-                void navigator.clipboard.writeText(url).then(
-                  () => toast('Link copied', { kind: 'success' }),
-                  () => toast(url),
-                );
-              },
-            },
-            { key: 'n-trash', group: 'This note', icon: <Trash2 size={16} />, label: 'Move this note to trash', run: () => void trashNote(current.id) },
-          ]
+        ? noteMenuItems(current, folders, [
+            { label: 'Version history', icon: <History size={15} />, onSelect: () => useApp.setState({ historyFor: current.id }) },
+            ...exportItems(current.id),
+          ]).flatMap((it) => (it.label && it.onSelect ? [{ key: `a-${it.label}`, group: 'This note', icon: it.icon, label: it.label, run: it.onSelect }] : []))
         : [];
     return [
       ...noteCommands,
-      { key: 'c-new', group: 'Actions', icon: <Plus size={16} />, label: 'New note', hint: 'Alt N', run: () => void newNote() },
+      { key: 'c-new', group: 'Actions', icon: <Plus size={16} />, label: 'New note', keys: 'Alt N', run: () => void newNote() },
       { key: 'c-draw', group: 'Actions', icon: <PenTool size={16} />, label: 'New drawing', run: () => void newDrawingNote() },
       { key: 'c-diagram', group: 'Actions', icon: <Workflow size={16} />, label: 'New diagram', run: () => void newDiagramNote() },
       { key: 'c-daily', group: 'Actions', icon: <CalendarDays size={16} />, label: 'Open today’s journal', run: () => void openDailyNote() },
@@ -213,14 +185,6 @@ export function CommandPalette() {
       { key: 'c-pinned', group: 'Go to', icon: <Pin size={16} />, label: 'Pinned notes', run: () => setFilter({ kind: 'pinned' }) },
       { key: 'c-tasks', group: 'Go to', icon: <ListTodo size={16} />, label: 'Tasks', run: openTasks },
       { key: 'c-trash', group: 'Go to', icon: <Trash2 size={16} />, label: 'Trash', run: () => setFilter({ kind: 'trash' }) },
-      ...savedSearches.map((saved) => ({
-        key: `c-search-${saved.id}`,
-        group: 'Go to',
-        icon: <SearchCode size={16} />,
-        label: saved.name,
-        hint: 'Saved search',
-        run: () => setFilter({ kind: 'search', id: saved.id }),
-      })),
       {
         key: 'c-theme',
         group: 'Preferences',
@@ -233,22 +197,16 @@ export function CommandPalette() {
         group: 'Preferences',
         icon: <PanelLeft size={16} />,
         label: 'Toggle sidebar',
-        hint: `${m} \\`,
+        keys: `${m} \\`,
         run: () => updateSettings({ sidebarCollapsed: !useSettings.getState().sidebarCollapsed }),
       },
-      {
-        key: 'c-focus',
-        group: 'Preferences',
-        icon: <Maximize2 size={16} />,
-        label: 'Toggle focus mode',
-        run: () => useApp.setState((s) => ({ focusMode: !s.focusMode })),
-      },
-      { key: 'c-settings', group: 'Preferences', icon: <Settings size={16} />, label: 'Settings', hint: `${m} ,`, run: () => useApp.setState({ settingsOpen: true }) },
+      { key: 'c-settings', group: 'Preferences', icon: <Settings size={16} />, label: 'Settings', keys: `${m} ,`, run: () => useApp.setState({ settingsOpen: true }) },
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [theme, updateSettings, current, notes, folders, savedSearches]);
+  }, [open, theme, updateSettings, current, notes, folders]);
 
   const items: Item[] = useMemo(() => {
+    if (!open) return [];
     // Best matches first, so the five shown for a search are the five that fit it best.
     const matchedCommands = q
       ? commands
@@ -261,7 +219,17 @@ export function CommandPalette() {
     const live = Object.values(notes).filter((n) => !n.deleted_at);
     let titleMatches: NoteMeta[];
     if (!q) {
-      titleMatches = live.sort((a, b) => b.updated_at - a.updated_at).slice(0, 6);
+      // The notes opened last on this device, newest first, then those edited last: not the one open
+      // now, which is where the switcher is going from.
+      const recent: NoteMeta[] = [];
+      for (const id of viewedNotes()) {
+        const n = notes[id];
+        if (n && !n.deleted_at && id !== openId) recent.push(n);
+        if (recent.length === 6) break;
+      }
+      const listed = new Set(recent.map((n) => n.id));
+      const edited = live.filter((n) => !listed.has(n.id) && n.id !== openId).sort((a, b) => b.updated_at - a.updated_at);
+      titleMatches = [...recent, ...edited.slice(0, 6 - recent.length)];
     } else {
       titleMatches = live
         .map((n) => ({ n, s: score(noteTitle(n.title), q) }))
@@ -290,31 +258,87 @@ export function CommandPalette() {
         label: noteTitle(h.title),
         snippet: h.snippet,
         hint: shortTime(h.updated_at),
-        run: () => openNote(h.id),
+        run: () => openNote(h.id, { find: q }),
       }));
+    // Folders and tags whose names match what's typed (not just its letters in order): a way to go to
+    // one from the keyboard, or from Search on a phone without opening the drawer.
+    const placeItems: Item[] = [];
+    if (q) {
+      const tq = q.replace(/^#+/, '');
+      const byId = new Map(folders.map((f) => [f.id, f]));
+      folders
+        .map((f) => ({ f, s: score(f.name, q) }))
+        .filter((x) => x.s > 50)
+        .sort((a, b) => b.s - a.s || a.f.name.localeCompare(b.f.name))
+        .slice(0, 3)
+        .forEach(({ f }) => {
+          const parent = f.parent_id ? byId.get(f.parent_id) : undefined;
+          placeItems.push({
+            key: `f-${f.id}`,
+            group: 'Folders',
+            icon: <FolderIcon size={16} />,
+            label: f.name,
+            detail: parent ? `in ${parent.name}` : undefined,
+            run: () => setFilter({ kind: 'folder', id: f.id }),
+          });
+        });
+      if (tq) {
+        tagCounts(notes)
+          .map((t) => ({ t, s: score(t.tag, tq) }))
+          .filter((x) => x.s > 50)
+          .sort((a, b) => b.s - a.s || b.t.count - a.t.count)
+          .slice(0, 3)
+          .forEach(({ t }) =>
+            placeItems.push({
+              key: `g-${t.tag.toLowerCase()}`,
+              group: 'Tags',
+              icon: <Hash size={16} />,
+              label: t.tag,
+              hint: `${t.count} ${t.count === 1 ? 'note' : 'notes'}`,
+              run: () => setFilter({ kind: 'tag', tag: t.tag }),
+            }),
+          );
+      }
+    }
+    // Every note the search finds, in the note list.
+    const typedQuery = query.trim();
+    const allItems: Item[] =
+      typedQuery.length >= 2
+        ? [
+            {
+              key: 's-all',
+              group: 'Search',
+              icon: <Search size={16} />,
+              label: `Show all results for “${typedQuery}”`,
+              hint: 'In the note list',
+              run: () => searchAllNotes(typedQuery),
+            },
+          ]
+        : [];
     // Typing a title that doesn't exist yet offers to create it (also Ctrl/⌘ Enter at any time).
     const typed = query.trim();
-    const exists = live.some((n) => n.title.trim().toLowerCase() === typed.toLowerCase());
     const createItems: Item[] =
-      typed && !exists
+      typed && !titleIndex(notes).has(typed.toLowerCase())
         ? [
             {
               key: CREATE_KEY,
               group: 'Create',
               icon: <FilePlus size={16} />,
               label: `New note “${typed}”`,
-              hint: `${modKey()} Enter`,
+              keys: `${modKey()} Enter`,
               run: () => void createNote({ title: typed }).catch(toastError),
             },
           ]
         : [];
     return [
       ...noteItems,
+      ...placeItems,
       ...contentItems,
+      ...allItems,
       ...createItems,
       ...(q ? matchedCommands.slice(0, 5) : matchedCommands.filter((c) => c.group === 'Actions')),
     ];
-  }, [commands, commandMode, notes, q, query, hits, folderName]);
+  }, [open, commands, commandMode, notes, folders, openId, q, query, hits, folderName]);
 
   const noNotesFound = !commandMode && !!q && !items.some((i) => i.group === 'Notes' || i.group === 'Found in text');
 
@@ -335,18 +359,31 @@ export function CommandPalette() {
 
   return (
     <div className="overlay overlay-palette" onPointerDown={(e) => e.target === e.currentTarget && close()}>
-      <div className="palette" role="dialog" aria-modal="true" aria-label="Search and commands">
+      <div
+        ref={dialogRef}
+        className="palette"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search and commands"
+        // A dialog: Tab goes round its own controls, never to the page behind it. The list is no stop
+        // of its own: the arrow keys move through it from the box (aria-activedescendant).
+        onKeyDown={(e) => {
+          if (dialogRef.current) trapTab(e, dialogRef.current);
+        }}
+      >
         <div className="palette-input">
           <Search size={18} aria-hidden="true" />
           <input
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search notes, or type > for commands"
+            placeholder={touchOnly ? 'Search notes, folders and tags' : 'Search notes, folders and tags, or type > for commands'}
             aria-label="Search notes or commands"
             aria-controls="palette-list"
             aria-activedescendant={items[index] ? `pal-${items[index].key}` : undefined}
             onKeyDown={(e) => {
+              // Enter that ends a Chinese or Japanese word as it's typed isn't a choice.
+              if (e.nativeEvent.isComposing) return;
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setIndex((i) => Math.min(items.length - 1, i + 1));
@@ -359,9 +396,10 @@ export function CommandPalette() {
                 // note when nothing is typed.
                 const create = items.find((it) => it.key === CREATE_KEY);
                 const typed = query.trim().toLowerCase();
-                const existing = typed && !commandMode ? Object.values(notes).find((n) => !n.deleted_at && n.title.trim().toLowerCase() === typed) : undefined;
+                // The note a [[link]] with that title opens.
+                const existing = typed && !commandMode ? titleIndex(notes).get(typed) : undefined;
                 if (create) choose(create);
-                else if (existing) choose({ key: 'open', group: '', icon: null, label: '', run: () => openNote(existing.id) });
+                else if (existing) choose({ key: 'open', group: '', icon: null, label: '', run: () => openNote(existing) });
                 else if (!typed) choose({ key: 'new', group: '', icon: null, label: '', run: () => void newNote() });
               } else if (e.key === 'Enter') {
                 e.preventDefault();
@@ -376,8 +414,12 @@ export function CommandPalette() {
           <button type="button" className="palette-esc" onClick={close}>
             Esc
           </button>
+          {/* A phone's way out (shown there instead of Esc): an installed app on an iPhone has no Back. */}
+          <button type="button" className="palette-cancel" onClick={close}>
+            Cancel
+          </button>
         </div>
-        <div className="palette-list" id="palette-list" role="listbox" ref={listRef}>
+        <div className="palette-list" id="palette-list" role="listbox" aria-label="Results" ref={listRef}>
           {/* Also when only "New note …" or commands came up: a search that finds no note says so, with the tip. */}
           {(items.length === 0 || (noNotesFound && !searching)) && (
             <div className={`palette-empty${items.length ? ' is-inline' : ''}`}>
@@ -404,13 +446,16 @@ export function CommandPalette() {
                   role="option"
                   aria-selected={i === index}
                   className={`palette-item${i === index ? ' is-selected' : ''}`}
+                  tabIndex={-1}
+                  // Focus stays in the box, which the typing and arrow keys go to.
+                  onMouseDown={(e) => e.preventDefault()}
                   onMouseMove={() => i !== index && setIndex(i)}
                   onClick={() => choose(item)}
                 >
                   <span className="palette-icon">{item.icon}</span>
                   <span className="palette-text">
                     <span className="palette-label">
-                      {item.label}
+                      <span className="palette-name">{item.label}</span>
                       {item.detail && <span className="palette-detail">{item.detail}</span>}
                     </span>
                     {item.snippet && (
@@ -418,6 +463,7 @@ export function CommandPalette() {
                     )}
                   </span>
                   {item.hint && <span className="palette-hint">{item.hint}</span>}
+                  {item.keys && <span className="palette-hint palette-keys">{item.keys}</span>}
                   {i === index && <CornerDownLeft size={14} className="palette-enter" />}
                 </button>
               </div>

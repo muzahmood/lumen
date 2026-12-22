@@ -16,6 +16,8 @@ describe('cleanTags', () => {
     expect(cleanTags(['#a', 'A', 'b c', '', null, 'x'.repeat(70)])).toEqual(['a', 'b-c', 'x'.repeat(60)]);
     expect(cleanTags(Array.from({ length: 50 }, (_, i) => `t${i}`))).toHaveLength(40);
     expect(cleanTags('nope')).toEqual([]);
+    // Cut at 60 without splitting an emoji in half (a lone surrogate never matches, and breaks encodeURIComponent).
+    expect(cleanTags([`${'a'.repeat(59)}😀`])).toEqual(['a'.repeat(59)]);
   });
 });
 
@@ -42,7 +44,7 @@ describe('formulas in previews', () => {
 });
 
 describe('makeInfo', () => {
-  it('summarises thumbnail, tasks, diagrams, drawings and words', () => {
+  it('summarises thumbnail, tasks, diagrams and drawings', () => {
     const md = [
       '![v](/api/files/abcdef/clip.mp4)',
       '![p](/api/files/abcdef12/photo.png)',
@@ -54,7 +56,7 @@ describe('makeInfo', () => {
       '![d](/api/drawings/drawing1.svg)',
       'Three more words',
     ].join('\n');
-    expect(JSON.parse(makeInfo(md))).toEqual({ th: '/api/files/abcdef12/photo.png', t: [1, 2], d: 1, dr: 1, im: 1, w: expect.any(Number) });
+    expect(JSON.parse(makeInfo(md))).toEqual({ th: '/api/files/abcdef12/photo.png', t: [1, 2], d: 1, dr: 1, im: 1 });
   });
 
   it('never takes a thumbnail that climbs out of /api/files/ with ../', () => {

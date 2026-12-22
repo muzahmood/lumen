@@ -8,6 +8,7 @@
  * link to, never anything added or changed in the last week, and deletes only what was agreed to.
  */
 import { api, currentCodec } from './api';
+import { readLocalText } from './localText';
 import { confirmDialog, toast, toastError, type DialogRequest } from './store';
 import { formatBytes } from './utils';
 
@@ -17,32 +18,30 @@ function linksIn(text: string, into: Set<string>) {
   for (const m of text.matchAll(LINK)) into.add(m[1]);
 }
 
-/** Edits this device hasn't sent yet (any tab's): they may link to a file the server's copy doesn't. */
-function draftLinks(into: Set<string>) {
+/**
+ * Edits this device hasn't sent yet (any tab's drafts, and this tab's own as it holds them, which a full
+ * storage may have kept from its draft): they may link to a file the server's copy doesn't.
+ */
+async function draftLinks(into: Set<string>) {
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k?.startsWith('kb.draft.')) linksIn(localStorage.getItem(k) ?? '', into);
+      if (k?.startsWith('kb.draft.')) linksIn(readLocalText(k) ?? '', into);
     }
   } catch {
     /* no storage here: no drafts either */
   }
+  const { unsentTexts } = await import('./saver');
+  for (const text of unsentTexts()) linksIn(text, into);
 }
 
 /** What every note links to (the trash too), and this device's unsent edits. */
 async function noteLinks(): Promise<Set<string>> {
   const c = currentCodec();
-  // Encrypted: from the copy of every note kept on this device, which also counts drafts and refuses
-  // to answer when a note can't be read.
-  if (c) return new Set(await c.referencedFiles());
-  const ids = new Set<string>();
-  for (let after = 0; ; ) {
-    const page = await api.exportNotes(after);
-    for (const n of page.notes) linksIn(n.content, ids);
-    if (page.next === null) break;
-    after = page.next;
-  }
-  draftLinks(ids);
+  if (!c) throw new Error('Unlock Lumen on this device first.');
+  // From the copy of every note kept on this device, which refuses to answer when a note can't be read.
+  const ids = new Set(await c.referencedFiles());
+  await draftLinks(ids);
   return ids;
 }
 
@@ -54,8 +53,8 @@ async function versionLinks(): Promise<Set<string>> {
   for (let after = 0; ; ) {
     const page = await api.exportVersions(after);
     for (const v of page.versions) {
-      // Readable as stored (a library not encrypted, or a version put there some other way): what it
-      // links to counts all the same, so its files are kept.
+      // Readable as stored (a version put there some other way): what it links to counts all the same,
+      // so its files are kept.
       if (!v.enc) linksIn(v.content, ids);
       else if (!c) unreadable++;
       else {

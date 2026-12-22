@@ -8,7 +8,7 @@
 import { env } from 'cloudflare:workers';
 import { describe, expect, it, vi } from 'vitest';
 import { row, withEnv } from './api-helpers';
-import { get, LOCAL, patch, post } from './helpers';
+import { cipher, del, get, LOCAL, patch, post, sealedFields, testId } from './helpers';
 
 const NOW = 1_700_000_000_000;
 
@@ -68,33 +68,34 @@ describe('a database made by the first version', () => {
     // The next request (same Worker instance) tries the upgrade again, and it goes through.
     const boot = await withEnv({}, `${LOCAL}/api/bootstrap`);
     expect(boot.status).toBe(200);
-    expect(await schemaVersion()).toBe('7');
+    expect(await schemaVersion()).toBe('12');
     expect(await columns('notes')).toEqual(expect.arrayContaining(['enc', 'sealed', 'kgen', 'saves']));
     expect(await columns('files')).toEqual(expect.arrayContaining(['enc', 'sealed', 'kgen', 'blob']));
     expect(await columns('drawings')).toEqual(expect.arrayContaining(['enc', 'sealed', 'kgen']));
+    expect(await row(`SELECT name FROM sqlite_master WHERE name = 'blob_gc'`)).toBeNull();
+    // Nothing readable reaches the server any more: the full-text index, its triggers and the indexes that counted
+    // what was still unencrypted are gone.
+    const gone = ['notes_fts', 'notes_ai', 'notes_ad', 'notes_au', 'notes_enc_idx', 'note_versions_enc_idx', 'folders_enc_idx', 'files_enc_idx', 'drawings_enc_idx'];
+    expect((await env.DB.prepare(`SELECT name FROM sqlite_master WHERE name IN (${gone.map(() => '?').join(',')}) OR name LIKE 'notes_fts%'`).bind(...gone).all()).results).toEqual([]);
 
     const note = boot.body.notes.find((n: { id: string }) => n.id === 'oldnote1');
     expect(note).toMatchObject({ title: 'Lighthouse keeper', folder_id: 'oldfold1', tags: ['coast'], pinned: true, version: 3, enc: false });
     expect(boot.body.folders).toEqual([expect.objectContaining({ id: 'oldfold1', name: 'Archive', enc: false })]);
-    expect(boot.body.encryption.on).toBe(false);
     expect((await get('/notes/oldnote1')).body.content).toBe('The lamp needs trimming at dusk');
     expect((await get('/notes/oldnote1/versions')).body.versions).toHaveLength(1);
     expect((await get('/files')).body.files).toEqual([expect.objectContaining({ id: 'oldfile1', name: 'map.png', enc: false })]);
     expect((await get('/drawings')).body.drawings).toEqual([expect.objectContaining({ id: 'olddraw1', enc: false })]);
   });
 
-  it('keeps searching the upgraded notes, and the replaced search triggers follow edits', async () => {
-    expect((await get('/search?q=lamp')).body.results.map((r: { id: string }) => r.id)).toEqual(['oldnote1']);
-    const saved = await patch('/notes/oldnote1', { content: 'Fog horn drill on Tuesdays', baseVersion: 3 });
-    expect(saved.status).toBe(200);
-    expect((await get('/search?q=lamp')).body.results).toEqual([]);
-    expect((await get('/search?q=horn')).body.results.map((r: { id: string }) => r.id)).toEqual(['oldnote1']);
-    // New notes made after the upgrade are found too, and leave the index when deleted.
-    const fresh = await post('/notes', { title: 'Tide tables', content: 'Spring tides peak' });
-    expect((await get('/search?q=tides')).body.results.map((r: { id: string }) => r.id)).toEqual([fresh.body.id]);
-    await post(`/notes/${fresh.body.id}/trash`);
-    await post('/trash/empty');
-    expect((await get('/search?q=tides')).body.results).toEqual([]);
+  it('still saves, trashes and deletes notes with the index gone, and keeps the old readable note from being edited', async () => {
+    const id = testId();
+    expect((await post('/notes', { id, enc: true, content: cipher(), sealed: sealedFields() })).status).toBe(201);
+    expect((await patch(`/notes/${id}`, { enc: true, content: cipher(), baseVersion: 1 })).body.version).toBe(2);
+    await post(`/notes/${id}/trash`);
+    expect((await post('/trash/empty')).body.deleted).toBe(1);
+    expect((await patch('/notes/oldnote1', { content: 'Fog horn drill on Tuesdays', baseVersion: 3 })).body.error).toBe('encryption_required');
+    expect((await patch('/notes/oldnote1', { pinned: false })).body.pinned).toBe(false);
+    expect((await del('/notes/oldnote1')).body).toEqual({ ok: true, deleted: true });
   });
 
   it('isn’t migrated again once it’s at the latest version', async () => {
@@ -111,7 +112,7 @@ describe('a database made by the first version', () => {
     await ensureSchema(watching);
     await ensureSchema(watching);
     expect(seen).toEqual([]);
-    expect(await schemaVersion()).toBe('7');
+    expect(await schemaVersion()).toBe('12');
   });
 
   /** The real database, except for how reading the schema version goes (`read` answers instead). */
@@ -137,10 +138,10 @@ describe('a database made by the first version', () => {
     const flaky = versionReads((real) => (fail ? ((fail = false), Promise.reject(new Error('D1_ERROR: Network connection lost.'))) : real()));
     await expect(ensureSchema(flaky)).rejects.toThrow(/Network connection lost/);
     // Nothing was migrated again or marked as older, so the next try finds the database as it was.
-    expect(await schemaVersion()).toBe('7');
+    expect(await schemaVersion()).toBe('12');
     await ensureSchema(flaky);
-    expect(await schemaVersion()).toBe('7');
-    expect((await get('/notes/oldnote1')).status).toBe(200);
+    expect(await schemaVersion()).toBe('12');
+    expect((await get('/files')).status).toBe(200);
   });
 
   it('carries on when another Worker instance applied a migration first, and never marks the version lower', async () => {
@@ -151,15 +152,15 @@ describe('a database made by the first version', () => {
     let stale = true;
     const behind = versionReads((real) => (stale ? ((stale = false), Promise.resolve({ value: '1' })) : real()));
     await ensureSchema(behind);
-    expect(await schemaVersion()).toBe('7');
+    expect(await schemaVersion()).toBe('12');
 
-    // An instance that read 0 re-runs migration 1 (all IF NOT EXISTS): its version write leaves 6 alone.
+    // An instance that read 0 re-runs migration 1 (all IF NOT EXISTS): its version write leaves the newer one alone.
     vi.resetModules();
     const fresh = await import('../../worker/schema');
     let zero = true;
     const fromScratch = versionReads((real) => (zero ? ((zero = false), Promise.resolve(null)) : real()));
     await fresh.ensureSchema(fromScratch);
-    expect(await schemaVersion()).toBe('7');
+    expect(await schemaVersion()).toBe('12');
     expect((await get('/bootstrap')).status).toBe(200);
   });
 });

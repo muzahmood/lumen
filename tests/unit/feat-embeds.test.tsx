@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 /**
- * Other notes shown inside a note (src/lib/embeds.ts, markdown.ts, Preview.tsx, NotePeek.tsx):
+ * Other notes shown inside a note (src/lib/embeds.ts, markdown.ts, Preview.tsx):
  * "![[Note]]" embeds in reading view, filled in from this device's copy (or fetched and decrypted
- * here), read-only, never inside themselves; and the preview shown on resting over a [[link]].
+ * here), read-only, never inside themselves.
  */
-import { click, mount, resetMedia, setMedia, settle, unmountAll } from './ui-note-helpers';
+import { click, mount, resetMedia, settle, unmountAll } from './ui-note-helpers';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Preview } from '../../src/components/Preview';
@@ -23,7 +23,7 @@ function note(id: string, title: string, content: string | null, extra: Record<s
   if (content !== null) noteCache.set(id, { ...meta, content } as never);
 }
 const resolveTitle = (t: string) => ids[t.toLowerCase()] ?? null;
-const opts = (within: string[] = []) => ({ resolveTitle, breaks: true, remoteImages: 'load' as const, theme: 'light' as const, within });
+const opts = (within: string[] = []) => ({ resolveTitle, remoteImages: 'load' as const, theme: 'light' as const, within });
 
 function rendered(src: string) {
   const div = document.createElement('div');
@@ -79,6 +79,63 @@ describe('a heading’s part of a note', () => {
     expect(noteSection(md, 'Not a heading')).toBeNull();
     expect(noteSection(md, 'Autumn')).toBeNull();
   });
+
+  it('finds every heading reading view gives an id, by the words a link to it would use', () => {
+    const blocks = [
+      '## See [docs](https://example.com)\na',
+      '## About [[Garden|the garden]]\nb',
+      '## Area $r^2$\nc',
+      'Underlined\n----------\nd',
+      '   ## Indented\ne',
+      '> ## Quoted\n> f',
+      '> [!note] Aside\n> ## In a callout\n> g',
+      '## Rights (c) 2026\nh',
+    ];
+    const text = blocks.join('\n\n');
+    const cases: Array<[string, string]> = [
+      ['See docs', blocks[0]],
+      ['About the garden', blocks[1]],
+      ['Area', blocks[2]],
+      ['Underlined', blocks[3]],
+      ['Indented', blocks[4]],
+      // To the line before the next heading: here, the callout's title.
+      ['Quoted', `${blocks[5]}\n\n> [!note] Aside`],
+      ['In a callout', '> ## In a callout\n> g'],
+      // As typed, (c) and all, and by the id typography gave it (© isn't a letter).
+      ['Rights (c) 2026', blocks[7]],
+      ['rights-2026', blocks[7]],
+    ];
+    for (const [heading, part] of cases) expect(noteSection(text, heading), heading).toBe(part);
+    // Lines end as markdown-it ends them, a lone \r too.
+    expect(noteSection(text.replace(/\n/g, '\r'), 'Area')).toBe(blocks[2]);
+  });
+
+  it('is what a [[Note#Heading]] link reaches: the same id as the heading it names', () => {
+    note('rights123', 'Rights', '## Rights (c) 2026\n\ntext');
+    const target = document.createElement('div');
+    target.innerHTML = renderMarkdown('## Rights (c) 2026');
+    const id = target.querySelector('h2')!.id;
+    expect(id).toBe('h-rights-2026');
+    const links = rendered('[[Rights#Rights (c) 2026]] ![[Rights#Rights (c) 2026]] [[#Rights (c) 2026]]');
+    expect([...links.querySelectorAll('a')].map((a) => a.getAttribute('href')!.split('#')[1])).toEqual([id, id, id]);
+  });
+});
+
+describe('footnotes in another note shown here', () => {
+  it('are listed once, even when the note is rendered again once maths has loaded', async () => {
+    const env = { resolveTitle };
+    const src = 'Text.[^a] More.[^b]\n\n[^a]: First.\n[^b]: Second.';
+    renderMarkdown(src, env);
+    const again = document.createElement('div');
+    again.innerHTML = renderMarkdown(src, env);
+    expect(again.querySelectorAll('.footnote-item')).toHaveLength(2);
+    expect([...again.querySelectorAll('.footnote-ref a')].map((a) => a.textContent)).toEqual(['[1]', '[2]']);
+
+    note('maths1234', 'Maths', `${src}\n\n$x^2$`);
+    const div = rendered('![[Maths]]');
+    await hydrateEmbeds(div, opts());
+    expect(div.querySelectorAll('.kb-embed-body .footnote-item')).toHaveLength(2);
+  });
 });
 
 describe('filling embeds in', () => {
@@ -92,11 +149,10 @@ describe('filling embeds in', () => {
     const body = embed.querySelector('.kb-embed-body')!;
     expect(body.textContent).toContain('dig the beds');
     expect(body.textContent).not.toContain('water');
-    // Its tick boxes, diagram editing and heading ids are its own note's, not this one's.
+    // Its tick boxes and heading ids are its own note's, not this one's.
     const box = body.querySelector<HTMLInputElement>('input.kb-task-box')!;
     expect(box.disabled).toBe(true);
     expect(box.hasAttribute('data-task-line')).toBe(false);
-    expect(body.querySelector('[data-action="edit-mermaid"]')).toBeNull();
     expect(body.querySelector('[id]')).toBeNull();
     expect(body.querySelector('[data-line]')).toBeNull();
     expect(get).not.toHaveBeenCalled();
@@ -145,6 +201,30 @@ describe('filling embeds in', () => {
     await hydrateEmbeds(deep, opts());
     expect(deep.querySelectorAll('.kb-embed.is-filled')).toHaveLength(MAX_EMBED_DEPTH);
   });
+
+  it('shows at most a hundred in all, however many each embedded note embeds (a dozen of a dozen of a dozen stopped the page)', async () => {
+    note('fanb00001', 'B', '![[C]]\n'.repeat(12));
+    note('fanc00001', 'C', '![[D]]\n'.repeat(12));
+    note('fand00001', 'D', 'leaf');
+    const div = rendered('![[B]]\n'.repeat(12));
+    await hydrateEmbeds(div, opts(['fana00001']));
+    expect(div.querySelectorAll('.kb-embed.is-filled')).toHaveLength(100);
+    expect(div.querySelector('.kb-embed.is-unshown')!.getAttribute('title')).toMatch(/too many/);
+  });
+
+  it('keeps a note shown inside an embedded one up to date, and its #links from jumping in this note', async () => {
+    note('outer1234', 'Outer', 'outer ![[Inner]]');
+    note('inner1234', 'Inner', 'old inner[^1] [[#Part]] [[Nowhere]]\n\n[^1]: its note');
+    const div = rendered('![[Outer]]');
+    await hydrateEmbeds(div, opts(['host12345']));
+    const inner = () => div.querySelector('.kb-embed-body .kb-embed-body')!;
+    expect(inner().textContent).toContain('old inner');
+    expect(inner().querySelectorAll('a[href^="#"]:not([data-wikilink-new])')).toHaveLength(0);
+    expect(inner().querySelector('a[data-wikilink-new]')!.getAttribute('href')).toBe('#');
+    note('inner1234', 'Inner', 'new inner', { version: 2 });
+    await hydrateEmbeds(div, opts(['host12345']));
+    expect(inner().textContent).toContain('new inner');
+  });
 });
 
 describe('in reading view', () => {
@@ -169,47 +249,5 @@ describe('in reading view', () => {
     await act(async () => note('chores123', 'Chores', 'new words', { version: 2 }));
     await settle(40);
     expect(container.querySelector('.kb-embed-body')!.textContent).toContain('new words');
-  });
-});
-
-describe('the preview on resting over a link', () => {
-  async function hoverLink(link: Element) {
-    await act(async () => {
-      link.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    });
-  }
-
-  it('appears after a moment, with the note’s title and start, and goes when the pointer leaves', async () => {
-    await setMedia('(hover: hover) and (pointer: fine)', true);
-    note('garden1234', 'Garden', '# Garden\n\nBeds by the wall.');
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const { container } = await mount(<Preview source="See [[Garden]]." noteId="host12345" />);
-    const link = container.querySelector('a.kb-wikilink')!;
-    await hoverLink(link);
-    expect(document.querySelector('.note-peek')).toBeNull();
-    await act(async () => vi.advanceTimersByTime(500));
-    vi.useRealTimers();
-    await settle(30);
-    const peek = document.querySelector<HTMLElement>('.note-peek')!;
-    expect(peek.getAttribute('role')).toBe('tooltip');
-    expect(peek.querySelector('.note-peek-title')!.textContent).toBe('Garden');
-    expect(peek.textContent).toContain('Beds by the wall.');
-    expect(link.getAttribute('aria-describedby')).toBe('note-peek');
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    await act(async () => {
-      link.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
-      vi.advanceTimersByTime(300);
-    });
-    expect(document.querySelector('.note-peek')).toBeNull();
-    expect(link.hasAttribute('aria-describedby')).toBe(false);
-  });
-
-  it('doesn’t appear on a touch screen (a tap opens the note)', async () => {
-    note('garden1234', 'Garden', 'Beds');
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const { container } = await mount(<Preview source="See [[Garden]]." />);
-    await hoverLink(container.querySelector('a.kb-wikilink')!);
-    await act(async () => vi.advanceTimersByTime(1000));
-    expect(document.querySelector('.note-peek')).toBeNull();
   });
 });

@@ -6,8 +6,11 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  decryptBytes,
+  encryptBytes,
   encryptText,
   formatRecoveryKey,
+  fromBase64Url,
   newMasterKey,
   passphraseKey,
   randomBytes,
@@ -82,6 +85,27 @@ describe('encrypted backups', () => {
     const file = await bytesOf(await sealBackup(zip, master, data, 0));
     file[file.length - 5] ^= 1;
     await expect(openSealedBackup(readSealedBackup(file)!, [master])).rejects.toThrow(/damaged/);
+  });
+
+  // Made without a joined copy of the whole library in memory, but laid out exactly as before.
+  it('is laid out as it always was: backups made before open, and new ones are what earlier versions read', async () => {
+    const { master, data } = await keyring('pass phrase one');
+    // One made the way earlier versions made it: the body's IV and ciphertext joined in one array.
+    const own = (await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])) as CryptoKey;
+    const raw = new Uint8Array(await crypto.subtle.exportKey('raw', own));
+    const header = new TextEncoder().encode(
+      JSON.stringify({ format: 'lumen-backup', v: 1, created: 1, gen: 0, keyring: data, key: toBase64Url(await encryptBytes(master, raw, 'lumen/1/backup/key')) }),
+    );
+    const length = new Uint8Array(4);
+    new DataView(length.buffer).setUint32(0, header.length);
+    const old = await bytesOf(new Blob([new TextEncoder().encode('LUMENBK1'), length, header, await encryptBytes(own, zip, 'lumen/1/backup/body')] as BlobPart[]));
+    expect(text(await openSealedBackup(readSealedBackup(old)!, [master]))).toBe(ZIP_TEXT);
+
+    // A new one: its body, after the header, is that same IV and ciphertext, read as one by decryptBytes.
+    const sealed = readSealedBackup(await bytesOf(await sealBackup(zip, master, data, 0)))!;
+    const itsKey = await decryptBytes(master, fromBase64Url(sealed.header.key), 'lumen/1/backup/key');
+    const body = await decryptBytes(await crypto.subtle.importKey('raw', itsKey as BufferSource, 'AES-GCM', false, ['decrypt']), sealed.body, 'lumen/1/backup/body');
+    expect(text(body)).toBe(ZIP_TEXT);
   });
 
   it('tells a plain .zip from an encrypted backup', () => {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, errorMessage } from '../lib/api';
-import { flush } from '../lib/saver';
+import { flush, setAsideUnsaved, settleAt } from '../lib/saver';
 import { confirmDialog, noteCache, toast, useApp } from '../lib/store';
 import type { VersionInfo } from '../lib/types';
 import { formatBytes, fullDate, relativeTime } from '../lib/utils';
@@ -69,10 +69,19 @@ export function HistoryDialog() {
     });
     if (!ok) return;
     try {
+      // Edits here not saved yet (offline, failing, or waiting on a choice) go into history first, and
+      // then don't come back over the restored text.
+      if (!(await setAsideUnsaved(noteId))) {
+        toast('Your unsaved edits couldn’t be kept in the note’s history, so nothing was restored. Try again once you’re online.', {
+          kind: 'error',
+        });
+        return;
+      }
       const current = noteCache.get(noteId) ?? (await api.getNote(noteId));
       // A title that couldn't be decrypted stays as it is rather than being replaced by a blank.
       const title = content.titleUnreadable ? undefined : content.title;
       const meta = await api.updateNote(noteId, { ...(title !== undefined ? { title } : {}), content: content.content, force: true, snapshot: true });
+      settleAt(noteId, meta.version, { title: title ?? current.title, content: content.content });
       noteCache.set(noteId, { ...current, ...meta, ...(title !== undefined ? { title } : {}), content: content.content });
       // Remount the note view so the editor picks up the restored text.
       useApp.setState((s) => ({ notes: { ...s.notes, [noteId]: meta }, reloadToken: s.reloadToken + 1 }));
@@ -90,7 +99,7 @@ export function HistoryDialog() {
       title="Version history"
       description="Pick a snapshot to see what’s changed since, then restore it if you need it back."
       onClose={close}
-      className="history-modal"
+      className={`history-modal${versions?.length === 0 ? ' is-empty' : ''}`}
       footer={
         <>
           <span className="footer-note">A snapshot is kept every 10 minutes while you edit, up to 50 per note.</span>
@@ -98,9 +107,11 @@ export function HistoryDialog() {
           <button type="button" className="btn btn-ghost" onClick={close}>
             Close
           </button>
-          <button type="button" className="btn btn-primary" disabled={!content} onClick={() => void restore()}>
-            Restore this version
-          </button>
+          {!(versions && versions.length === 0) && (
+            <button type="button" className="btn btn-primary" disabled={!content} onClick={() => void restore()}>
+              Restore this version
+            </button>
+          )}
         </>
       }
     >
@@ -117,6 +128,8 @@ export function HistoryDialog() {
                 <button
                   type="button"
                   className={`history-item${selected === v.id ? ' is-active' : ''}`}
+                  // Which one is picked is said, not only shown by its colour.
+                  aria-pressed={selected === v.id}
                   onClick={() => setSelected(v.id)}
                   title={fullDate(v.created_at)}
                 >
@@ -146,11 +159,12 @@ export function HistoryDialog() {
             {!content ? (
               <Spinner />
             ) : view === 'changes' ? (
+              // What restoring would change: from the note now to this version.
               <DiffView
-                before={{ title: content.titleUnreadable ? currentTitle : content.title, content: content.content }}
-                after={{ title: currentTitle, content: knownText(noteId)?.content ?? '' }}
-                beforeLabel="In this version"
-                afterLabel="In the note now"
+                before={{ title: currentTitle, content: knownText(noteId)?.content ?? '' }}
+                after={{ title: content.titleUnreadable ? currentTitle : content.title, content: content.content }}
+                beforeLabel="In the note now"
+                afterLabel="In this version"
               />
             ) : (
               <>

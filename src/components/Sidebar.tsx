@@ -1,4 +1,4 @@
-import { useMemo, useState, type DragEvent, type ReactNode } from 'react';
+import { memo, useCallback, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import {
   CalendarDays,
   ChevronDown,
@@ -10,7 +10,6 @@ import {
   FolderPlus,
   Hash,
   House,
-  Inbox,
   LayoutTemplate,
   ListTodo,
   MoreHorizontal,
@@ -20,23 +19,19 @@ import {
   Pin,
   Plus,
   Search,
-  SearchCode,
   Settings,
   Trash2,
   Workflow,
   X,
 } from 'lucide-react';
 import { useUnsynced } from '../lib/saver';
-import { useMediaQuery, useSettings, type SavedSearch } from '../lib/settings';
+import { useMediaQuery, useSettings } from '../lib/settings';
 import {
   createFolder,
-  createNote,
-  deleteFolder,
-  deleteSavedSearch,
-  editSavedSearch,
   folderDescendants,
   goHome,
   moveFolder,
+  moveNotes,
   newDiagramNote,
   newDrawingNote,
   newNote,
@@ -45,47 +40,35 @@ import {
   openTasks as showTasks,
   promptRenameTag,
   removeTag,
-  renameFolder,
-  renameSavedSearch,
   setFilter,
-  toastError,
-  updateNoteMeta,
+  trashNotes,
   updateNotesMeta,
   useApp,
 } from '../lib/store';
 import { isTemplate, newFromTemplate, newNoteTemplates, newTemplate } from '../lib/journal';
+import { tagCounts } from '../lib/titles';
 import type { Folder, ListFilter } from '../lib/types';
 import { initialOf, modKey, noteTitle } from '../lib/utils';
-import { IconButton, MenuButton, MenuPopover, type MenuItem } from './ui';
+import { folderChildren, folderOptions } from './folderMenus';
+import { IconButton, MenuButton, MenuPopover, usePressMenu, type MenuItem } from './ui';
 
 export const NOTE_DRAG = 'application/x-kb-note';
 
-/** Notes dropped on a folder (one, or several chosen together: ids comma-separated) move into it. */
-function moveDropped(ids: string, patch: { folder_id: string | null }) {
-  const list = ids.split(',').filter(Boolean);
-  return list.length === 1 ? updateNoteMeta(list[0], patch) : updateNotesMeta(list.map((id) => ({ id, patch })));
-}
 const FOLDER_DRAG = 'application/x-kb-folder';
 
 function sameFilter(a: ListFilter, b: ListFilter) {
   if (a.kind !== b.kind) return false;
   if (a.kind === 'folder' && b.kind === 'folder') return a.id === b.id;
   if (a.kind === 'tag' && b.kind === 'tag') return a.tag.toLowerCase() === b.tag.toLowerCase();
-  if (a.kind === 'search' && b.kind === 'search') return a.id === b.id;
   return true;
 }
 
 export const APP_NAME = 'Lumen';
 
-/** The wordmark's class: a name drawn only from the letters the cut-down face has uses that face alone (app.css). */
-export function wordmarkClass(name: string): string {
-  return /^[Lumen]+$/.test(name) ? 'wordmark is-cut' : 'wordmark';
-}
-
 /**
  * The Lumen mark: an open notebook with a red ribbon marking your place, on a lapis tile. It is a
  * bayaz, the personal notebook in which readers in the Urdu and Persian tradition copied the lines
- * worth keeping. Brand colors are fixed so the logo stays recognisable whatever accent is chosen.
+ * worth keeping.
  * Same drawing as public/icon.svg, worker/gate.ts and scripts/make-icons.mjs.
  */
 export function BrandMark({ size = 28 }: { size?: number }) {
@@ -102,7 +85,7 @@ export function BrandMark({ size = 28 }: { size?: number }) {
 
 export function newItems(): MenuItem[] {
   return [
-    { label: 'Note', icon: <FileText size={15} />, hint: 'Alt N', onSelect: () => void newNote() },
+    { label: 'Note', icon: <FileText size={15} />, keys: 'Alt N', onSelect: () => void newNote() },
     { label: 'Drawing', icon: <PenTool size={15} />, onSelect: () => void newDrawingNote() },
     { label: 'Diagram', icon: <Workflow size={15} />, onSelect: () => void newDiagramNote() },
     { separator: true },
@@ -179,7 +162,8 @@ function useShownPanes() {
   return { main: !isPhone || tab === 'home', list: !isPhone || tab === 'notes' };
 }
 
-function FolderRow({
+// Memoised: a save that changes no folder's count (nearly every one) leaves the folder tree be.
+const FolderRow = memo(function FolderRow({
   folder,
   depth,
   childrenMap,
@@ -195,6 +179,13 @@ function FolderRow({
   const expanded = useSettings((s) => s.expandedFolders);
   const update = useSettings((s) => s.update);
   const [over, setOver] = useState(false);
+  // Its menu (as from ⋯) where it was right-clicked or long-pressed.
+  const [pressed, setPressed] = useState<{ x: number; y: number } | null>(null);
+  const closePressed = useCallback(() => setPressed(null), []);
+  const press = usePressMenu((_, at) => {
+    setPressed(at);
+    return true;
+  });
   const kids = childrenMap.get(folder.id) ?? [];
   const isOpen = expanded.includes(folder.id);
   const shown = useShownPanes();
@@ -203,51 +194,14 @@ function FolderRow({
   const toggle = () =>
     update({ expandedFolders: isOpen ? expanded.filter((id) => id !== folder.id) : [...expanded, folder.id] });
 
-  const moveTargets = (): MenuItem[] => {
-    const banned = folderDescendants(folders, folder.id);
-    const items: MenuItem[] = [
-      { heading: 'Move folder to' },
-      { label: 'Top level', icon: <Inbox size={15} />, checked: !folder.parent_id, onSelect: () => void moveFolder(folder, null) },
-    ];
-    const walk = (parent: string | null, d: number) => {
-      for (const f of childrenMap.get(parent) ?? []) {
-        if (banned.has(f.id)) continue;
-        items.push({
-          label: f.name,
-          icon: <FolderIcon size={15} />,
-          indent: d,
-          checked: folder.parent_id === f.id,
-          onSelect: () => void moveFolder(folder, f.id),
-        });
-        walk(f.id, d + 1);
-      }
-    };
-    walk(null, 0);
-    return items;
-  };
-
-  const menu = (): MenuItem[] => [
-    { label: 'New note here', icon: <Plus size={15} />, onSelect: () => void createNote({ folder_id: folder.id }).catch(toastError) },
-    {
-      label: 'New subfolder',
-      icon: <FolderPlus size={15} />,
-      onSelect: async () => {
-        const f = await createFolder(folder.id);
-        if (f && !isOpen) toggle();
-      },
-    },
-    { label: 'Rename', icon: <Pencil size={15} />, onSelect: () => void renameFolder(folder) },
-    { separator: true },
-    ...moveTargets(),
-    { separator: true },
-    { label: 'Delete folder', icon: <Trash2 size={15} />, danger: true, onSelect: () => void deleteFolder(folder) },
-  ];
+  const menu = (): MenuItem[] => folderOptions(folder, { onSubfolder: () => !isOpen && toggle() });
 
   return (
     <>
       <div
         className={`nav-row${active ? ' is-active' : ''}${over ? ' is-drop' : ''}`}
         style={{ paddingLeft: depth * 14 }}
+        {...press}
         draggable
         onDragStart={(e) => {
           e.dataTransfer.setData(FOLDER_DRAG, folder.id);
@@ -265,7 +219,7 @@ function FolderRow({
           setOver(false);
           const noteIds = e.dataTransfer.getData(NOTE_DRAG);
           if (noteIds) {
-            void moveDropped(noteIds, { folder_id: folder.id });
+            void moveNotes(noteIds.split(','), folder.id);
             return;
           }
           const folderId = e.dataTransfer.getData(FOLDER_DRAG);
@@ -277,7 +231,7 @@ function FolderRow({
       >
         <button
           type="button"
-          className={`nav-item${active ? ' is-active' : ''}`}
+          className={`nav-item folder-item${active ? ' is-active' : ''}`}
           onClick={() => setFilter({ kind: 'folder', id: folder.id })}
           aria-current={active ? 'page' : undefined}
           aria-expanded={kids.length ? isOpen : undefined}
@@ -290,8 +244,9 @@ function FolderRow({
             }
           }}
         >
-          {/* A mouse shortcut only: no control inside the folder's button, which opens and closes its
-              subfolders from the keyboard (→ ←) and says so (aria-expanded). */}
+          {/* Its chevron, always shown beside a folder with subfolders, opens and closes them for a
+              pointer or a finger (44px across on touch screens: app.css). No control inside the folder's
+              button: from the keyboard, → and ← do it, and aria-expanded says which it is. */}
           <span
             className={`nav-icon folder-toggle${kids.length ? ' has-kids' : ''}`}
             onClick={(e) => {
@@ -308,22 +263,81 @@ function FolderRow({
         </button>
         <MenuButton label={`${folder.name} options`} icon={<MoreHorizontal size={15} />} items={menu} className="nav-more" />
       </div>
+      {pressed && <MenuPopover anchor={pressed} items={menu()} onClose={closePressed} label={`${folder.name} options`} />}
       {isOpen &&
         kids.map((k) => <FolderRow key={k.id} folder={k} depth={depth + 1} childrenMap={childrenMap} counts={counts} />)}
     </>
   );
+});
+
+interface LibraryCounts {
+  counts: Map<string, number>;
+  tags: Array<{ tag: string; count: number }>;
+  all: number;
+  pinned: number;
+  trash: number;
+  openTasks: number;
 }
+
+/** Whether two counts say the same, so the earlier (and what was drawn from it) can be kept. */
+function sameCounts(a: LibraryCounts, b: LibraryCounts): boolean {
+  if (a.all !== b.all || a.pinned !== b.pinned || a.trash !== b.trash || a.openTasks !== b.openTasks) return false;
+  if (a.counts.size !== b.counts.size || a.tags.length !== b.tags.length) return false;
+  for (const [id, n] of a.counts) if (b.counts.get(id) !== n) return false;
+  return a.tags.every((t, i) => t.tag === b.tags[i].tag && t.count === b.tags[i].count);
+}
+
+/** The library's tags with how many notes have each, as pills: memoised, so a save leaves them be. */
+const TagCloud = memo(function TagCloud({
+  tags,
+  activeTag,
+  onMenu,
+}: {
+  tags: Array<{ tag: string; count: number }>;
+  /** The tag the list shows (lowercase), if any. */
+  activeTag: string | null;
+  onMenu: (menu: { x: number; y: number; tag: string }) => void;
+}) {
+  // For the whole tag list: which one was pressed comes from the target.
+  const tagPress = usePressMenu((target, at) => {
+    const tag = target.closest<HTMLElement>('.tag-pill[data-tag]')?.dataset.tag;
+    if (tag === undefined) return false;
+    onMenu({ ...at, tag });
+    return true;
+  });
+  return (
+    <div className="tag-cloud" {...tagPress}>
+      {tags.map(({ tag, count }) => {
+        const active = activeTag === tag.toLowerCase();
+        return (
+          <button
+            key={tag}
+            type="button"
+            className={`tag-pill${active ? ' is-active' : ''}`}
+            data-tag={tag}
+            onClick={() => setFilter({ kind: 'tag', tag })}
+            aria-current={active ? 'page' : undefined}
+          >
+            <Hash size={11} aria-hidden="true" />
+            {/* Its own box, so a long name is cut short (…) and the count still shows. */}
+            <span className="tag-name">{tag}</span>
+            <span className="tag-count">{count}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+});
 
 const UNSYNCED_REASON: Record<string, string> = {
   offline: 'Offline',
   error: 'Retrying',
   failed: 'Not saved',
-  conflict: 'Choose a version',
 };
 
 /**
- * Notes whose edits haven't reached the server and won't on their own right now (offline, failing,
- * or changed elsewhere too), listed so they can be opened. Hidden while everything is synced.
+ * Notes whose edits haven't reached the server and won't on their own right now (offline or failing),
+ * listed so they can be opened. Hidden while everything is synced.
  */
 function UnsyncedMarker() {
   const unsynced = useUnsynced();
@@ -353,7 +367,8 @@ function UnsyncedMarker() {
   );
 }
 
-export function Sidebar() {
+// Memoised: it has no props, so the app redrawing around it (a note opened, the drawer) leaves it be.
+export const Sidebar = memo(function Sidebar() {
   const folders = useApp((s) => s.folders);
   const notes = useApp((s) => s.notes);
   const filter = useApp((s) => s.filter);
@@ -361,29 +376,20 @@ export function Sidebar() {
   const screen = useApp((s) => s.screen);
   const noteId = useApp((s) => s.noteId);
   const shown = useShownPanes();
-  const workspaceName = useSettings((s) => s.workspaceName);
   const tagsOpen = useSettings((s) => s.tagsOpen);
-  const savedSearches = useSettings((s) => s.savedSearches);
-  const [searchMenu, setSearchMenu] = useState<{ x: number; y: number; saved: SavedSearch } | null>(null);
   const update = useSettings((s) => s.update);
-  const [foldersOpen, setFoldersOpen] = useState(true);
+  const foldersOpen = useSettings((s) => s.foldersOpen);
   // A tag's menu, from a right-click on it (or a long press).
   const [tagMenu, setTagMenu] = useState<{ x: number; y: number; tag: string } | null>(null);
+  const closeTagMenu = useCallback(() => setTagMenu(null), []);
 
-  const { childrenMap, counts, tags, all, pinned, trash, openTasks } = useMemo(() => {
-    const childrenMap = new Map<string | null, Folder[]>();
-    for (const f of folders) {
-      const list = childrenMap.get(f.parent_id) ?? [];
-      list.push(f);
-      childrenMap.set(f.parent_id, list);
-    }
-    for (const list of childrenMap.values()) list.sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name));
-    const ids = new Set(folders.map((f) => f.id));
-    const orphans = folders.filter((f) => f.parent_id && !ids.has(f.parent_id));
-    if (orphans.length) childrenMap.set(null, [...(childrenMap.get(null) ?? []), ...orphans]);
+  // The tree from the folders alone: a note saved doesn't change it.
+  const childrenMap = useMemo(() => {
+    return folderChildren(folders);
+  }, [folders]);
 
+  const fresh = useMemo((): LibraryCounts => {
     const direct = new Map<string, number>();
-    const tagCounts = new Map<string, { tag: string; count: number }>();
     let all = 0;
     let pinned = 0;
     let trash = 0;
@@ -397,12 +403,6 @@ export function Sidebar() {
       if (n.pinned) pinned++;
       if (n.info?.t && !isTemplate(n, folders)) openTasks += Math.max(0, n.info.t[1] - n.info.t[0]);
       if (n.folder_id) direct.set(n.folder_id, (direct.get(n.folder_id) ?? 0) + 1);
-      for (const t of n.tags) {
-        const key = t.toLowerCase();
-        const cur = tagCounts.get(key);
-        if (cur) cur.count++;
-        else tagCounts.set(key, { tag: t, count: 1 });
-      }
     }
     // A folder's count includes the notes in its subfolders, matching what opening it lists.
     const counts = new Map<string, number>();
@@ -415,9 +415,15 @@ export function Sidebar() {
       return n;
     };
     for (const f of folders) total(f.id, 0);
-    const tags = [...tagCounts.values()].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
-    return { childrenMap, counts, tags, all, pinned, trash, openTasks };
-  }, [folders, notes]);
+    const tags = [...tagCounts(notes)].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+    return { counts, tags, all, pinned, trash, openTasks };
+  }, [folders, notes, childrenMap]);
+  // The same counts as before (a save, nearly always) keep the same objects, so the folder rows and tag
+  // pills drawn from them aren't drawn again.
+  const kept = useRef(fresh);
+  if (kept.current !== fresh && !sameCounts(kept.current, fresh)) kept.current = fresh;
+  const { counts, tags, all, pinned, trash, openTasks } = kept.current;
+  const onTagMenu = useCallback((m: { x: number; y: number; tag: string }) => setTagMenu(m), []);
 
   const roots = childrenMap.get(null) ?? [];
 
@@ -426,7 +432,7 @@ export function Sidebar() {
       <div className="sidebar-head">
         <div className="workspace">
           <BrandMark size={26} />
-          <span className={`workspace-name ${wordmarkClass(workspaceName || APP_NAME)}`}>{workspaceName || APP_NAME}</span>
+          <span className="workspace-name wordmark">{APP_NAME}</span>
         </div>
         <IconButton
           label="Hide sidebar"
@@ -468,7 +474,7 @@ export function Sidebar() {
             count={all}
             active={shown.list && sameFilter(filter, { kind: 'all' })}
             onClick={() => setFilter({ kind: 'all' })}
-            onDrop={(ids) => void updateNotesMeta(ids.map((id) => ({ id, patch: { folder_id: null } })))}
+            onDrop={(ids) => void moveNotes(ids, null)}
           />
           <NavItem
             icon={<Pin size={16} />}
@@ -490,7 +496,7 @@ export function Sidebar() {
 
         <section className="nav-section" aria-label="Folders">
           <div className="section-head">
-            <button type="button" className="section-toggle" aria-expanded={foldersOpen} onClick={() => setFoldersOpen(!foldersOpen)}>
+            <button type="button" className="section-toggle" aria-expanded={foldersOpen} onClick={() => update({ foldersOpen: !foldersOpen })}>
               Folders
               <ChevronRight size={13} className={foldersOpen ? 'is-open' : ''} />
             </button>
@@ -512,39 +518,6 @@ export function Sidebar() {
           )}
         </section>
 
-        {savedSearches.length > 0 && (
-          <section className="nav-section" aria-label="Saved searches">
-            <div className="section-head">
-              <span className="section-label">Saved searches</span>
-            </div>
-            <div className="nav-group">
-              {savedSearches.map((saved) => (
-                <div
-                  key={saved.id}
-                  className="nav-row"
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setSearchMenu({ x: e.clientX, y: e.clientY, saved });
-                  }}
-                >
-                  <NavItem
-                    icon={<SearchCode size={16} />}
-                    label={saved.name}
-                    active={shown.list && sameFilter(filter, { kind: 'search', id: saved.id })}
-                    onClick={() => setFilter({ kind: 'search', id: saved.id })}
-                  />
-                  <MenuButton
-                    label={`${saved.name} options`}
-                    className="nav-more"
-                    icon={<MoreHorizontal size={15} />}
-                    items={() => savedSearchMenuItems(saved)}
-                  />
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
-
         {tags.length > 0 && (
           <section className="nav-section" aria-label="Tags">
             <div className="section-head">
@@ -553,30 +526,7 @@ export function Sidebar() {
                 <ChevronRight size={13} className={tagsOpen ? 'is-open' : ''} />
               </button>
             </div>
-            {tagsOpen && (
-              <div className="tag-cloud">
-                {tags.map(({ tag, count }) => {
-                  const active = shown.list && sameFilter(filter, { kind: 'tag', tag });
-                  return (
-                    <button
-                      key={tag}
-                      type="button"
-                      className={`tag-pill${active ? ' is-active' : ''}`}
-                      onClick={() => setFilter({ kind: 'tag', tag })}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setTagMenu({ x: e.clientX, y: e.clientY, tag });
-                      }}
-                      aria-current={active ? 'page' : undefined}
-                    >
-                      <Hash size={11} aria-hidden="true" />
-                      {tag}
-                      <span className="tag-count">{count}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+            {tagsOpen && <TagCloud tags={tags} activeTag={shown.list && filter.kind === 'tag' ? filter.tag.toLowerCase() : null} onMenu={onTagMenu} />}
           </section>
         )}
       </div>
@@ -589,10 +539,11 @@ export function Sidebar() {
           count={trash}
           active={shown.list && sameFilter(filter, { kind: 'trash' })}
           onClick={() => setFilter({ kind: 'trash' })}
+          onDrop={(ids) => void trashNotes(ids)}
         />
         <button type="button" className="profile" onClick={() => useApp.setState({ settingsOpen: true, drawerOpen: false })}>
           <span className="avatar" aria-hidden="true">
-            {initialOf(me?.email ?? workspaceName)}
+            {initialOf(me?.email ?? APP_NAME)}
           </span>
           <span className="profile-text">
             <span className="profile-name">{me?.email ?? 'Local workspace'}</span>
@@ -601,23 +552,10 @@ export function Sidebar() {
           <Settings size={16} className="profile-gear" />
         </button>
       </div>
-      {tagMenu && <MenuPopover anchor={{ x: tagMenu.x, y: tagMenu.y }} items={tagMenuItems(tagMenu.tag)} onClose={() => setTagMenu(null)} />}
-      {searchMenu && (
-        <MenuPopover anchor={{ x: searchMenu.x, y: searchMenu.y }} items={savedSearchMenuItems(searchMenu.saved)} onClose={() => setSearchMenu(null)} />
-      )}
+      {tagMenu && <MenuPopover anchor={tagMenu} items={tagMenuItems(tagMenu.tag)} onClose={closeTagMenu} />}
     </nav>
   );
-}
-
-/** What can be done to a saved search: from its menu in the sidebar or in its list. */
-export function savedSearchMenuItems(saved: SavedSearch): MenuItem[] {
-  return [
-    { heading: saved.query },
-    { label: 'Rename…', icon: <Pencil size={15} />, onSelect: () => void renameSavedSearch(saved.id) },
-    { label: 'Change what it finds…', icon: <Search size={15} />, onSelect: () => void editSavedSearch(saved.id) },
-    { label: 'Delete saved search', icon: <Trash2 size={15} />, danger: true, onSelect: () => deleteSavedSearch(saved.id) },
-  ];
-}
+});
 
 /** What can be done to a tag across every note: from its menu in the sidebar or in its list. */
 export function tagMenuItems(tag: string): MenuItem[] {

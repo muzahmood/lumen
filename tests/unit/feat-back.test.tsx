@@ -2,8 +2,8 @@
 /**
  * Back as in an app (src/lib/backLayers.ts, and routing in src/lib/store.ts): it closes what's open
  * over the page first, newest first, then goes back through Lumen's pages, each with its own address
- * (folder, tag, view and search included) and title; only from the first does it leave. With
- * encryption on, tag names and searches stay out of the address and the history entry.
+ * (folder and view included) and title; only from the first does it leave. Tag names, searches and
+ * heading ids stay out of the address and the history entry, and Back still brings them back.
  */
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -29,7 +29,6 @@ const where = () => location.pathname + location.search + location.hash;
 const onPhone = () => {
   window.matchMedia = ((q: string) => ({ matches: q.includes('max-width: 759px'), media: q, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia;
 };
-const encrypted = () => store.useApp.setState({ encryption: { on: true, pending: 0, rekey: 0, attachments: 0 } });
 
 /** Back, and once it has arrived. */
 async function goBack(until: () => void) {
@@ -148,7 +147,7 @@ describe('Lumen’s pages', () => {
     store.setFilter({ kind: 'folder', id: 'f1' });
     expect(where()).toBe('/notes?folder=f1');
     store.openNote('n1', { hash: '#h-intro' });
-    expect(where()).toBe('/note/n1?folder=f1#h-intro');
+    expect(where()).toBe('/note/n1?folder=f1');
     store.openTasks();
     expect(where()).toBe('/tasks?folder=f1');
 
@@ -162,36 +161,16 @@ describe('Lumen’s pages', () => {
     expect(where()).toBe('/');
   });
 
-  it('puts a tag and a search in the address; typing is one step, and Back brings both back', async () => {
-    store.setFilter({ kind: 'tag', tag: 'work/q1' });
-    expect(location.search).toBe('?tag=work%2Fq1');
-    store.setFilter({ kind: 'pinned' });
-    expect(location.search).toBe('?view=pinned');
-    store.setFilter({ kind: 'trash' });
-    expect(location.search).toBe('?view=trash');
-    store.setFilter({ kind: 'tag', tag: 'work/q1' });
-    const steps = history.length;
-    store.setListQuery('bud');
-    store.setListQuery('budget plan');
-    await vi.waitFor(() => expect(new URLSearchParams(location.search).get('q')).toBe('budget plan'));
-    expect(history.length).toBe(steps);
-    store.openNote('n1');
-    expect(new URLSearchParams(location.search).get('q')).toBe('budget plan');
-    await goBack(() => expect(app().noteId).toBeNull());
-    expect(app()).toMatchObject({ filter: { kind: 'tag', tag: 'work/q1' }, listQuery: 'budget plan' });
-  });
-
   it('keeps a search typed just before something opened over the page, for Back to bring back', async () => {
     store.setListQuery('quick');
     back.pushLayer(() => undefined);
-    // The address would follow the typing a moment later: the menu is open by then.
+    // The step would take the typing a moment later: the menu is open by then.
     await new Promise((r) => setTimeout(r, 450));
     store.openNote('n1');
-    // The list keeps its search beside the note.
-    await vi.waitFor(() => expect(where()).toBe('/note/n1?q=quick'));
+    await vi.waitFor(() => expect(where()).toBe('/note/n1'));
     await goBack(() => expect(app().noteId).toBeNull());
     expect(app().listQuery).toBe('quick');
-    expect(where()).toBe('/?q=quick');
+    expect(where()).toBe('/');
   });
 
   it('picking another view clears the search, so the list shows what was picked', async () => {
@@ -201,17 +180,18 @@ describe('Lumen’s pages', () => {
     store.setListQuery('budget');
     store.useApp.setState({ filter: { kind: 'trash' } });
     expect(app().listQuery).toBe('');
+    // The address follows a moment later; this test's, not the next one's.
+    await vi.waitFor(() => expect(location.search).toBe('?view=trash'));
   });
 
-  it('with encryption on, keeps tag names and searches out of the address and history, and still brings them back', async () => {
-    store.setFilter({ kind: 'tag', tag: 'health' });
-    expect(location.search).toBe('?tag=health');
-    encrypted();
-    // Found on: the current address loses the tag at once.
-    expect(location.search).toBe('');
+  it('keeps tag names and searches out of the address and history; typing is one step, and Back brings both back', async () => {
     store.setFilter({ kind: 'tag', tag: 'diagnosis' });
+    expect(location.search).toBe('');
+    const steps = history.length;
+    store.setListQuery('biop');
     store.setListQuery('biopsy results');
     await new Promise((r) => setTimeout(r, 450));
+    expect(history.length).toBe(steps);
     store.openNote('n1');
     expect(where()).toBe('/note/n1');
     expect(JSON.stringify(history.state)).not.toMatch(/diagnosis|biopsy/);
@@ -228,7 +208,7 @@ describe('Lumen’s pages', () => {
     store.setFilter({ kind: 'tag', tag: 'old' });
     const steps = history.length;
     store.setFilter({ kind: 'tag', tag: 'new' }, { replace: true });
-    expect(location.search).toBe('?tag=new');
+    expect(app().filter).toEqual({ kind: 'tag', tag: 'new' });
     expect(history.length).toBe(steps);
   });
 
@@ -239,12 +219,12 @@ describe('Lumen’s pages', () => {
     expect(app()).toMatchObject({ screen: 'tasks', filter: { kind: 'pinned' } });
     await load('/note/abc?folder=f2#h-end');
     expect(app()).toMatchObject({ noteId: 'abc', anchor: 'h-end', filter: { kind: 'folder', id: 'f2' } });
-    await load('/notes?search=ss1');
-    expect(app().filter).toEqual({ kind: 'search', id: 'ss1' });
-    // Not a folder or saved search id: ignored.
+    // Not a folder id: ignored.
     await load('/?folder=../x');
     expect(app().filter).toEqual({ kind: 'all' });
-    await load('/?search=a%20b');
+    // A saved search's (they were removed), at its address or kept for the tab: all notes.
+    sessionStorage.setItem('kb.filter', JSON.stringify({ kind: 'search', id: 'ss1' }));
+    await load('/notes?search=ss1');
     expect(app().filter).toEqual({ kind: 'all' });
   });
 
@@ -274,7 +254,7 @@ describe('Lumen’s pages', () => {
 });
 
 describe('the tab’s title', () => {
-  it('names the page, and the note or list by name, unless encryption is on', async () => {
+  it('names only the kind of page: browsers keep titles in their history, and may sync it', async () => {
     store.upsertMeta({ id: 'n1', title: 'Groceries', folder_id: null, excerpt: '', tags: [], pinned: false, version: 1, created_at: NOW, updated_at: NOW } as never);
     store.useApp.setState({ folders: [{ id: 'f1', name: 'Recipes', parent_id: null, sort: 0, created_at: NOW, updated_at: NOW }] as never });
     expect(document.title).toBe('Lumen');
@@ -282,29 +262,13 @@ describe('the tab’s title', () => {
     expect(document.title).toBe('Tasks – Lumen');
     store.showNotes();
     expect(document.title).toBe('All notes – Lumen');
-    store.setFilter({ kind: 'folder', id: 'f1' });
-    expect(document.title).toBe('Recipes – Lumen');
-    store.setFilter({ kind: 'tag', tag: 'work' });
-    expect(document.title).toBe('#work – Lumen');
-    const { useSettings } = await import('../../src/lib/settings');
-    useSettings.setState({ savedSearches: [{ id: 'ss1', name: 'Open tasks', query: 'has:task' }] });
-    store.setFilter({ kind: 'search', id: 'ss1' });
-    expect(document.title).toBe('Open tasks – Lumen');
-    expect(location.search).toBe('?search=ss1');
     store.setFilter({ kind: 'tag', tag: 'work' });
     store.openNote('n1');
-    expect(document.title).toBe('Groceries – Lumen');
-    store.openNote('missing');
-    expect(document.title).toBe('Lumen');
-    encrypted();
     expect(document.title).toBe('Note – Lumen');
     store.openNote(null);
     expect(document.title).toBe('Tag – Lumen');
     store.setFilter({ kind: 'folder', id: 'f1' });
     expect(document.title).toBe('Folder – Lumen');
-    store.setFilter({ kind: 'search', id: 'ss1' });
-    expect(document.title).toBe('Saved search – Lumen');
-    expect(location.search).toBe('?search=ss1');
     store.goHome();
     expect(document.title).toBe('Lumen');
   });

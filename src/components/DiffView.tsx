@@ -14,6 +14,8 @@ function Line({ row }: { row: DiffRow }) {
       <span className="diff-sign" aria-hidden="true">
         {sign}
       </span>
+      {/* The colours and signs aren't read out: say which lines were added and which removed. */}
+      {row.op !== 'same' && <span className="sr-only">{row.op === 'add' ? 'Added: ' : 'Removed: '}</span>}
       <span className="diff-text">
         {row.parts
           ? row.parts.map((p, i) => (p.changed ? <mark key={i}>{p.text}</mark> : <span key={i}>{p.text}</span>))
@@ -33,7 +35,23 @@ export function DiffView({ before, after, beforeLabel, afterLabel }: { before: S
   const titleChanged = before.title.trim() !== after.title.trim();
 
   if (!diff) {
-    return <p className="diff-note">These versions are too different to compare line by line. Switch to Preview to read this one.</p>;
+    // Too much changed to line up (see diffText's limit): both in full, so either can still be read.
+    return (
+      <div className="diff-view">
+        <p className="diff-note">These versions are too different to compare line by line, so here are both in full.</p>
+        {[
+          { label: beforeLabel, side: before },
+          { label: afterLabel, side: after },
+        ].map(({ label, side }) => (
+          <section key={label} className="diff-whole" aria-label={label}>
+            <h4 className="diff-title-label">{label}</h4>
+            <pre className="diff-whole-text" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0 }}>
+              {side.content || ' '}
+            </pre>
+          </section>
+        ))}
+      </div>
+    );
   }
   const same = diff.added === 0 && diff.removed === 0 && !titleChanged;
 
@@ -57,7 +75,7 @@ export function DiffView({ before, after, beforeLabel, afterLabel }: { before: S
       {same ? (
         <p className="diff-note">No differences: the text is the same in both.</p>
       ) : (
-        <div className="diff" role="table" aria-label="Changes">
+        <div className="diff" role="group" aria-label="Changes">
           {titleChanged && (
             <div className="diff-title">
               <span className="diff-title-label">Title</span>

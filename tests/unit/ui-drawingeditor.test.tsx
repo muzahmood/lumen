@@ -71,7 +71,7 @@ beforeEach(() => {
   excal.props = null;
   saves = [];
   saveAnswers = [];
-  vi.spyOn(api, 'getDrawingScene').mockImplementation(async () => ({ elements: [{ id: 'saved', type: 'rectangle', version: 3 }], appState: {} }));
+  vi.spyOn(api, 'getDrawingScene').mockImplementation(async () => ({ scene: { elements: [{ id: 'saved', type: 'rectangle', version: 3 }], appState: {} }, rev: 'rev-1', offline: false }));
   vi.spyOn(api, 'listDrawings').mockImplementation(async () => ({
     drawings: [{ id: 'drawing01', note_id: 'note1', rev: 'rev-1', storage: 'kv', size: 10, created_at: NOW - 10 * DAY, updated_at: NOW - 2 * DAY }],
   }));
@@ -90,7 +90,7 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function open(drawingId: string | null, noteId: string | null = 'note1') {
+async function open(drawingId: string | null, noteId: string | null = 'note1', onSaved?: (id: string) => void) {
   await mount(
     <>
       <DrawingEditor />
@@ -100,7 +100,7 @@ async function open(drawingId: string | null, noteId: string | null = 'note1') {
   );
   let result!: Promise<string | null>;
   await act(async () => {
-    result = openDrawingEditor(drawingId, noteId);
+    result = openDrawingEditor(drawingId, noteId, onSaved);
   });
   await settle();
   let done: { value: string | null } | null = null;
@@ -116,7 +116,9 @@ async function draw(...elements: El[]) {
 
 /** A question asked over the editor (the editor is a dialog too). */
 const question = () => document.querySelector<HTMLElement>('.modal[role="dialog"]');
-const backup = () => JSON.parse(localStorage.getItem(BACKUP) ?? 'null');
+/** The copy the editor keeps: one per drawing (kb.drawing-backup.<drawing>, or .new-<note> for a new one). */
+const backupKeys = () => Object.keys(localStorage).filter((k) => k.startsWith(`${BACKUP}.`));
+const backup = () => JSON.parse(localStorage.getItem(backupKeys()[0] ?? '') ?? localStorage.getItem(BACKUP) ?? 'null');
 const editor = () => document.querySelector<HTMLElement>('.drawing-overlay')!;
 const bar = (name: string) => byName(name, 'button', editor().querySelector('.drawing-bar')!);
 
@@ -141,6 +143,20 @@ describe('opening', () => {
     expect(nameOf(editor())).toBe('Drawing editor');
     expect(text(editor())).toContain('Edit drawing');
     for (const b of ['Cancel', 'Save', 'Done']) expect(bar(b)).toBeTruthy();
+  });
+
+  it('takes the keyboard as it opens, and gives it back where it was when it closes', async () => {
+    const before = document.createElement('button');
+    document.body.appendChild(before);
+    before.focus();
+    const e = await open('drawing01');
+    await settle();
+    expect(editor().contains(document.activeElement)).toBe(true);
+    await click(bar('Cancel'));
+    await e.result;
+    await settle();
+    expect(document.activeElement).toBe(before);
+    before.remove();
   });
 
   it('opens the saved drawing', async () => {
@@ -185,11 +201,12 @@ describe('the copy kept while drawing', () => {
     locking.beforeSeal.forEach((fn) => fn());
     expect(JSON.parse(backup().scene).elements.map((e: El) => e.id)).toContain('combination');
     // …then encrypts it, and reloads: neither that reload's pagehide nor the 15-second copy rewrites it.
-    localStorage.setItem(BACKUP, '\u0001sealed:e1:ciphertext');
+    expect(backupKeys()).toEqual([`${BACKUP}.drawing01`]);
+    localStorage.setItem(`${BACKUP}.drawing01`, '\u0001sealed:e1:ciphertext');
     locking.sealed = true;
     await act(async () => void window.dispatchEvent(new Event('pagehide')));
     await advance(15_000);
-    expect(localStorage.getItem(BACKUP)).toBe('\u0001sealed:e1:ciphertext');
+    expect(localStorage.getItem(`${BACKUP}.drawing01`)).toBe('\u0001sealed:e1:ciphertext');
   });
 
   it('stops listening for locks once the editor closes', async () => {
@@ -260,7 +277,8 @@ describe('the copy kept while drawing', () => {
     expect(backup()).not.toBeNull();
     await click(bar('Cancel'));
     await click(byName('Discard', 'button', question()!));
-    expect(await e.result).toBe('drawing01');
+    // Nothing of it was saved while it was open: the note has nothing to draw again.
+    expect(await e.result).toBeNull();
     expect(backup()).toBeNull();
   });
 
@@ -276,14 +294,15 @@ describe('the copy kept while drawing', () => {
 });
 
 describe('saving', () => {
-  it('saves on top of the revision it opened, with the drawing’s words for search', async () => {
+  it('saves on top of the revision it opened', async () => {
     const e = await open('drawing01');
     await draw({ id: 't', type: 'text', version: 1, text: 'Hello board' });
     await click(bar('Done'));
     await settle();
     expect(saves).toHaveLength(1);
     expect(saves[0].id).toBe('drawing01');
-    expect(saves[0].data).toMatchObject({ noteId: 'note1', baseRev: 'rev-1', text: 'Hello board', createdAt: NOW - 10 * DAY });
+    expect(saves[0].data).toMatchObject({ baseRev: 'rev-1', createdAt: NOW - 10 * DAY });
+    expect(saves[0].data).not.toHaveProperty('noteId');
     expect(saves[0].data.svg).toContain('<svg');
     expect(await e.result).toBe('drawing01');
   });
@@ -320,6 +339,39 @@ describe('saving', () => {
     await click(bar('Cancel'));
     expect(question()).toBeNull();
     expect(await e.result).toBe(saves[0].id);
+  });
+
+  it('closes on Done without uploading it again when nothing changed, saved earlier or not', async () => {
+    const e = await open('drawing01');
+    await settle();
+    await click(bar('Done'));
+    await settle();
+    expect(saves).toHaveLength(0);
+    expect(await e.result).toBeNull();
+    // Saved once while open, then Done with nothing new: no second upload, and the note draws it again.
+    const again = await open('drawing01');
+    await draw({ id: 'line', type: 'line', version: 1 });
+    await click(bar('Save'));
+    await settle();
+    await click(bar('Done'));
+    await settle();
+    expect(saves).toHaveLength(1);
+    expect(await again.result).toBe('drawing01');
+  });
+
+  it('ignores Back while it’s saving, rather than offering to throw away what’s being saved', async () => {
+    let finish!: () => void;
+    saveAnswers.push((id) => new Promise((r) => (finish = () => r({ id, rev: 'rev-9', note_id: 'note1', storage: 'kv', size: 1, created_at: NOW, updated_at: NOW }))));
+    const e = await open('drawing01');
+    await draw({ id: 'line', type: 'line', version: 1 });
+    await click(bar('Done'));
+    await settle();
+    await act(async () => history.back());
+    await settle();
+    expect(question()).toBeNull();
+    await act(async () => finish());
+    await settle();
+    expect(await e.result).toBe('drawing01');
   });
 
   it('says when a save fails and keeps everything open, the copy on the device included', async () => {
@@ -416,5 +468,65 @@ describe('leaving with unsaved changes', () => {
     await click(byName('Cancel', 'button', q));
     expect(e.answered()).toBeNull();
     expect(useApp.getState().drawing).not.toBeNull();
+  });
+});
+
+describe('keeping drawings safe', () => {
+  it('saves on top of the revision of the copy that opened, not the list’s (an older copy kept on this device)', async () => {
+    vi.mocked(api.getDrawingScene).mockResolvedValue({ scene: { elements: [{ id: 'old', type: 'rectangle', version: 1 }], appState: {} }, rev: 'rev-0', offline: true });
+    await open('drawing01');
+    expect(text()).toContain('copy of the drawing kept on this device');
+    await draw({ id: 'more', type: 'rectangle', version: 1 });
+    await click(bar('Done'));
+    await settle();
+    // The server then sees edits to rev-0, not to the newer rev-1, and asks rather than replace it.
+    expect(saves[0].data.baseRev).toBe('rev-0');
+  });
+
+  it('puts a new drawing into its note the moment it’s first saved, not only on Done', async () => {
+    const onSaved = vi.fn();
+    const e = await open(null, 'note1', onSaved);
+    await draw({ id: 'box', type: 'rectangle', version: 1 });
+    await click(bar('Save'));
+    await settle();
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onSaved).toHaveBeenCalledWith(saves[0].id);
+    await draw({ id: 'box2', type: 'rectangle', version: 1 });
+    await click(bar('Done'));
+    await settle();
+    // Once only: the second save is of the same drawing.
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(await e.result).toBe(saves[0].id);
+  });
+
+  it('takes its own save that landed without an answer for what it is, not for another device’s', async () => {
+    saveAnswers.push(async (id: string) => {
+      // The save got there as rev-mine (saveDrawing records each revision it sends), but its answer was
+      // lost; the next try is told the drawing moved on, to rev-mine.
+      (saves.at(-1)!.data as { sent: Set<string> }).sent.add('rev-mine');
+      throw new ApiError(409, 'drawing_conflict', 'Changed elsewhere.', { drawing: { id, rev: 'rev-mine', updated_at: NOW } });
+    });
+    await open('drawing01');
+    await draw({ id: 'more', type: 'rectangle', version: 1 });
+    await click(bar('Done'));
+    await settle();
+    // No question asked: saved again, on top of its own revision.
+    expect(question()).toBeNull();
+    expect(saves).toHaveLength(2);
+    expect(saves[1].data.baseRev).toBe('rev-mine');
+  });
+
+  it('keeps a copy for each drawing: drawing one never overwrites or clears another’s', async () => {
+    keepCopy({ requestId: 'drawingAA', noteId: 'note1', elements: [{ id: 'a-strokes', type: 'ellipse', version: 2 }] });
+    const aCopy = localStorage.getItem(BACKUP);
+    const first = await open('drawing01');
+    await draw({ id: 'b-strokes', type: 'rectangle', version: 1 });
+    await advance(15_000);
+    await click(bar('Done'));
+    await settle();
+    expect(await first.result).toBe('drawing01');
+    // drawing01's copy went with its save; drawingAA's is untouched.
+    expect(localStorage.getItem(`${BACKUP}.drawing01`)).toBeNull();
+    expect(localStorage.getItem(BACKUP)).toBe(aCopy);
   });
 });

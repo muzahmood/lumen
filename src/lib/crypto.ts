@@ -3,7 +3,8 @@
  *
  * - One random 256-bit master key encrypts everything (AES-GCM, a fresh 96-bit IV per message).
  * - The master key is stored only wrapped (encrypted): by a key derived from the passphrase
- *   (PBKDF2-SHA256), and by a random recovery key the person keeps. Neither secret leaves the device.
+ *   (PBKDF2-SHA256), by a random recovery key the person keeps, and by each passkey added (from its
+ *   WebAuthn PRF output, which the authenticator gives only after a fingerprint, face or PIN). No secret leaves the device.
  * - Every ciphertext carries "additional data" naming what it is (note id and field), so the server
  *   can't move an encrypted title onto another note, or a note's body into a different note.
  *
@@ -16,17 +17,36 @@ const decoder = new TextDecoder();
 /** OWASP's recommendation for PBKDF2-HMAC-SHA256 (2023). Stored per keyring, so it can be raised later. */
 export const PBKDF2_ITERATIONS = 600_000;
 
-export function randomBytes(n: number): Uint8Array {
+export function randomBytes(n: number): Uint8Array<ArrayBuffer> {
   return crypto.getRandomValues(new Uint8Array(n));
 }
 
+/**
+ * The browser's own base64 (Uint8Array.fromBase64 and toBase64, in browsers from 2025 on): many times
+ * faster than going through a binary string, which counts when a note list's thousands of ciphertexts,
+ * or a long note's, are read. The code after each is for browsers without it.
+ */
+type NativeBase64 = {
+  fromBase64?: (text: string, opts: { alphabet: 'base64url' }) => Uint8Array<ArrayBuffer>;
+};
+const nativeFrom = (Uint8Array as unknown as NativeBase64).fromBase64;
+const nativeTo = (Uint8Array.prototype as unknown as { toBase64?: (opts: { alphabet: 'base64url'; omitPadding: boolean }) => string }).toBase64;
+
 export function toBase64Url(bytes: Uint8Array): string {
+  if (nativeTo) return nativeTo.call(bytes, { alphabet: 'base64url', omitPadding: true });
   let bin = '';
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-export function fromBase64Url(text: string): Uint8Array {
+export function fromBase64Url(text: string): Uint8Array<ArrayBuffer> {
+  if (nativeFrom) {
+    try {
+      return nativeFrom.call(Uint8Array, text, { alphabet: 'base64url' });
+    } catch {
+      // Not strict base64url (a "+" or "/", as atob would take): read the way below, as before.
+    }
+  }
   const b64 = text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4);
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
@@ -34,8 +54,12 @@ export function fromBase64Url(text: string): Uint8Array {
   return out;
 }
 
-/** Copies into a fresh ArrayBuffer-backed array, which Web Crypto's typings require. */
-const buf = (bytes: Uint8Array) => new Uint8Array(bytes);
+/**
+ * The bytes as Web Crypto's typings want them: backed by an ArrayBuffer. Copied only when they aren't
+ * (a SharedArrayBuffer, or an array from another window): Web Crypto takes its own copy of what it's
+ * given as it starts, so copying a whole backup here first would only hold it in memory twice.
+ */
+const buf = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => (bytes.buffer instanceof ArrayBuffer ? (bytes as Uint8Array<ArrayBuffer>) : new Uint8Array(bytes));
 
 /** A key from the passphrase, used only to wrap and unwrap the master key. */
 export async function passphraseKey(passphrase: string, salt: Uint8Array, iterations: number): Promise<CryptoKey> {
@@ -52,6 +76,18 @@ export async function passphraseKey(passphrase: string, salt: Uint8Array, iterat
 /** The recovery key's bytes as a wrapping key. */
 export function recoveryWrappingKey(bytes: Uint8Array): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', buf(bytes), { name: 'AES-GCM' }, false, ['wrapKey', 'unwrapKey']);
+}
+
+/** A passkey's PRF output as a wrapping key (HKDF-SHA256). */
+export async function passkeyWrappingKey(prf: BufferSource): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey('raw', prf, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: encoder.encode('lumen/1/passkey/wrapping') },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['wrapKey', 'unwrapKey'],
+  );
 }
 
 /** A new master key. Extractable only so it can be wrapped once; it's re-imported non-extractable for use. */
@@ -93,14 +129,22 @@ export function isCiphertext(value: unknown): value is string {
 }
 
 export async function encryptBytes(key: CryptoKey, data: Uint8Array, context: string): Promise<Uint8Array> {
-  const iv = randomBytes(12);
-  const sealed = new Uint8Array(
-    await crypto.subtle.encrypt({ name: 'AES-GCM', iv: buf(iv), additionalData: encoder.encode(context) }, key, buf(data)),
-  );
+  const [iv, sealed] = await encryptParts(key, data, context);
   const out = new Uint8Array(12 + sealed.length);
   out.set(iv);
   out.set(sealed, 12);
   return out;
+}
+
+/**
+ * The same as encryptBytes, as its two parts (the IV, then the AES-GCM output), for something put
+ * straight into a Blob: joined there, they're the same bytes, without a joined copy of a large input
+ * (a whole encrypted backup) held in memory first.
+ */
+export async function encryptParts(key: CryptoKey, data: Uint8Array, context: string): Promise<[Uint8Array, Uint8Array]> {
+  const iv = randomBytes(12);
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: buf(iv), additionalData: encoder.encode(context) }, key, buf(data)));
+  return [iv, sealed];
 }
 
 export async function decryptBytes(key: CryptoKey, data: Uint8Array, context: string): Promise<Uint8Array> {

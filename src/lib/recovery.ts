@@ -7,10 +7,39 @@
  * Only the first is fixed by reloading, and only when nothing unsaved would be lost.
  */
 
+import { probe } from './api';
 import { toast } from './store';
 
 const RELOAD_KEY = 'kb.version-reload';
 let announced = false;
+
+/** Tells the service worker (public/sw.js) something it answers once done, and waits for that a couple of seconds at most. */
+export function tellWorker(type: 'signed-out' | 'from-server'): Promise<void> {
+  const worker = navigator.serviceWorker?.controller;
+  if (!worker || typeof MessageChannel !== 'function') return Promise.resolve();
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(resolve, 2000);
+    channel.port1.onmessage = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    try {
+      worker.postMessage({ type }, [channel.port2]);
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+}
+
+/**
+ * Reloads with the server's page (the sign-in page, or a new version) rather than the one kept on the
+ * device, which a plain reload brings back in Safari (openApp in sw.js).
+ */
+export function reloadFromServer(): void {
+  void tellWorker('from-server').then(() => location.reload());
+}
 
 /**
  * Tells the person a new version is out, once per page, with a Reload button. Used where a reload
@@ -21,7 +50,7 @@ export function announceUpdate() {
   announced = true;
   toast('Lumen has been updated. Reload when you’re ready to get the new version.', {
     timeout: 0,
-    action: { label: 'Reload', run: () => location.reload() },
+    action: { label: 'Reload', run: reloadFromServer },
   });
 }
 
@@ -38,22 +67,15 @@ export function isChunkError(err: unknown): boolean {
  * if it doesn't, the device is offline. Never rejects.
  */
 export async function diagnoseLoadFailure(): Promise<LoadFailure> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline';
-  try {
-    // HEAD bypasses the service worker's caches; a redirect (an expired sign-in) still counts as reachable.
-    await fetch('/', { method: 'HEAD', cache: 'no-store', redirect: 'manual', credentials: 'same-origin' });
-    return 'updated';
-  } catch {
-    return 'offline';
-  }
+  return navigator.onLine === false || !(await probe()) ? 'offline' : 'updated';
 }
 
 /**
- * Reloads once onto the new version. Returns false (and does nothing) if it already tried in the
- * last 30 seconds, so a file that's genuinely broken can't cause a reload loop. Unsaved note edits
+ * reloadFromServer, once: returns false (and does nothing) if it already tried in the last 30 seconds,
+ * so a file that's genuinely broken, or a sign-in that doesn't take, can't cause a reload loop. Unsaved note edits
  * are safe: they're in localStorage and sync after the reload.
  */
-export function reloadForNewVersion(): boolean {
+export function reloadOnce(): boolean {
   try {
     const last = Number(sessionStorage.getItem(RELOAD_KEY) || 0);
     if (Date.now() - last < 30_000) return false;
@@ -64,6 +86,6 @@ export function reloadForNewVersion(): boolean {
     const nav = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
     if (nav?.type === 'reload') return false;
   }
-  location.reload();
+  reloadFromServer();
   return true;
 }

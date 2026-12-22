@@ -128,6 +128,34 @@ describe('adding tags', () => {
     expect(changes).toEqual([]);
     expect(shown()).toEqual(['kept']);
   });
+
+  it('makes a tag of each of several pasted at once, keeping the unfinished last one to go on typing', async () => {
+    await mount(<Harness initial={['a']} />);
+    await typeInto(input(), 'travel, #food,a, books, pla');
+    expect(shown()).toEqual(['a', 'travel', 'food', 'books']);
+    expect(changes).toHaveLength(1);
+    expect(input().value).toBe('pla');
+  });
+
+  it('makes a tag of each line of a pasted list', async () => {
+    await mount(<Harness initial={[]} />);
+    const paste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', { value: { getData: () => 'books\r\nkids\nhome' } });
+    await act(async () => void input().dispatchEvent(paste));
+    expect(paste.defaultPrevented).toBe(true);
+    expect(shown()).toEqual(['books', 'kids']);
+    expect(input().value).toBe('home');
+  });
+
+  it('leaves Enter to the input method while a word is being composed (Chinese, Japanese, Korean)', async () => {
+    await mount(<Harness initial={[]} />);
+    await typeInto(input(), 'にほ');
+    const composing = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true });
+    await act(async () => void input().dispatchEvent(composing));
+    expect(composing.defaultPrevented).toBe(false);
+    expect(changes).toEqual([]);
+    expect(input().value).toBe('にほ');
+  });
 });
 
 describe('suggestions', () => {
@@ -146,6 +174,35 @@ describe('suggestions', () => {
     await click(byName('#reading', '[role="option"]'));
     expect(changes).toEqual([['reading']]);
     expect(input().value).toBe('');
+  });
+
+  it('offers a tag once whatever its case, counting every note with it, as the sidebar does', async () => {
+    useApp.setState({ notes: { a: meta('a', ['ideas']), b: meta('b', ['Work']), c: meta('c', ['work']) } });
+    await mount(<Harness initial={[]} />);
+    await act(async () => input().focus());
+    expect(allByName(/^#/, '[role="option"]').map((o) => o.textContent)).toEqual(['#Work', '#ideas']);
+  });
+
+  it('offers those starting with what was typed before those only containing it', async () => {
+    useApp.setState({ notes: { a: meta('a', ['work', 'artwork']), b: meta('b', ['artwork']), c: meta('c', ['artwork', 'workshop']) } });
+    await mount(<Harness initial={[]} />);
+    await typeInto(input(), 'work');
+    expect(allByName(/^#/, '[role="option"]').map((o) => o.textContent)).toEqual(['#work', '#workshop', '#artwork']);
+  });
+
+  it('picks a suggestion with the arrow keys and Enter, telling screen readers which one is picked', async () => {
+    await mount(<Harness initial={[]} />);
+    await act(async () => input().focus());
+    expect(input().getAttribute('aria-expanded')).toBe('true');
+    expect(input().getAttribute('aria-activedescendant')).toBeNull();
+    await press('ArrowDown', {}, input());
+    await press('ArrowDown', {}, input());
+    const picked = document.getElementById(input().getAttribute('aria-activedescendant')!)!;
+    expect(picked.textContent).toBe('#ideas');
+    expect(picked.getAttribute('aria-selected')).toBe('true');
+    await press('ArrowUp', {}, input());
+    await press('Enter', {}, input());
+    expect(changes).toEqual([['work']]);
   });
 });
 

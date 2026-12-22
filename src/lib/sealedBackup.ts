@@ -9,7 +9,7 @@
  *
  * Layout: "LUMENBK1", the header's length (4 bytes, big-endian), the header (JSON), the encrypted .zip.
  */
-import { decryptBytes, encryptBytes, fromBase64Url, toBase64Url } from './crypto';
+import { decryptBytes, encryptBytes, encryptParts, fromBase64Url, toBase64Url } from './crypto';
 import type { KeyringData } from './types';
 
 const MAGIC = 'LUMENBK1';
@@ -38,13 +38,15 @@ const fromUtf8 = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 export async function sealBackup(zip: Uint8Array, libraryKey: CryptoKey, keyring: KeyringData, gen: number): Promise<Blob> {
   const own = (await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])) as CryptoKey;
   const raw = new Uint8Array(await crypto.subtle.exportKey('raw', own));
-  const [body, wrapped] = await Promise.all([encryptBytes(own, zip, BODY), encryptBytes(libraryKey, raw, KEY)]);
+  // The body's IV and ciphertext go into the file one after the other, as encryptBytes would join
+  // them, without a joined copy of the whole library in memory on the way.
+  const [[iv, body], wrapped] = await Promise.all([encryptParts(own, zip, BODY), encryptBytes(libraryKey, raw, KEY)]);
   raw.fill(0);
   const header: SealedBackupHeader = { format: 'lumen-backup', v: 1, created: Date.now(), gen, keyring, key: toBase64Url(wrapped) };
   const head = utf8.encode(JSON.stringify(header));
   const length = new Uint8Array(4);
   new DataView(length.buffer).setUint32(0, head.length);
-  return new Blob([utf8.encode(MAGIC) as BlobPart, length as BlobPart, head as BlobPart, body as BlobPart], { type: 'application/octet-stream' });
+  return new Blob([utf8.encode(MAGIC) as BlobPart, length as BlobPart, head as BlobPart, iv as BlobPart, body as BlobPart], { type: 'application/octet-stream' });
 }
 
 /** The header and encrypted body of an encrypted backup, or null if the bytes aren't one (a .zip, say). */

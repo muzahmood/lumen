@@ -10,6 +10,7 @@ import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { ensureSyntaxTree } from '@codemirror/language';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { pasteAndDrop, type EditorHost, type HostRef } from '../../src/lib/editorExtensions';
+import { expectQuick } from './timing';
 
 beforeAll(() => {
   // jsdom has no layout; CodeMirror measures after scrolling a paste into view.
@@ -31,7 +32,7 @@ function setup(doc: string, from: number, to = from) {
   document.body.appendChild(parent);
   const view = new EditorView({
     parent,
-    state: EditorState.create({ doc, selection: EditorSelection.single(from, to), extensions: [markdown({ base: markdownLanguage }), pasteAndDrop(ref)] }),
+    state: EditorState.create({ doc, selection: EditorSelection.single(from, to), extensions: [markdown({ base: markdownLanguage, pasteURLAsLink: false }), pasteAndDrop(ref)] }),
   });
   views.push(view);
   ensureSyntaxTree(view.state, view.state.doc.length, 5000);
@@ -93,6 +94,12 @@ describe('pasting', () => {
     expect(block.text()).toBe('$$\na\nbold it\n$$');
   });
 
+  it('pastes formatting just after inline code, which is ordinary text there', () => {
+    const e = setup('a `cd`', 6);
+    e.paste({ plain: 'bold it', html: '<p><b>bold</b> <i>it</i></p>' });
+    expect(e.text()).toBe('a `cd`**bold** *it*');
+  });
+
   it('links the selected words to an address pasted over them', () => {
     const e = setup('Read the docs today', 5, 13);
     e.paste({ plain: ' https://example.com/docs \n' });
@@ -115,6 +122,46 @@ describe('pasting', () => {
     expect(e.paste({ files: [file], plain: 'shot.png' })).toBe(true);
     expect(e.uploads).toEqual([[file]]);
     expect(e.text()).toBe('x');
+  });
+
+  it('pastes the cells copied from a spreadsheet as a table, not the picture of them that comes along', () => {
+    const e = setup('', 0);
+    const picture = new File(['png'], 'image.png', { type: 'image/png' });
+    const html = '<html><body><table><tr><td>Item</td><td>Qty</td></tr><tr><td>tea</td><td>2</td></tr></table></body></html>';
+    expect(e.paste({ files: [picture], html, plain: 'Item\tQty\ntea\t2' })).toBe(true);
+    expect(e.uploads).toEqual([]);
+    expect(e.text()).toContain('| Item | Qty |');
+  });
+
+  it('still uploads a picture copied from a web page, which comes with only an <img>', () => {
+    const e = setup('', 0);
+    const picture = new File(['png'], 'image.png', { type: 'image/png' });
+    expect(e.paste({ files: [picture], html: '<meta charset="utf-8"><img src="https://example.com/a.png">' })).toBe(true);
+    expect(e.uploads).toEqual([[picture]]);
+  });
+
+  it('stays quick when a page puts thousands of unclosed comments beside a picture', () => {
+    const e = setup('', 0);
+    const picture = new File(['png'], 'image.png', { type: 'image/png' });
+    const start = performance.now();
+    e.paste({ files: [picture], html: '<img src="x.png">' + '<!--'.repeat(40_000) });
+    expectQuick(performance.now() - start, 250);
+    expect(e.uploads).toEqual([[picture]]);
+  });
+
+  it('keeps brackets in the words an address is pasted over from ending the link early', () => {
+    const e = setup('see a ] b now', 4, 9);
+    e.paste({ plain: 'https://example.com' });
+    expect(e.text()).toBe('see [a \\] b](https://example.com) now');
+  });
+
+  it('links words to a www. or mailto: address pasted over them too', () => {
+    const web = setup('the docs here', 4, 8);
+    web.paste({ plain: 'www.example.com/docs' });
+    expect(web.text()).toBe('the [docs](https://www.example.com/docs) here');
+    const mail = setup('write to me', 9, 11);
+    mail.paste({ plain: 'mailto:me@example.com' });
+    expect(mail.text()).toBe('write to [me](mailto:me@example.com)');
   });
 
   it('leaves a lone address to the ordinary paste when nothing is selected', () => {

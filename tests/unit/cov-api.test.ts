@@ -2,7 +2,7 @@
 /**
  * The API client's edges (src/lib/api.ts), beyond sync-api.test.ts: the shared keepalive budget
  * measured exactly for long text, every kind of reply that isn't the JSON asked for, answers about the
- * wrong item, and the encrypted and unencrypted forms of uploads, drawings, folders and settings.
+ * wrong item, and uploads, drawings, folders and settings, encrypted.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encryptText, newMasterKey } from '../../src/lib/crypto';
@@ -50,6 +50,7 @@ describe('keepalive (requests that outlive the page)', () => {
   const keepalives = () => server.requests('PATCH', /^\/api\/notes\//).map((r) => r.keepalive);
 
   it('measures long text exactly, so a 30,000-character save still fits the 60 KB budget', async () => {
+    unlock();
     const release = holdPatches();
     const saving = apiMod.api.updateNote('a1', { content: 'a'.repeat(30_000) }, { keepalive: true });
     await settle(5);
@@ -59,16 +60,17 @@ describe('keepalive (requests that outlive the page)', () => {
   });
 
   it('shares the budget between requests in flight, and frees it when each ends', async () => {
+    unlock();
     const release = holdPatches();
     const first = apiMod.api.updateNote('a1', { content: 'a'.repeat(30_000) }, { keepalive: true });
     const second = apiMod.api.updateNote('a2', { content: 'b'.repeat(30_000) }, { keepalive: true });
-    // Two bytes per character: 25,000 é is 50 KB, which wouldn't fit beside either.
-    const third = apiMod.api.updateNote('a3', { content: 'é'.repeat(25_000) }, { keepalive: true });
+    // Encrypted, 25,000 characters are about 34 KB, which wouldn't fit beside either.
+    const third = apiMod.api.updateNote('a3', { content: 'c'.repeat(25_000) }, { keepalive: true });
     await settle(5);
     expect(keepalives()).toEqual([true, false, false]);
     release();
     await Promise.all([first, second, third]);
-    const fourth = apiMod.api.updateNote('a4', { content: 'é'.repeat(25_000) }, { keepalive: true });
+    const fourth = apiMod.api.updateNote('a4', { content: 'c'.repeat(25_000) }, { keepalive: true });
     await settle(5);
     expect(keepalives()[3]).toBe(true);
     release();
@@ -76,7 +78,8 @@ describe('keepalive (requests that outlive the page)', () => {
   });
 
   it('never sends a file upload as keepalive, and doesn’t time it out', async () => {
-    server.on('POST', '/api/files', () => json(201, { id: 'file01', name: 'a.txt', mime: 'text/plain', url: '/api/files/file01/a.txt' }));
+    unlock();
+    server.on('POST', '/api/files', (req) => json(201, { id: req.headers['x-file-id'], name: '', mime: 'application/octet-stream', url: '/api/files/x' }));
     await apiMod.api.uploadFile(new Blob(['hi'], { type: 'text/plain' }), 'a.txt');
     const [up] = server.requests('POST', '/api/files');
     expect(up.keepalive).toBe(false);
@@ -107,6 +110,16 @@ describe('replies that aren’t the JSON asked for', () => {
     server.on('GET', '/api/me', () => new Response('<html>Sign in</html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }));
     await expect(apiMod.api.me()).rejects.toMatchObject({ status: 401, code: 'auth' });
     expect(expired).toHaveBeenCalledTimes(1);
+  });
+
+  it('an account no longer let in is sent back to the server’s page, which says why', async () => {
+    const expired = vi.fn();
+    apiMod.onAuthExpired(expired);
+    for (const error of ['not_allowed', 'access_required']) {
+      server.on('GET', '/api/me', () => json(403, { error, message: 'No.' }));
+      await expect(apiMod.api.me()).rejects.toMatchObject({ status: 401, code: 'auth' });
+    }
+    expect(expired).toHaveBeenCalledTimes(2);
   });
 
   it('Cloudflare’s page for a used-up daily allowance (error 1027, or any 429) says so, not that the session ended', async () => {
@@ -152,6 +165,7 @@ describe('replies that aren’t the JSON asked for', () => {
     apiMod.onReachabilityChange((r) => heard.push(r));
     server.on('GET', '/api/me', () => json(503, { error: 'offline', message: 'Offline.' }, { 'x-kb-offline': '1' }));
     await expect(apiMod.api.me()).rejects.toMatchObject({ code: 'offline' });
+    expect(heard).toEqual([false]);
     server.on('GET', '/api/me', () => json(200, { email: null }));
     await apiMod.api.me();
     expect(heard).toEqual([false, true]);
@@ -160,8 +174,9 @@ describe('replies that aren’t the JSON asked for', () => {
   it('a request the app cancelled stays cancelled, and doesn’t mark the server unreachable', async () => {
     const heard: boolean[] = [];
     apiMod.onReachabilityChange((r) => heard.push(r));
-    server.on('GET', '/api/search', () => Promise.reject(new DOMException('The user aborted a request.', 'AbortError')));
-    await expect(apiMod.api.searchServer('x', 5, new AbortController().signal)).rejects.toMatchObject({ name: 'AbortError' });
+    unlock();
+    server.on('PATCH', '/api/notes/a1', () => Promise.reject(new DOMException('The user aborted a request.', 'AbortError')));
+    await expect(apiMod.api.updateNote('a1', { pinned: true }, { signal: new AbortController().signal })).rejects.toMatchObject({ name: 'AbortError' });
     expect(heard).toEqual([]);
   });
 
@@ -174,6 +189,7 @@ describe('replies that aren’t the JSON asked for', () => {
 
 describe('answers about another item', () => {
   it('refuses a folder update answered for another folder', async () => {
+    unlock();
     server.on('PATCH', '/api/folders/fold1', () => json(200, { id: 'fold2', name: 'Other', parent_id: null, sort: 0 }));
     await expect(apiMod.api.updateFolder('fold1', { name: 'Mine' })).rejects.toMatchObject({ status: 502, code: 'wrong_item' });
   });
@@ -205,37 +221,16 @@ describe('answers about another item', () => {
   });
 });
 
-describe('uploads and drawings without encryption', () => {
-  it('sends a file’s name, type, note and id as headers', async () => {
-    server.on('POST', '/api/files', () => json(201, { id: 'file01', name: 'x', mime: 'image/png', url: '/api/files/file01/x' }));
-    await apiMod.api.uploadFile(new Blob(['png'], { type: 'image/png' }), 'Résumé photo.png', { noteId: 'note01', id: 'file01' });
-    await apiMod.api.uploadFile(new Blob(['?']), 'blob');
-    const [named, bare] = server.requests('POST', '/api/files').map((r) => r.headers);
-    expect(named).toMatchObject({ 'content-type': 'image/png', 'x-file-name': encodeURIComponent('Résumé photo.png'), 'x-note-id': 'note01', 'x-file-id': 'file01' });
-    expect(bare['content-type']).toBe('application/octet-stream');
-    expect(bare['x-note-id']).toBeUndefined();
-    expect(bare['x-file-id']).toBeUndefined();
-  });
-
-  it('saves a drawing’s parts as JSON and SVG, with its text for search, and the revision checked', async () => {
-    server.on('PUT', /^\/api\/drawings\//, () => json(200, { ok: true }));
-    await apiMod.api.saveDrawing('draw01', { scene: '{"elements":[]}', svg: '<svg/>', noteId: 'note01', text: 'label', baseRev: null });
-    const [scene, svg, commit] = server.requests('PUT', /^\/api\/drawings\//);
-    expect(scene.headers['content-type']).toBe('application/json');
-    expect(svg.headers['content-type']).toBe('image/svg+xml');
-    expect(scene.query.get('rev')).toBe(svg.query.get('rev'));
-    expect(commit.body).toMatchObject({ rev: scene.query.get('rev'), note_id: 'note01', text: 'label', size: 21, base_rev: null });
-    expect(commit.body.enc).toBeUndefined();
-  });
-
+describe('uploads and drawings', () => {
   it('saves an encrypted drawing as ciphertext, sending none of its text', async () => {
     unlock();
     server.on('PUT', /^\/api\/drawings\//, () => json(200, { ok: true }));
-    await apiMod.api.saveDrawing('draw02', { scene: '{"secret":true}', svg: '<svg>secret</svg>', noteId: null, text: 'secret label' });
+    await apiMod.api.saveDrawing('draw02', { scene: '{"secret":true}', svg: '<svg>secret</svg>', text: 'secret label' } as never);
     const [scene, svg, commit] = server.requests('PUT', /^\/api\/drawings\//);
     expect(scene.headers['content-type']).toBe('application/octet-stream');
     expect(svg.headers['content-type']).toBe('application/octet-stream');
-    expect(commit.body).toMatchObject({ text: '', enc: true, kgen: 0, sealed: expect.stringMatching(/^e1:/) });
+    expect(commit.body).toMatchObject({ enc: true, sealed: expect.stringMatching(/^e1:/) });
+    expect('text' in commit.body).toBe(false);
     expect('base_rev' in commit.body).toBe(false);
     const sent = await (scene.rawBody as Blob).text();
     expect(sent).not.toContain('secret');
@@ -252,13 +247,13 @@ describe('uploads and drawings without encryption', () => {
   });
 });
 
-describe('folders and settings with encryption on', () => {
+describe('folders and settings', () => {
   it('encrypts a new folder’s name under an id chosen here, and decrypts the reply', async () => {
     unlock();
     server.on('POST', '/api/folders', (req) => json(201, { id: req.body.id, parent_id: null, sort: 0, name: '', enc: true, sealed: req.body.sealed, created_at: NOW, updated_at: NOW }));
     const folder = await apiMod.api.createFolder({ name: '  Taxes 2026 ' });
     const [sent] = server.requests('POST', '/api/folders');
-    expect(sent.body).toMatchObject({ id: folder.id, enc: true, kgen: 0 });
+    expect(sent.body).toMatchObject({ id: folder.id, enc: true });
     expect(sent.body.name).toBeUndefined();
     expect(JSON.stringify(sent.body)).not.toContain('Taxes');
     expect(folder.name).toBe('Taxes 2026');
@@ -269,16 +264,14 @@ describe('folders and settings with encryption on', () => {
     const sealed = await encryptText(key, 'Work', 'lumen/1/folder/fold1/name');
     server.on('PATCH', '/api/folders/fold1', () => json(200, { id: 'fold1', parent_id: 'fold2', sort: 0, name: '', enc: true, sealed }));
     const moved = await apiMod.api.updateFolder('fold1', { parent_id: 'fold2' });
-    expect(server.requests('PATCH', '/api/folders/fold1')[0].body).toEqual({ parent_id: 'fold2', kgen: 0 });
+    expect(server.requests('PATCH', '/api/folders/fold1')[0].body).toEqual({ parent_id: 'fold2' });
     expect(moved.name).toBe('Work');
   });
 
-  it('opens settings only in the form the library is in', async () => {
-    expect(await apiMod.api.openSettings({ enc: false, data: '{"theme":"dark"}', at: 1, kgen: 0 } as never)).toBe('{"theme":"dark"}');
+  it('opens settings only encrypted, and only once unlocked', async () => {
+    // Unencrypted: not the person's own (the Worker refuses them).
+    expect(await apiMod.api.openSettings({ enc: false, data: '{"theme":"dark"}', at: 1, kgen: 0 } as never)).toBeNull();
     // Encrypted, while locked: nothing to read them with.
     expect(await apiMod.api.openSettings({ enc: true, data: 'e1:abc', at: 1, kgen: 0 } as never)).toBeNull();
-    // Unencrypted once the library is known to be encrypted: not the person's own.
-    localStorage.setItem('kb.vault.sealed', '1');
-    expect(await apiMod.api.openSettings({ enc: false, data: '{"theme":"dark"}', at: 1, kgen: 0 } as never)).toBeNull();
   });
 });

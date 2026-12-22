@@ -1,48 +1,94 @@
 /**
- * Journey 1, first run: a brand-new, empty library (not yet encrypted: encryption can only be turned
- * on once Lumen is running). The welcome note appears; a note is written, saves itself, and is still
- * there after a reload; Home's quick capture makes a note whose first line is the title.
+ * Journey 1, first run: a brand-new, empty library opens on the encryption set-up, and nothing can be
+ * written before it's done (run first, so every later journey works on the library set up here). Then a
+ * note is written, saves itself (only ciphertext reaches the server), and is still there after a reload;
+ * Home's quick capture makes a note whose first line is the title.
  */
-import { createNote, currentNoteId, expectSaved, focusEnd, listRow, noteList, noteText, noteTitle, openApp, rawNote, sidebar, toasts, typeText } from './app';
+import { expectAccessible, expectTidy } from './checks';
+import {
+  bootstrap,
+  createNote,
+  currentNoteId,
+  expectSaved,
+  focusEnd,
+  listRow,
+  noteList,
+  noteText,
+  noteTitle,
+  openApp,
+  openEncrypted,
+  PASSPHRASE,
+  rawNote,
+  setUpEncryption,
+  setUpHeading,
+  toasts,
+  typeText,
+} from './app';
 import { expect, test } from './fixtures';
 
 test.describe.configure({ mode: 'serial' });
 
-test('the welcome note greets a new library', async ({ page }) => {
-  expect(await openApp(page)).toBe('ready');
-  const home = page.getByRole('region', { name: 'Home' });
-  // Pinned, so it's a card on Home and first in the list, tagged #guide.
-  await expect(home.getByRole('region', { name: 'Pinned' }).getByRole('link', { name: /Welcome to Lumen/ })).toBeVisible();
-  await expect(listRow(page, 'Welcome to Lumen')).toBeVisible();
-  await expect(sidebar(page).getByRole('button', { name: /guide/ })).toBeVisible();
+test('a new library is set up before anything else, however often it opens', async ({ page, guard }) => {
+  // Firefox and WebKit report as errors the requests the reload cuts short (Lumen fetching its other screens and fonts meanwhile).
+  guard.allow(
+    /A ServiceWorker intercepted the request and encountered an unexpected error/,
+    /downloadable font: download failed/,
+    /Fetch API cannot load .* due to access control checks/,
+  );
+  expect(await openApp(page)).toBe('setup');
+  await expectTidy(page, 'the set-up screen');
+  await expectAccessible(page, 'the set-up screen');
+  await page.reload();
+  expect(await openApp(page)).toBe('setup');
+  // Nothing stored meanwhile, and no way to write anything: no note list, no New note.
+  await expect(page.getByRole('button', { name: 'New note' })).toHaveCount(0);
+  expect((await bootstrap(page)).notes).toEqual([]);
 
-  await listRow(page, 'Welcome to Lumen').click();
-  await expect(noteTitle(page)).toHaveValue('Welcome to Lumen');
-  // Live preview: its task list shows as tick boxes while editing (one of three ticked).
-  await expect(noteText(page)).toContainText('Tick a box right here in reading view');
-  await expect(noteText(page).getByRole('checkbox', { name: 'Mark task not done' })).toHaveCount(1);
-  await expect(noteText(page).getByRole('checkbox', { name: 'Mark task done' })).toHaveCount(2);
-  // Reading view renders the same note as a document.
-  await page.getByRole('radiogroup', { name: 'View' }).getByRole('radio', { name: 'Read' }).click();
-  await expect(page.locator('.kb-prose').getByRole('heading', { name: 'Tasks', level: 2 })).toBeVisible();
+  // A passphrase that's too short, or typed differently twice, is caught before anything changes.
+  await page.getByRole('textbox', { name: 'Passphrase', exact: true }).fill('fifteen letters');
+  await page.getByRole('textbox', { name: 'Passphrase again' }).fill('fifteen letters');
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByRole('alert')).toHaveText('Use at least 16 characters. A few unrelated words work well.');
+  await page.getByRole('textbox', { name: 'Passphrase', exact: true }).fill(PASSPHRASE);
+  await page.getByRole('textbox', { name: 'Passphrase again' }).fill(`${PASSPHRASE}!`);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByRole('alert')).toHaveText('The two passphrases don’t match.');
+
+  // Leaving before the recovery key is saved leaves the library as it was: still to be set up.
+  await page.getByRole('textbox', { name: 'Passphrase again' }).fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByLabel('Recovery key', { exact: true })).toBeVisible({ timeout: 30_000 });
+  await page.reload();
+  expect(await openApp(page)).toBe('setup');
+
+  const recoveryKey = await setUpEncryption(page, PASSPHRASE);
+  expect(recoveryKey).toMatch(/^[A-Z0-9]{4}(-[A-Z0-9]{4})+$/);
+  await expect(noteList(page).getByRole('link')).toHaveCount(0);
+  await page.reload();
+  expect(await openApp(page)).toBe('ready');
+  await expect(noteList(page).getByRole('link')).toHaveCount(0);
+  await expect(setUpHeading(page)).toHaveCount(0);
 });
 
-test('a new note saves itself and survives a reload', async ({ page }) => {
-  await openApp(page);
+test('a new note saves itself, encrypted, and survives a reload', async ({ page }) => {
+  await openEncrypted(page);
   const id = await createNote(page, 'Groceries', 'Oat milk and a dozen eggs');
   await expect(noteText(page)).toContainText('Oat milk and a dozen eggs');
   // In the list straight away, with its first words as the preview.
   await expect(listRow(page, 'Groceries')).toContainText('Oat milk');
 
-  // Saved to the server, not just shown.
-  await expect.poll(async () => (await rawNote(page, id)).content).toBe('Oat milk and a dozen eggs');
+  // Saved to the server, not just shown: as ciphertext.
+  const saved = await rawNote(page, id);
+  expect(saved.content).toMatch(/^e1:[A-Za-z0-9_-]+$/);
+  expect(saved.title).toBe('');
+  expect(JSON.stringify(saved)).not.toContain('Oat milk');
 
   // An edit to it saves on its own too, with no Save button.
   await focusEnd(page);
   await typeText(page, '\nAnd coffee beans');
   await expect(page.locator('.note-header .save-state')).not.toHaveClass(/is-saved/);
   await expectSaved(page);
-  await expect.poll(async () => (await rawNote(page, id)).content).toBe('Oat milk and a dozen eggs\nAnd coffee beans');
+  await expect.poll(async () => (await rawNote(page, id)).version).toBeGreaterThan(saved.version);
 
   await page.reload();
   await expect(noteTitle(page)).toHaveValue('Groceries');
@@ -51,7 +97,7 @@ test('a new note saves itself and survives a reload', async ({ page }) => {
 });
 
 test('quick capture on Home: the first line becomes the title', async ({ page }) => {
-  await openApp(page);
+  await openEncrypted(page);
   const capture = page.getByRole('textbox', { name: 'Quick capture' });
   await capture.fill('Call the plumber\nThe kitchen tap drips at night');
   await page.getByRole('button', { name: 'Save note' }).click();
@@ -64,7 +110,7 @@ test('quick capture on Home: the first line becomes the title', async ({ page })
   await expect(page.locator('.note-pane')).toContainText('The kitchen tap drips at night');
   await expect(page.locator('.note-pane')).not.toContainText('Call the plumber\nThe kitchen');
 
-  // A reload keeps every note: the welcome note and the two written here.
+  // A reload keeps both notes written here.
   await page.reload();
-  await expect(noteList(page).getByRole('link')).toHaveCount(3);
+  await expect(noteList(page).getByRole('link')).toHaveCount(2);
 });

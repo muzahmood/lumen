@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { convertToExcalidrawElements, Excalidraw, exportToSvg, getSceneVersion, serializeAsJSON } from '@excalidraw/excalidraw';
 import '@excalidraw/excalidraw/index.css';
 import { api, ApiError, errorMessage } from '../lib/api';
+import { readLocalText, writeLocalText } from '../lib/localText';
+import { hasPages, safeElements, safeFiles, sceneLinkTarget } from '../lib/sceneSafety';
 import { useResolvedTheme } from '../lib/settings';
 import { chooseDialog, confirmDialog, toast, useApp } from '../lib/store';
 import type { DrawingInfo } from '../lib/types';
@@ -13,14 +15,19 @@ import { Spinner } from './ui';
 type ExcalidrawAPI = Parameters<NonNullable<React.ComponentProps<typeof Excalidraw>['excalidrawAPI']>>[0];
 type InitialData = React.ComponentProps<typeof Excalidraw>['initialData'];
 
-const BACKUP_KEY = 'kb.drawing-backup';
+/** Each drawing's crash copy is kept under a key of its own (see backupKey). */
+const BACKUP_PREFIX = 'kb.drawing-backup.';
+/** Earlier versions kept one copy, of whichever drawing was changed last: still offered back, and cleared with it. */
+const OLD_BACKUP_KEY = 'kb.drawing-backup';
+/** Copies of this many drawings are kept at most, the newest. */
+const BACKUPS_KEPT = 5;
 /** A crash copy older than this is stale enough not to offer. */
 const BACKUP_MAX_AGE = 14 * 24 * 60 * 60 * 1000;
 
 /**
- * One copy at a time, of whichever drawing was last changed and not yet saved. It records where the
- * drawing was opened from, so it's only offered back in the same place: the same drawing, or a new
- * drawing started from the same note (or from Home, for a null note).
+ * A copy of a drawing changed and not yet saved, one per drawing, so editing one never overwrites (or
+ * clears) another's. It records where the drawing was opened from, so it's only offered back in the
+ * same place: the same drawing, or a new drawing started from the same note (or from Home, for a null note).
  */
 interface DrawingBackup {
   /** The drawing that was opened (null: a new drawing). */
@@ -31,31 +38,69 @@ interface DrawingBackup {
   id: string | null;
   at: number;
   scene: string;
+  /**
+   * The saved revision the copy was made on (see baseRev), so that saving it once restored still meets
+   * a revision saved since as a question. Absent in copies made by earlier versions.
+   */
+  baseRev?: string | null;
 }
 
-function readBackup(requestId: string | null, noteId: string | null): DrawingBackup | null {
+const backupKey = (requestId: string | null, noteId: string | null) => `${BACKUP_PREFIX}${requestId ?? `new-${noteId ?? 'home'}`}`;
+
+function parseBackup(raw: string | null, requestId: string | null, noteId: string | null): DrawingBackup | null {
   try {
-    const b = JSON.parse(localStorage.getItem(BACKUP_KEY) || 'null') as Partial<DrawingBackup> | null;
+    const b = JSON.parse(raw || 'null') as Partial<DrawingBackup> | null;
     if (!b || typeof b.scene !== 'string' || typeof b.at !== 'number' || Date.now() - b.at > BACKUP_MAX_AGE) return null;
     // Copies written before requestId/noteId were recorded only knew the drawing's id.
     const sameDrawing = 'requestId' in b ? b.requestId === requestId && (requestId !== null || b.noteId === noteId) : b.id === requestId;
-    return sameDrawing ? { requestId, noteId, id: b.id ?? null, at: b.at, scene: b.scene } : null;
+    if (!sameDrawing) return null;
+    const baseRev = typeof b.baseRev === 'string' || b.baseRev === null ? b.baseRev : undefined;
+    return { requestId, noteId, id: b.id ?? null, at: b.at, scene: b.scene, ...(baseRev !== undefined ? { baseRev } : {}) };
   } catch {
     return null;
   }
 }
 
-function writeBackup(backup: DrawingBackup) {
+function readBackup(requestId: string | null, noteId: string | null): DrawingBackup | null {
   try {
-    localStorage.setItem(BACKUP_KEY, JSON.stringify(backup));
+    return parseBackup(readLocalText(backupKey(requestId, noteId)), requestId, noteId) ?? parseBackup(readLocalText(OLD_BACKUP_KEY), requestId, noteId);
   } catch {
-    /* quota exceeded with large embedded images; skip */
+    return null;
   }
 }
 
-function clearBackup() {
+/** Keeps the copy, and only the newest few drawings' copies; false when it couldn't be kept (storage full). */
+function writeBackup(backup: DrawingBackup): boolean {
+  const key = backupKey(backup.requestId, backup.noteId);
   try {
-    localStorage.removeItem(BACKUP_KEY);
+    writeLocalText(key, JSON.stringify(backup));
+  } catch {
+    return false;
+  }
+  try {
+    const others = Object.keys(localStorage).filter((k) => k.startsWith(BACKUP_PREFIX) && k !== key);
+    if (others.length >= BACKUPS_KEPT) {
+      const at = (k: string) => {
+        try {
+          return Number((JSON.parse(readLocalText(k) ?? '{}') as { at?: unknown }).at) || 0;
+        } catch {
+          return 0;
+        }
+      };
+      others.sort((a, b) => at(b) - at(a));
+      for (const k of others.slice(BACKUPS_KEPT - 1)) localStorage.removeItem(k);
+    }
+  } catch {
+    /* the copy itself is kept */
+  }
+  return true;
+}
+
+/** This drawing's copy goes (and the single copy an earlier version kept, if it's this drawing's). */
+function clearBackup(requestId: string | null, noteId: string | null) {
+  try {
+    localStorage.removeItem(backupKey(requestId, noteId));
+    if (parseBackup(readLocalText(OLD_BACKUP_KEY), requestId, noteId)) localStorage.removeItem(OLD_BACKUP_KEY);
   } catch {
     /* ignore */
   }
@@ -64,9 +109,9 @@ function clearBackup() {
 function sceneData(raw: unknown, scrollToContent: boolean): InitialData {
   const s = raw as { elements?: unknown[]; appState?: Record<string, unknown>; files?: Record<string, unknown> };
   return {
-    elements: (s.elements ?? []) as never,
+    elements: safeElements(s.elements ?? []) as never,
     appState: { ...(s.appState ?? {}), collaborators: new Map() } as never,
-    files: (s.files ?? {}) as never,
+    files: safeFiles(s.files ?? {}) as never,
     scrollToContent,
   };
 }
@@ -83,6 +128,7 @@ export default function DrawingEditor() {
   const dirty = useRef(false);
   /** What Cancel does (set below, once the drawing is open): Back does the same. */
   const cancelRef = useRef<() => unknown>(() => undefined);
+  const overlayRef = useRef<HTMLDivElement>(null);
   const createdAt = useRef<number | undefined>(undefined);
   /** Id once saved at least once in this session (new drawings get one on first save). */
   const savedId = useRef<string | null>(null);
@@ -92,12 +138,20 @@ export default function DrawingEditor() {
    * list couldn't be read, or a crash copy was restored after a warning that it replaces newer work).
    */
   const baseRev = useRef<string | null | undefined>(undefined);
+  /** Saved at least once while this editor's been open: the note's picture of it needs drawing again. */
+  const savedNow = useRef(false);
+  /** Ids already handed to request.onSaved. */
+  const linked = useRef(new Set<string>());
+  /** Revisions this editor sent: one the server reports as "changed elsewhere" may be this editor's own, its answer lost. */
+  const sentRevs = useRef(new Set<string>());
+  const warnedNoCopy = useRef(false);
 
   useEffect(() => {
     if (!request) return;
     setInitial(null);
     setLoadError(null);
     dirty.current = false;
+    savedNow.current = false;
     baseVersion.current = null;
     savedId.current = request.drawingId;
     baseRev.current = request.drawingId ? undefined : null;
@@ -109,12 +163,16 @@ export default function DrawingEditor() {
       let savedAt: number | undefined;
       if (id) {
         try {
-          const [scene, list] = await Promise.all([api.getDrawingScene(id), api.listDrawings().catch(() => null)]);
+          const [opened, list] = await Promise.all([api.getDrawingScene(id), api.listDrawings().catch(() => null)]);
           const info = list?.drawings.find((d) => d.id === id);
           createdAt.current = info?.created_at;
           savedAt = info?.updated_at;
-          baseRev.current = info?.rev;
-          data = sceneData(scene, true);
+          // The revision of the copy that opened (its own ETag), not the list's: an older copy kept on
+          // this device (offline, or a slow connection) is then saved as edits to that one, and meets a
+          // newer drawing as a question rather than silently replacing it.
+          baseRev.current = opened.rev ?? info?.rev;
+          data = sceneData(opened.scene, true);
+          if (opened.offline) toast('This is the copy of the drawing kept on this device. If it was changed since, saving asks which version to keep.');
         } catch (err) {
           // Offline, say. A copy kept on this device may still be there to open.
           fetchError = err;
@@ -127,11 +185,18 @@ export default function DrawingEditor() {
       const backup = readBackup(id, request.noteId);
       let restored = false;
       if (backup) {
-        const newerSave = savedAt !== undefined && savedAt > backup.at;
+        // A copy that records the revision it was made on is checked against it when saved; one from an
+        // earlier version of Lumen isn't, and can only be compared by the time it was kept.
+        const checked = backup.baseRev !== undefined;
+        const newerSave = checked ? baseRev.current !== undefined && backup.baseRev !== baseRev.current : savedAt !== undefined && savedAt > backup.at;
         const ok = await confirmDialog({
           title: 'Restore your unsaved drawing?',
           message: `This device kept a copy of ${id ? 'this drawing' : 'a new drawing'} from ${relativeTime(backup.at)} that was never saved.${
-            newerSave ? ' The drawing has been saved again since then, so restoring replaces that newer version once you save.' : ''
+            newerSave
+              ? checked
+                ? ' The drawing has been saved again since then: saving this copy asks which version to keep.'
+                : ' The drawing has been saved again since then, so restoring replaces that newer version once you save.'
+              : ''
           }${fetchError ? ' The saved version can’t be reached right now.' : ''}`,
           confirmLabel: 'Restore it',
           cancelLabel: 'Not now',
@@ -142,8 +207,9 @@ export default function DrawingEditor() {
             data = sceneData(JSON.parse(backup.scene), true);
             // A new drawing that was saved once keeps its id, so Done updates it and adds it to the note.
             if (backup.id) savedId.current = backup.id;
-            // The dialog said restoring replaces anything saved since, so the save doesn't check.
-            baseRev.current = undefined;
+            // Saved on top of the revision the copy was made on; an earlier version's copy, on top of what's
+            // there now (as the question said).
+            if (checked) baseRev.current = backup.baseRev;
             restored = true;
           } catch {
             toast('That copy couldn’t be read, so the last saved version is open instead.', { kind: 'error' });
@@ -170,13 +236,22 @@ export default function DrawingEditor() {
       // Once the device is locking, the copy has been (or is being) encrypted: rewriting it here, as
       // the page reloads to the unlock screen, would leave the drawing readable in the browser.
       if (!a || !dirty.current || localTextSealed()) return;
-      writeBackup({
+      const kept = writeBackup({
         requestId: request.drawingId,
         noteId: request.noteId,
         id: savedId.current,
         at: Date.now(),
         scene: serializeAsJSON(a.getSceneElements(), a.getAppState(), a.getFiles(), 'local'),
+        baseRev: baseRev.current,
       });
+      // Too big for what the browser lets a page keep (pictures in it, say): said once, as nothing else would.
+      if (!kept && !warnedNoCopy.current) {
+        warnedNoCopy.current = true;
+        toast('This drawing is too big to keep a copy of on this device in case the page closes. Press Save now and then while you draw.', {
+          kind: 'error',
+          timeout: 12_000,
+        });
+      }
     };
     const onHidden = () => {
       if (document.visibilityState === 'hidden') keep();
@@ -194,6 +269,17 @@ export default function DrawingEditor() {
     };
   }, [request]);
 
+  // It covers the page, so the keyboard goes into it as it opens, and back where it was when it closes.
+  useEffect(() => {
+    if (!request) return;
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const overlay = overlayRef.current;
+    if (overlay && !overlay.contains(document.activeElement)) overlay.focus({ preventScroll: true });
+    return () => {
+      if (before?.isConnected) before.focus({ preventScroll: true });
+    };
+  }, [request]);
+
   // Back (a phone's back gesture) closes it as Cancel does: asking first about unsaved changes, and
   // staying (with Back armed again) if the answer is to keep drawing.
   useBackLayer(!!request, () => cancelRef.current());
@@ -208,6 +294,11 @@ export default function DrawingEditor() {
   const save = async (close: boolean) => {
     const a = apiRef.current;
     if (!a) return;
+    // Done with nothing changed since the last save (or since it opened): nothing to upload again.
+    if (close && !dirty.current && savedId.current) {
+      finish(savedNow.current || !request.drawingId ? savedId.current : null);
+      return;
+    }
     const elements = a.getSceneElements();
     if (!elements.length && !savedId.current) {
       finish(null);
@@ -226,19 +317,27 @@ export default function DrawingEditor() {
       });
       svgEl.setAttribute('role', 'img');
       const svg = new XMLSerializer().serializeToString(svgEl);
-      const text = elements
-        .filter((e) => e.type === 'text')
-        .map((e) => (e as unknown as { text: string }).text)
-        .join('\n');
       let id = savedId.current ?? newId();
       for (;;) {
         try {
-          const saved = await api.saveDrawing(id, { scene, svg, noteId: request.noteId, text, createdAt: createdAt.current, baseRev: baseRev.current });
+          const saved = await api.saveDrawing(id, {
+            scene,
+            svg,
+            createdAt: createdAt.current,
+            baseRev: baseRev.current,
+            sent: sentRevs.current,
+          });
           baseRev.current = saved.rev;
           break;
         } catch (err) {
           if (!(err instanceof ApiError && err.code === 'drawing_conflict')) throw err;
           const theirs = (err.data as { drawing?: DrawingInfo | null } | undefined)?.drawing ?? null;
+          // The revision there is one this editor saved, its answer lost on the way: not another device's.
+          // Saved again, on top of it.
+          if (theirs && sentRevs.current.has(theirs.rev)) {
+            baseRev.current = theirs.rev;
+            continue;
+          }
           const choice = await chooseDialog({
             title: 'This drawing was changed somewhere else',
             message: `It was saved ${theirs ? relativeTime(theirs.updated_at) : 'since you opened it'} on another device or tab. Save yours as a separate drawing in this note, or replace that version with yours (it can’t be brought back).`,
@@ -258,7 +357,13 @@ export default function DrawingEditor() {
         }
       }
       savedId.current = id;
-      clearBackup();
+      savedNow.current = true;
+      // Under an id its note doesn't link yet (new, or saved as a copy): into the note now, not at Done.
+      if (id !== request.drawingId && !linked.current.has(id)) {
+        linked.current.add(id);
+        request.onSaved?.(id);
+      }
+      clearBackup(request.drawingId, request.noteId);
       dirty.current = false;
       baseVersion.current = getSceneVersion(elements);
       if (close) finish(id);
@@ -271,6 +376,8 @@ export default function DrawingEditor() {
   };
 
   const cancel = async () => {
+    // Being saved: Back (or a second press) waits for it rather than offering to throw it away.
+    if (saving) return;
     if (dirty.current) {
       const ok = await confirmDialog({
         title: 'Discard changes to this drawing?',
@@ -281,15 +388,15 @@ export default function DrawingEditor() {
       if (!ok) return;
       // Discarded on purpose, so there's nothing to offer back next time. (Closing without changes
       // leaves a copy that was put off with "Not now" in place.)
-      clearBackup();
+      clearBackup(request.drawingId, request.noteId);
     }
-    // A drawing saved earlier in this session still needs to reach the note.
-    finish(savedId.current);
+    // A drawing saved earlier in this session still needs to reach the note; one left as it was doesn't.
+    finish(savedNow.current ? savedId.current : null);
   };
   cancelRef.current = cancel;
 
   return (
-    <div className="drawing-overlay" role="dialog" aria-modal="true" aria-label="Drawing editor">
+    <div className="drawing-overlay" ref={overlayRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Drawing editor">
       <header className="drawing-bar">
         <button type="button" className="btn btn-ghost" onClick={() => void cancel()} disabled={saving}>
           Cancel
@@ -327,6 +434,8 @@ export default function DrawingEditor() {
               }
             }}
             onChange={(elements) => {
+              // However they got here (a file dropped or a library opened, say): no pages in a drawing.
+              if (hasPages(elements)) apiRef.current?.updateScene({ elements: safeElements(elements) });
               const v = getSceneVersion(elements);
               if (baseVersion.current === null) baseVersion.current = v;
               else if (v !== baseVersion.current) dirty.current = true;
@@ -335,6 +444,19 @@ export default function DrawingEditor() {
               canvasActions: { loadScene: false, saveToActiveFile: false, toggleTheme: false, saveAsImage: true },
             }}
             aiEnabled={false}
+            validateEmbeddable={false}
+            renderEmbeddable={() => <span />}
+            onLinkOpen={(element, event) => {
+              event.preventDefault();
+              const target = sceneLinkTarget(element.link);
+              if (target) window.open(target, '_blank', 'noopener,noreferrer');
+            }}
+            onPaste={(data) => {
+              // As a drawing opened here: shapes, text and the pictures it holds.
+              if (data.elements) data.elements = safeElements(data.elements);
+              if (data.files) data.files = safeFiles(data.files);
+              return true;
+            }}
           />
         )}
       </div>

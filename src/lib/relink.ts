@@ -5,69 +5,8 @@
  */
 import { syncLibrary } from './library';
 import { changeNoteText, knownText } from './liveEdit';
-import { findMentions, linkMention, mentionPattern, snippetAround } from './mentions';
 import { toast, useApp } from './store';
-import { noteTitle } from './utils';
 import { linksTo, relinkText } from './wikilinks';
-
-/* ------------------------------------------------- unlinked mentions --- */
-
-export interface MentionHit {
-  /** The note that mentions it. */
-  id: string;
-  title: string;
-  /** How many unlinked mentions it has. */
-  count: number;
-  /** Around the first one. */
-  snippet: { before: string; match: string; after: string };
-}
-
-/**
- * Notes that name note `id`'s title in their text without linking to it (see mentions.ts), most
- * recently edited first. Read from the copy of every note on this device.
- */
-export async function unlinkedMentions(id: string): Promise<MentionHit[]> {
-  const title = useApp.getState().notes[id]?.title.trim() ?? '';
-  if (!mentionPattern(title)) return [];
-  try {
-    await syncLibrary();
-  } catch {
-    /* offline or locked: the notes this device already has */
-  }
-  const out: MentionHit[] = [];
-  const others = Object.values(useApp.getState().notes)
-    .filter((m) => m.id !== id && !m.deleted_at)
-    .sort((a, b) => b.updated_at - a.updated_at);
-  for (const m of others) {
-    const text = knownText(m.id)?.content;
-    if (!text) continue;
-    const found = findMentions(text, title, 20);
-    if (!found.length) continue;
-    out.push({ id: m.id, title: m.title, count: found.length, snippet: snippetAround(text, found[0]) });
-    if (out.length >= 50) break;
-  }
-  return out;
-}
-
-/** Links the first unlinked mention of `title` in note `otherId`, with Undo. False if there was none left. */
-export function linkFirstMention(otherId: string, title: string): boolean {
-  let before = '';
-  let after = '';
-  changeNoteText(otherId, (src) => {
-    const [first] = findMentions(src, title, 1);
-    if (!first) return src;
-    before = src;
-    after = linkMention(src, title, first);
-    return after;
-  });
-  if (!after) return false;
-  const name = noteTitle(useApp.getState().notes[otherId]?.title);
-  toast(`Linked in “${name}”`, {
-    kind: 'success',
-    action: { label: 'Undo', run: () => changeNoteText(otherId, (src) => (src === after ? before : src)) },
-  });
-  return true;
-}
 
 /** Characters a [[link]] can't hold: a title with them can't be linked to by name. */
 const UNLINKABLE = /[[\]|#\n]/;

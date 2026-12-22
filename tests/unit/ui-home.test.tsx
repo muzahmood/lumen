@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 /**
  * Home (src/components/Home.tsx), as the README describes it: a greeting with the open-task count, the
- * quick-capture box (a new note whose first line becomes the title, or added to today's journal entry
- * with the time), one-click new note / drawing / diagram / journal, pinned notes as cards, recent edits,
- * and the backup reminder after a month. The library is encrypted, as the owner keeps it.
+ * quick-capture box (a new note whose first line becomes the title), recent edits (pinned notes among
+ * them), and the backup reminder after a month. The library is encrypted, as the owner keeps it.
  */
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,10 +10,14 @@ import {
   allByRole,
   boot,
   byRole,
+  chooseMenuItem,
   click,
+  contextMenu,
   DAY,
   focus,
+  goOffline,
   listNotes,
+  menuLabels,
   metaFor,
   NOW,
   press,
@@ -51,7 +54,6 @@ const summary = () => textOf(home().querySelector('.home-summary'));
 const capture = () => byRole('textbox', 'Quick capture') as HTMLTextAreaElement;
 const saveButton = () => home().querySelector<HTMLButtonElement>('form.capture button[type="submit"]')!;
 const state = () => h.store.useApp.getState();
-const cards = () => Array.from(home().querySelectorAll('section[aria-label="Pinned"] a.card')).map((c) => textOf(c.querySelector('.card-title')));
 const recent = () => Array.from(home().querySelectorAll('a.recent')).map((c) => textOf(c.querySelector('.recent-title')));
 const lastPost = () => server.requests('POST', '/api/notes').at(-1)!;
 /** A date as Home writes it, in this computer's language. */
@@ -97,6 +99,21 @@ describe('the greeting', () => {
     expect(location.pathname).toBe('/tasks');
   });
 
+  it('says how many are overdue and due today, once it has read the notes with open tasks (and only those)', async () => {
+    await seedNote('a', { info: { t: [1, 4] }, content: '- [ ] Rent due:2026-11-16\n- [ ] Call 📅 2026-11-17\n- [x] Done due:2026-11-01\n- [ ] Later due:2026-11-18\n' });
+    await seedNote('b', { info: { t: [0, 1] }, content: '- [ ] Passport due:2025-01-05\n' });
+    await seedNote('c', { info: { t: [1, 1] }, content: '- [x] All done due:2026-11-02\n' });
+    await seedNote('d', { content: 'No tasks here' });
+    await show();
+    expect(summary()).toBe('4 notes, with 4 open tasks across 2 notes.');
+    await until(() => expect(summary()).toBe('4 notes, with 4 open tasks: 2 overdue, 1 due today.'), 4000);
+    expect(server.requests('POST', '/api/notes/batch').map((r) => r.body.ids.sort())).toEqual([['a', 'b']]);
+    // The date moves on: what was due today is overdue.
+    vi.setSystemTime(new Date(2026, 10, 18, 8, 0));
+    await setApp({ day: '2026-11-18' });
+    expect(summary()).toBe('4 notes, with 4 open tasks: 3 overdue, 1 due today.');
+  });
+
   it('uses the singular for one note and one task, and says when there are no open tasks', async () => {
     await seedNote('a', { info: { t: [0, 1] } });
     await show();
@@ -122,15 +139,12 @@ describe('the greeting', () => {
     await setApp({ status: 'loading' });
     await show();
     const capture = home().querySelector('form.capture');
-    const actions = home().querySelector('.quick-grid');
     const placeholders = home().querySelector('.home-loading')!;
     await setApp({ status: 'ready' });
     // The same elements, not new ones put in their place.
     expect(home().querySelector('form.capture')).toBe(capture);
-    expect(home().querySelector('.quick-grid')).toBe(actions);
-    // The placeholders went, rather than being filled in where a Pinned section would push them down.
     expect(placeholders.isConnected).toBe(false);
-    expect(Array.from(home().querySelectorAll('section.home-section')).map((s) => s.getAttribute('aria-label'))).toEqual(['Pinned', 'Recently edited']);
+    expect(Array.from(home().querySelectorAll('section.home-section')).map((s) => s.getAttribute('aria-label'))).toEqual(['Recently edited']);
     expect(summary()).toMatch(/^2 notes/);
   });
 });
@@ -152,6 +166,7 @@ describe('quick capture', () => {
     await type(capture(), 'Buy milk\nand eggs\nand bread');
     await click(saveButton());
     await settle();
+    await h.saver.flushAll();
     const id = lastPost().body!.id as string;
     expect(state().notes[id].title).toBe('Buy milk');
     expect(h.store.noteCache.get(id)!.content).toBe('and eggs\nand bread');
@@ -181,14 +196,27 @@ describe('quick capture', () => {
     await type(capture(), '## - [ ] **Ship** it');
     await click(saveButton());
     await settle();
+    await h.saver.flushAll();
     expect(state().notes[lastPost().body!.id as string].title).toBe('Ship it');
     const long = 'word '.repeat(30).trim();
     await type(capture(), long);
     await click(saveButton());
     await settle();
+    await h.saver.flushAll();
     const id = lastPost().body!.id as string;
     expect(state().notes[id].title).toBe(`${long.slice(0, 60).trim()}…`);
     expect(h.store.noteCache.get(id)!.content).toBe(long);
+  });
+
+  it('keeps a to-do in the text as well as the title, so it’s a task', async () => {
+    await show();
+    await type(capture(), '- [ ] Buy milk due:2026-12-11\nthe blue one');
+    await click(saveButton());
+    await settle();
+    await h.saver.flushAll();
+    const id = lastPost().body!.id as string;
+    expect(state().notes[id].title).toBe('Buy milk');
+    expect(h.store.noteCache.get(id)!.content).toBe('- [ ] Buy milk due:2026-12-11\nthe blue one');
   });
 
   it('saves once however many times Save is pressed while it saves', async () => {
@@ -207,15 +235,48 @@ describe('quick capture', () => {
     expect(server.requests('POST', '/api/notes')).toHaveLength(1);
   });
 
-  it('keeps what was typed when it can’t be saved, and says why', async () => {
+  it('keeps the note on this device when the server refuses it, and says why', async () => {
     await show();
-    server.intercept = (req) => (req.method === 'POST' ? Promise.reject(new TypeError('Failed to fetch')) : undefined);
+    server.intercept = (req) =>
+      req.method === 'POST'
+        ? new Response(JSON.stringify({ error: 'too_large', message: 'Note is too large.' }), { status: 413, headers: { 'content-type': 'application/json' } })
+        : undefined;
     await type(capture(), 'Keep me');
     await click(saveButton());
     await settle();
-    expect(capture().value).toBe('Keep me');
-    expect(toasts(h.store).at(-1)).toMatch(/Can’t reach the server/);
-    expect(saveButton().disabled).toBe(false);
+    const kept = Object.values(state().notes).find((n) => n.title === 'Keep me')!;
+    await h.saver.flushAll();
+    await settle();
+    expect(h.saver.statusOf(kept.id)).toBe('failed');
+    expect(toasts(h.store).at(-1)).toBe('“Keep me” couldn’t be saved: Note is too large.');
+    expect(Object.keys(localStorage).some((k) => k.startsWith(`kb.draft.${kept.id}~`))).toBe(true);
+  });
+
+  it('offline, keeps the capture as a note on this device, made on the server once it can be reached', async () => {
+    await show();
+    await goOffline(() => h.store.loadAll(true));
+    await type(capture(), 'Buy oat milk\nand bread');
+    await click(saveButton());
+    await settle();
+    // Kept, not refused: the box empties, and the note is listed (version 0: not on the server yet).
+    expect(capture().value).toBe('');
+    expect(toasts(h.store).at(-1)).toMatch(/Saved on this device/);
+    const kept = Object.values(state().notes).find((n) => n.title === 'Buy oat milk')!;
+    expect(kept.version).toBe(0);
+    expect(h.saver.isLocalNote(kept.id)).toBe(true);
+    // Its draft holds everything needed to make it after a reload.
+    const draftKey = Object.keys(localStorage).find((k) => k.startsWith(`kb.draft.${kept.id}~`))!;
+    expect(JSON.parse(localStorage.getItem(draftKey)!)).toMatchObject({ content: 'and bread', create: { pinned: false } });
+    // Back online: made on the server under the same id (encrypted, like any other), with the same text.
+    server.intercept = null;
+    await h.saver.flush(kept.id);
+    await settle();
+    expect(server.rows.has(kept.id)).toBe(true);
+    expect(lastPost().body).toMatchObject({ id: kept.id, enc: true });
+    expect(h.saver.isLocalNote(kept.id)).toBe(false);
+    expect(state().notes[kept.id]).toMatchObject({ title: 'Buy oat milk', version: 1 });
+    expect(h.store.noteCache.get(kept.id)?.content).toBe('and bread');
+    expect(localStorage.getItem(draftKey)).toBeNull();
   });
 
   it('keeps an unsaved capture on this device until it’s saved', async () => {
@@ -228,123 +289,52 @@ describe('quick capture', () => {
     await settle();
     expect(localStorage.getItem('kb.capture')).toBeNull();
   });
+});
 
-  it('adds to the end of today’s journal entry with the time, making the entry the first time', async () => {
+describe('a note on Home', () => {
+  it('has the note list’s menu on a right-click or long press, pinned or recent', async () => {
+    await seedNote('p', { title: 'Pinned one', pinned: true });
+    await seedNote('r', { title: 'Recent one' });
     await show();
-    const where = byRole('radiogroup', 'Save to');
-    await click(byRole('radio', 'Journal', where));
-    expect(h.settings.useSettings.getState().captureTo).toBe('journal');
-    expect(byRole('radio', 'Journal', where).getAttribute('aria-checked')).toBe('true');
-    expect(textOf(saveButton())).toBe('Add');
-    expect(textOf(home().querySelector('.capture-hint'))).toBe('Added to today’s entry, with the time.');
-    await type(capture(), 'Walked to the lake');
-    await click(saveButton());
-    await settle(40);
-    const entry = Object.values(state().notes).find((n) => n.title === '2026-11-17')!;
-    expect(entry.tags).toEqual(['journal']);
-    const time = new Date(NOW).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    expect(h.store.noteCache.get(entry.id)!.content.endsWith(`**${time}** Walked to the lake\n`)).toBe(true);
-    expect(toasts(h.store).at(-1)).toBe('Added to today’s journal');
-    expect(capture().value).toBe('');
-    expect(state().noteId).toBeNull();
-
-    // A second capture goes into the same entry, after the first.
-    await type(capture(), '- [ ] buy bread');
-    await click(saveButton());
-    await settle(40);
-    const { knownText } = await import('../../src/lib/liveEdit');
-    expect(knownText(entry.id)!.content).toMatch(/Walked to the lake\n\n- \[ \] buy bread\n$/);
-    expect(Object.values(state().notes).filter((n) => n.title === '2026-11-17')).toHaveLength(1);
+    expect(await contextMenu(home().querySelector('.recent[data-id="r"]'))).toBe(true);
+    expect(menuLabels()[0]).toBe('Pin to top');
+    await press('Escape');
+    expect(await contextMenu(home().querySelector('.recent[data-id="p"] .recent-title'))).toBe(true);
+    await chooseMenuItem('Unpin');
+    await settle();
+    expect(state().notes.p.pinned).toBe(false);
+    // Anywhere else on the page is left to the browser.
+    expect(await contextMenu(home().querySelector('.home-greeting'))).toBe(false);
   });
 });
 
-describe('one-click actions', () => {
-  it('makes a new note and opens it, showing its Alt N shortcut', async () => {
+describe('the header', () => {
+  it('shows Settings in the header (phones; Search is the tab bar’s), leaving Show sidebar to the note list beside it', async () => {
     await show();
-    const quick = byRole('button', /^New note/, home().querySelector('.quick-grid')!);
-    expect(textOf(quick.querySelector('kbd'))).toBe('Alt N');
-    await click(quick);
-    await settle();
-    expect(state().noteId).toBe(lastPost().body!.id);
-  });
-
-  it('opens the drawing editor, and makes a note only once a drawing is saved', async () => {
-    await show();
-    await click(byRole('button', /^Drawing/));
-    expect(state().drawing).toMatchObject({ drawingId: null, noteId: null });
-    state().drawing!.resolve(null);
-    await settle();
-    expect(server.requests('POST', '/api/notes')).toHaveLength(0);
-    await click(byRole('button', /^Drawing/));
-    state().drawing!.resolve('d1');
-    await settle();
-    expect(state().notes[state().noteId!].title).toBe('Untitled drawing');
-  });
-
-  it('opens the diagram editor, and makes a note from the diagram drawn', async () => {
-    await show();
-    await click(byRole('button', /^Diagram/));
-    expect(state().mermaid).toMatchObject({ code: '', isNew: true });
-    state().mermaid!.resolve('graph TD; A-->B');
-    await settle();
-    const id = state().noteId!;
-    expect(h.store.noteCache.get(id)!.content).toBe('```mermaid\ngraph TD; A-->B\n```\n');
-  });
-
-  it('opens today’s journal entry', async () => {
-    await show();
-    await click(byRole('button', /^Journal/, home().querySelector('.quick-grid')!));
-    await settle(40);
-    expect(state().notes[state().noteId!].title).toBe('2026-11-17');
-  });
-
-  it('shows Search and Settings in the header (phones), and Show sidebar when it’s hidden', async () => {
-    await show();
-    await click(byRole('button', 'Search'));
-    expect(state().paletteOpen).toBe(true);
     await click(byRole('button', 'Settings'));
     expect(state().settingsOpen).toBe(true);
-    expect(queryByRole('button', 'Show sidebar')).toBeNull();
     await setSettings({ sidebarCollapsed: true });
-    await click(byRole('button', 'Show sidebar'));
-    expect(h.settings.useSettings.getState().sidebarCollapsed).toBe(false);
+    expect(queryByRole('button', 'Show sidebar')).toBeNull();
   });
 });
 
-describe('pinned and recent notes', () => {
-  it('shows up to six pinned notes as cards, newest first, and the rest as recent edits', async () => {
+describe('recent notes', () => {
+  it('shows the eight edited last, pinned ones among them, newest first, and not the trash', async () => {
     await listNotes(
-      Array.from({ length: 8 }, (_, i) => metaFor(`p${i}`, { title: `Pinned ${i}`, pinned: true, updated_at: NOW - i * 1000 })).concat(
-        Array.from({ length: 10 }, (_, i) => metaFor(`r${i}`, { title: `Recent ${i}`, updated_at: NOW - i * 1000 })),
-        [metaFor('gone', { title: 'Trashed', deleted_at: NOW, updated_at: NOW + 1 })],
-      ),
+      Array.from({ length: 10 }, (_, i) => metaFor(`r${i}`, { title: `Recent ${i}`, pinned: i % 3 === 0, updated_at: NOW - i * 1000 })).concat([
+        metaFor('gone', { title: 'Trashed', deleted_at: NOW, updated_at: NOW + 1 }),
+      ]),
     );
     await show();
-    expect(cards()).toEqual(['Pinned 0', 'Pinned 1', 'Pinned 2', 'Pinned 3', 'Pinned 4', 'Pinned 5']);
     expect(recent()).toEqual(['Recent 0', 'Recent 1', 'Recent 2', 'Recent 3', 'Recent 4', 'Recent 5', 'Recent 6', 'Recent 7']);
   });
 
-  it('shows a card’s folder, tasks and preview, and opens the note on a click', async () => {
-    await seedFolder('p', 'Projects');
-    await seedNote('a', { title: 'Plan', pinned: true, folder_id: 'p', excerpt: 'Steps', info: { t: [1, 3] } });
-    await show();
-    const card = home().querySelector('a.card')!;
-    expect(textOf(card.querySelector('.card-excerpt'))).toBe('Steps');
-    expect(textOf(card.querySelector('.card-meta'))).toContain('Projects');
-    expect(textOf(card.querySelector('.card-meta'))).toContain('1/3');
-    await click(card);
-    expect(state().noteId).toBe('a');
-  });
-
-  it('leaves a Ctrl/⌘ click on a card or recent note to the browser (a new tab)', async () => {
-    await seedNote('a', { title: 'Plan', pinned: true });
+  it('leaves a Ctrl/⌘ click on a recent note to the browser (a new tab)', async () => {
     await seedNote('b', { title: 'Other' });
     await show();
     let prevented: boolean | null = null;
     const watch = (e: Event) => (prevented = e.defaultPrevented);
     document.addEventListener('click', watch);
-    await click(home().querySelector('a.card'), { ctrlKey: true });
-    expect(prevented).toBe(false);
     await click(home().querySelector('a.recent'), { metaKey: true });
     expect(prevented).toBe(false);
     document.removeEventListener('click', watch);
@@ -353,28 +343,11 @@ describe('pinned and recent notes', () => {
     expect(state().noteId).toBe('b');
   });
 
-  it('opens Pinned and All notes from their links', async () => {
-    await seedNote('a', { pinned: true });
+  it('opens All notes from its link', async () => {
     await seedNote('b');
     await show();
-    await click(byRole('button', 'Show all'));
-    expect(state().filter).toEqual({ kind: 'pinned' });
     await click(byRole('button', 'All notes'));
     expect(state().filter).toEqual({ kind: 'all' });
-  });
-
-  it('points to the pinned cards when every note is pinned', async () => {
-    await seedNote('a', { pinned: true });
-    await show();
-    expect(queryByText('Your pinned notes are above. Other notes show up here as you edit them.')).not.toBeNull();
-    expect(queryByRole('button', 'All notes')).toBeNull();
-  });
-
-  it('keeps a very long title whole on its card', async () => {
-    const long = 'Long title '.repeat(50).trim();
-    await seedNote('a', { title: long, pinned: true });
-    await show();
-    expect(cards()).toEqual([long]);
   });
 });
 
@@ -438,10 +411,6 @@ describe('accessibility basics', () => {
     await show();
     expect(home().querySelector('h1')).not.toBeNull();
     expect(capture().getAttribute('aria-label')).toBe('Quick capture');
-    expect(allByRole('radio', undefined, byRole('radiogroup', 'Save to')).map((r) => [textOf(r), r.getAttribute('aria-checked')])).toEqual([
-      ['New note', 'true'],
-      ['Journal', 'false'],
-    ]);
     for (const b of allByRole('button', undefined, home())) expect(b.getAttribute('aria-label') ?? textOf(b), b.outerHTML.slice(0, 80)).not.toBe('');
   });
 

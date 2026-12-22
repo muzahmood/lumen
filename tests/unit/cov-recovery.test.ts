@@ -65,7 +65,8 @@ describe('working out why', () => {
     const fetch = vi.fn(async () => new Response(null, { status: 200 }));
     vi.stubGlobal('fetch', fetch);
     expect(await recovery.diagnoseLoadFailure()).toBe('updated');
-    expect(fetch).toHaveBeenCalledWith('/', { method: 'HEAD', cache: 'no-store', redirect: 'manual', credentials: 'same-origin' });
+    // With a time limit, so a connection that hangs counts as offline rather than never answering.
+    expect(fetch).toHaveBeenCalledWith('/', { method: 'HEAD', cache: 'no-store', redirect: 'manual', credentials: 'same-origin', signal: expect.any(AbortSignal) });
   });
 
   it('offline when the server can’t be reached', async () => {
@@ -75,32 +76,56 @@ describe('working out why', () => {
 });
 
 describe('reloading onto the new version', () => {
-  it('reloads once, then not again for 30 seconds, so a broken file can’t cause a loop', () => {
-    expect(recovery.reloadForNewVersion()).toBe(true);
+  it('reloads once, then not again for 30 seconds, so a broken file can’t cause a loop', async () => {
+    expect(recovery.reloadOnce()).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
     expect(reloads).toBe(1);
     vi.advanceTimersByTime(29_000);
-    expect(recovery.reloadForNewVersion()).toBe(false);
+    expect(recovery.reloadOnce()).toBe(false);
     expect(reloads).toBe(1);
     vi.advanceTimersByTime(2_000);
-    expect(recovery.reloadForNewVersion()).toBe(true);
+    expect(recovery.reloadOnce()).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
     expect(reloads).toBe(2);
   });
 
-  it('without session storage, reloads only a page that didn’t itself come from a reload', () => {
+  it('tells the service worker first, so it isn’t the page kept on the device that comes back; and reloads anyway if it never answers', async () => {
+    const told: unknown[] = [];
+    let answer: (() => void) | null = null;
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { controller: { postMessage: (m: unknown, [port]: MessagePort[]) => (told.push(m), (answer = () => port.postMessage('done'))) } },
+    });
+    try {
+      recovery.reloadFromServer();
+      expect(told).toEqual([{ type: 'from-server' }]);
+      expect(reloads).toBe(0);
+      answer!();
+      await vi.waitFor(() => expect(reloads).toBe(1));
+      recovery.reloadFromServer();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(reloads).toBe(2);
+    } finally {
+      Reflect.deleteProperty(navigator, 'serviceWorker');
+    }
+  });
+
+  it('without session storage, reloads only a page that didn’t itself come from a reload', async () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new DOMException('denied', 'SecurityError');
     });
     const entries = vi.spyOn(performance, 'getEntriesByType');
     entries.mockReturnValue([{ type: 'navigate' } as PerformanceNavigationTiming]);
-    expect(recovery.reloadForNewVersion()).toBe(true);
+    expect(recovery.reloadOnce()).toBe(true);
     entries.mockReturnValue([{ type: 'reload' } as PerformanceNavigationTiming]);
-    expect(recovery.reloadForNewVersion()).toBe(false);
+    expect(recovery.reloadOnce()).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
     expect(reloads).toBe(1);
   });
 });
 
 describe('telling the person when a reload could cost unsaved work', () => {
-  it('says so once per page, staying until they choose Reload', () => {
+  it('says so once per page, staying until they choose Reload', async () => {
     recovery.announceUpdate();
     recovery.announceUpdate();
     const toasts = store.useApp.getState().toasts;
@@ -109,6 +134,7 @@ describe('telling the person when a reload could cost unsaved work', () => {
     vi.advanceTimersByTime(60_000);
     expect(store.useApp.getState().toasts).toHaveLength(1);
     toasts[0].action!.run();
+    await vi.advanceTimersByTimeAsync(0);
     expect(reloads).toBe(1);
   });
 });

@@ -9,7 +9,7 @@ import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encryptText, newMasterKey, toBase64Url } from '../../src/lib/crypto';
-import { json, NOW, plainRow, polyfillMatchMedia, sealedRow, standInServer, type StandIn } from './cov-helpers';
+import { json, NOW, polyfillMatchMedia, sealedRow, standInServer, type StandIn } from './cov-helpers';
 
 polyfillMatchMedia();
 
@@ -33,7 +33,7 @@ beforeEach(async () => {
   localStorage.clear();
   sessionStorage.clear();
   sessionStorage.setItem('kb.tab-id', `covtab${++tabSeq}`);
-  server = standInServer({ encryption: true });
+  server = standInServer();
   vi.resetModules();
   apiMod = await import('../../src/lib/api');
   store = await import('../../src/lib/store');
@@ -49,7 +49,6 @@ afterEach(() => {
 });
 
 function unlock() {
-  apiMod.setKeyGen(0);
   apiMod.setCodec(e2ee.createCodec(key));
 }
 
@@ -79,9 +78,10 @@ describe('finding unused files (Settings → Data → Remove unused files)', () 
       return json(200, {
         dryRun: req.body.dryRun,
         files: [
-          { id: 'unusedA1', name: '', size: 10, enc: true, sealed: await sealedFileMeta('unusedA1', 'holiday.jpg', 'image/jpeg') },
-          { id: 'unusedB1', name: '', size: 20, enc: true, sealed: 'e1:not-a-real-ciphertext' },
-          { id: 'plainC1', name: 'old.txt', size: 3 },
+          { id: 'unusedA1', size: 10, sealed: await sealedFileMeta('unusedA1', 'holiday.jpg', 'image/jpeg') },
+          { id: 'unusedB1', size: 20, sealed: 'e1:not-a-real-ciphertext' },
+          // Put there some other way: no key, no name shown.
+          { id: 'plainC1', size: 3, sealed: '' },
         ],
         drawings: [{ id: 'drawX1', size: 5 }],
         bytes: 38,
@@ -117,7 +117,7 @@ describe('finding unused files (Settings → Data → Remove unused files)', () 
     expect(cleanupBodies[0].dryRun).toBe(true);
     expect([...cleanupBodies[0].referenced].sort()).toEqual(['drawAAA1', 'drawSCN1', 'fileAAA1', 'fileDRAFT1', 'fileTRASH1']);
     // What the server offers to remove, with encrypted names decrypted here.
-    expect(result.files.map((f) => f.name)).toEqual(['holiday.jpg', 'Encrypted file', 'old.txt']);
+    expect(result.files.map((f) => f.name)).toEqual(['holiday.jpg', 'Encrypted file', 'Encrypted file']);
     expect(result.drawings).toEqual([{ id: 'drawX1', size: 5 }]);
   });
 
@@ -173,22 +173,6 @@ describe('finding unused files (Settings → Data → Remove unused files)', () 
     server.on('POST', '/api/notes/batch', () => Promise.reject(new TypeError('Failed to fetch')));
     await expect(cleanup.findUnusedFiles()).rejects.toThrow('2 notes couldn’t be read');
     expect(cleanupBodies).toEqual([]);
-  });
-
-  it('reads a library that isn’t encrypted here too: its notes, saved versions and unsent edits', async () => {
-    server.state.encryption = false;
-    server.on('GET', '/api/export/notes', () =>
-      json(200, {
-        notes: [plainRow('p1', { content: '![a](/api/files/fileAAA1/a.png)' }), plainRow('p2', { content: 'in the trash /api/drawings/drawT1.svg', deleted_at: NOW })],
-        next: null,
-      }),
-    );
-    versions = [{ id: 1, note_id: 'p1', title: 'x', content: '![v](/api/files/fileVER1/v.png)', created_at: NOW, enc: false, sealed: {} }];
-    localStorage.setItem('kb.draft.p1~tab', JSON.stringify({ content: '![d](/api/files/fileDRF1/d.png)', baseVersion: 1, at: NOW }));
-    const result = await cleanup.findUnusedFiles();
-    expect([...cleanupBodies[0].referenced].sort()).toEqual(['drawT1', 'fileAAA1', 'fileDRF1', 'fileVER1']);
-    expect(server.requests('POST', '/api/notes/batch')).toEqual([]);
-    expect(result.files.map((f) => f.name)).toEqual(['Encrypted file', 'Encrypted file', 'old.txt']);
   });
 
   it('deletes only what was offered, reading the notes again for one saved meanwhile', async () => {

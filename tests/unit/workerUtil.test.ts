@@ -1,7 +1,8 @@
-/** Worker helpers: ids, search queries, file names, the ciphertext shape check, Access settings parsing. */
+/** Worker helpers: ids, file names, the ciphertext shape check, Access settings parsing. */
 import { describe, expect, it } from 'vitest';
 import { normalizeTeamDomain, parseList, unverifiedSetupHint } from '../../worker/auth';
-import { cleanSealed, ftsQuery, isCipher, isId, newId, parseSealed, safeFileName } from '../../worker/util';
+import { uploadSafeName } from '../../shared/fileName';
+import { cleanSealed, isCipher, isId, newId, parseSealed } from '../../worker/util';
 
 describe('ids', () => {
   it('makes ids that pass the id check', () => {
@@ -12,27 +13,14 @@ describe('ids', () => {
   });
 });
 
-describe('ftsQuery', () => {
-  it('quotes every term as a prefix and drops FTS syntax', () => {
-    expect(ftsQuery('hello world')).toBe('"hello"* "world"*');
-    expect(ftsQuery('#tag "quoted" NEAR(a)')).toBe('"tag"* "quoted" "NEAR(a)"*');
-    expect(ftsQuery('   ')).toBeNull();
-    expect(ftsQuery('a b c d e f g h i j k l m n')!.split(' ')).toHaveLength(12);
-  });
-
-  it('reads "phrases" and words to leave out, but needs something to find', () => {
-    expect(ftsQuery('budget "next  quarter" -draft -"old plan"')).toBe('"budget"* "next quarter" NOT "draft"* NOT "old plan"');
-    expect(ftsQuery('"unclosed phr')).toBe('"unclosed phr"');
-    expect(ftsQuery('-draft')).toBeNull();
-    expect(ftsQuery('"" -')).toBeNull();
-  });
-});
-
-describe('safeFileName', () => {
+describe('uploadSafeName', () => {
   it('keeps only safe characters', () => {
-    expect(safeFileName('my photo (1).png')).toBe('my-photo-1.png');
-    expect(safeFileName('../../x\\y"z.png')).not.toMatch(/[/\\"]/);
-    expect(safeFileName('???')).toBe('file');
+    expect(uploadSafeName('my photo (1).png')).toBe('my-photo-1.png');
+    expect(uploadSafeName('../../x\\y"z.png')).not.toMatch(/[/\\"]/);
+    expect(uploadSafeName('???')).toBe('file');
+    // Never a path step, nor half a letter at the length cap.
+    expect(uploadSafeName('..')).toBe('file');
+    expect(uploadSafeName(`${'a'.repeat(119)}\u{20000}`)).toBe('a'.repeat(119));
   });
 });
 

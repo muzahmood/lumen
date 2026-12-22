@@ -2,8 +2,8 @@
 /**
  * Settings (src/components/SettingsDialog.tsx) as the person uses it: each section, every switch,
  * choice and field applying at once, synced settings sent to the other devices and per-device ones
- * (text size, auto-lock) kept here as the README says, the Data section's stats, backups (a readable
- * copy of an encrypted library only after a warning), removing unused files and restoring a backup
+ * (text size, auto-lock) kept here as the README says, the Data section's stats, backups (encrypted, or
+ * a readable copy only after a warning), removing unused files and restoring a backup
  * only after asking, signing out, the Shortcuts list against the README, and the dialog's basics
  * (named, Escape and the close button, focus, not closing mid-task).
  */
@@ -21,15 +21,12 @@ import {
   press,
   queryByName,
   settle,
-  settleUntil,
   text,
   typeInto,
   unmountAll,
   useServer,
   type FakeServer,
 } from './ui-note-helpers';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const backup = vi.hoisted(() => ({
@@ -41,11 +38,12 @@ vi.mock('../../src/lib/backup', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/lib/backup')>()),
   ...backup,
 }));
-const picked = vi.hoisted(() => ({ files: [] as File[], accept: [] as string[] }));
+const picked = vi.hoisted(() => ({ files: [] as File[], accept: [] as string[], from: undefined as string | undefined }));
 vi.mock('../../src/lib/upload', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/lib/upload')>()),
-  pickFiles: async (accept: string) => {
+  pickFiles: async (accept: string, _multiple?: boolean, from?: string) => {
     picked.accept.push(accept);
+    picked.from = from;
     return picked.files;
   },
 }));
@@ -57,10 +55,6 @@ vi.mock('../../src/lib/utils', async (importOriginal) => ({
 
 import { SettingsDialog } from '../../src/components/SettingsDialog';
 import { DialogHost } from '../../src/components/ui';
-// Back up now loads this on demand. Loaded here first: the first load on a fresh build machine is real
-// disk and compile work that can outlast any number of turns a test waits, and a backup still on its
-// way from a failed first attempt would then land in the retry, which would fail too.
-import '../../src/lib/autoBackup';
 import { useSettings } from '../../src/lib/settings';
 import { useApp } from '../../src/lib/store';
 
@@ -68,7 +62,7 @@ const NOW = 1_763_400_000_000;
 const initialSettings = { ...useSettings.getState() };
 let server: FakeServer;
 
-const me = { email: 'owner@example.com', verified: true, via: 'access' as const, accessConfigured: true, storage: 'kv' as const, maxUploadBytes: 25 << 20 };
+const me = { email: 'owner@example.com', verified: true, via: 'access' as const, storage: 'kv' as const, maxUploadBytes: 25 << 20 };
 
 beforeEach(() => {
   vi.useFakeTimers({ ...FAKE_TIMERS, now: NOW, toFake: [...FAKE_TIMERS.toFake] });
@@ -78,9 +72,9 @@ beforeEach(() => {
   sessionStorage.clear();
   server = fakeServer();
   useServer(server);
-  backup.exportBackup.mockReset().mockResolvedValue({ blob: new Blob(['zip']), filename: 'lumen-backup.zip', missing: [], unreadable: [] });
+  backup.exportBackup.mockReset().mockResolvedValue({ blob: new Blob(['zip']), filename: 'lumen-backup.zip', missing: [], unreadable: [], unsent: [] });
   backup.restoreBackup.mockReset().mockResolvedValue({ notes: 4, files: 2, drawings: 1, keptDrawings: 0, failed: [] });
-  backup.importMarkdownFiles.mockReset().mockResolvedValue(2);
+  backup.importMarkdownFiles.mockReset().mockResolvedValue({ count: 2, failed: [], reason: '' });
   picked.files = [];
   picked.accept = [];
   downloads.length = 0;
@@ -88,7 +82,6 @@ beforeEach(() => {
     settingsOpen: true,
     settingsSection: null,
     me,
-    encryption: { on: false, pending: 0, rekey: 0, attachments: 0 },
     lastBackup: null,
     dialog: null,
     toasts: [],
@@ -117,7 +110,7 @@ async function open(section?: string) {
 const settingsDialog = () => document.querySelector<HTMLElement>('.modal.settings');
 const toasts = () => useApp.getState().toasts.map((t) => t.message);
 const stored = () => JSON.parse(localStorage.getItem('kb.settings') ?? '{}');
-const syncStamp = () => JSON.parse(localStorage.getItem('kb.settings.sync') ?? '{"dirty":[]}') as { at: number; dirty: string[] };
+const syncStamp = () => JSON.parse(localStorage.getItem('kb.settings.sync') ?? '{"unsent":false}') as { at: number; unsent: boolean };
 const puts = () => server.requests('PUT', '/api/settings');
 const section = (label: string) => click(byName(label, '.settings-nav button'));
 const switchNamed = (name: string) => byName(name, '[role="switch"]');
@@ -132,30 +125,28 @@ async function answer(label: string) {
 }
 
 describe('opening and closing Settings', () => {
-  it('opens on General, names the dialog, and marks the section shown in the list', async () => {
+  it('opens on Appearance, names the dialog, and marks the section shown in the list', async () => {
     await open();
     const d = settingsDialog()!;
     expect(d.getAttribute('role')).toBe('dialog');
     expect(d.getAttribute('aria-modal')).toBe('true');
     expect(nameOf(d)).toBe('Settings');
-    expect(d.querySelector('.settings-head h2')?.textContent).toBe('General');
-    expect(byName('General', '.settings-nav button').getAttribute('aria-current')).toBe('page');
-    expect(byName('Editor', '.settings-nav button').getAttribute('aria-current')).toBeNull();
+    expect(d.querySelector('.settings-section-name')?.textContent).toBe('Appearance');
+    expect(byName('Appearance', '.settings-nav button').getAttribute('aria-current')).toBe('page');
+    expect(byName('Security', '.settings-nav button').getAttribute('aria-current')).toBeNull();
   });
 
   it('shows each section when it is picked from the list', async () => {
     await open();
     const want: Record<string, string> = {
-      Appearance: 'Accent color',
-      Editor: 'Open notes in',
       'Data and backup': 'Back up everything',
       Security: 'Images from other websites',
       Shortcuts: 'Switch between reading and editing',
-      General: 'Workspace name',
+      Appearance: 'Note font',
     };
     for (const [label, shows] of Object.entries(want)) {
       await section(label);
-      expect(settingsDialog()!.querySelector('.settings-head h2')?.textContent).toBe(label);
+      expect(settingsDialog()!.querySelector('.settings-section-name')?.textContent).toBe(label);
       expect(byName(label, '.settings-nav button').getAttribute('aria-current')).toBe('page');
       expect(text(settingsDialog()!)).toContain(shows);
     }
@@ -163,7 +154,7 @@ describe('opening and closing Settings', () => {
 
   it('opens straight on the section it was asked for (the backup reminder opens Data)', async () => {
     await open('data');
-    expect(settingsDialog()!.querySelector('.settings-head h2')?.textContent).toBe('Data and backup');
+    expect(settingsDialog()!.querySelector('.settings-section-name')?.textContent).toBe('Data and backup');
     expect(useApp.getState().settingsSection).toBeNull();
   });
 
@@ -216,7 +207,6 @@ describe('opening and closing Settings', () => {
   });
 
   it('Escape on a question asked from Settings closes only the question', async () => {
-    useApp.setState({ encryption: { on: true, pending: 0, rekey: 0, attachments: 0 } });
     await open('data');
     await click(byName('Readable .zip'));
     expect(question()).not.toBeNull();
@@ -228,34 +218,7 @@ describe('opening and closing Settings', () => {
   });
 });
 
-describe('General', () => {
-  it('renames the workspace as it is typed', async () => {
-    await open();
-    const input = settingsDialog()!.querySelector<HTMLInputElement>('.settings-body input.input')!;
-    expect(input.value).toBe('Lumen');
-    await typeInto(input, 'Atlas');
-    expect(useSettings.getState().workspaceName).toBe('Atlas');
-    expect(stored().workspaceName).toBe('Atlas');
-    expect(input.maxLength).toBe(40);
-  });
-
-  it('turns note previews and the outline off and on, saying so to screen readers', async () => {
-    await open();
-    for (const [name, key] of [
-      ['Note previews in lists', 'listPreviews'],
-      ['Outline on wide screens', 'showOutline'],
-    ] as const) {
-      const sw = switchNamed(name);
-      expect(sw.getAttribute('aria-checked')).toBe('true');
-      await click(sw);
-      expect(useSettings.getState()[key]).toBe(false);
-      expect(sw.getAttribute('aria-checked')).toBe('false');
-      expect(stored()[key]).toBe(false);
-      await click(sw);
-      expect(useSettings.getState()[key]).toBe(true);
-    }
-  });
-
+describe('Appearance', () => {
   it('says which settings stay with this device, as the README does', async () => {
     await open();
     const note = text(settingsDialog()!.querySelector('.setting-note')!);
@@ -264,10 +227,8 @@ describe('General', () => {
     expect(note).toContain('which folders are open');
     expect(note).toContain('locking automatically');
   });
-});
 
-describe('Appearance', () => {
-  it('switches the theme at once and marks the chosen card', async () => {
+  it('switches the theme at once and marks the choice', async () => {
     await open();
     await section('Appearance');
     const group = byName('Theme', '[role="radiogroup"]');
@@ -279,65 +240,45 @@ describe('Appearance', () => {
     expect(byName('System', '[role="radio"]', group).getAttribute('aria-checked')).toBe('false');
   });
 
-  it('picks an accent color, each swatch named for screen readers', async () => {
+  it('moves a choice with the arrow keys, Tab stopping only at the one chosen', async () => {
     await open();
     await section('Appearance');
-    const group = byName('Accent color', '[role="radiogroup"]');
-    const swatches = group.querySelectorAll('[role="radio"]');
-    expect(swatches.length).toBe(7);
-    for (const s of swatches) expect(nameOf(s)).not.toBe('');
-    await click(byName('Rose', '[role="radio"]', group));
-    expect(useSettings.getState().accent).toBe('rose');
-    expect(byName('Rose', '[role="radio"]', group).getAttribute('aria-checked')).toBe('true');
-    expect(byName('Lumen', '[role="radio"]', group).getAttribute('aria-checked')).toBe('false');
+    const group = byName('Theme', '[role="radiogroup"]');
+    const stops = () => Array.from(group.querySelectorAll<HTMLElement>('[role="radio"]')).filter((r) => r.tabIndex === 0);
+    expect(stops().map(nameOf)).toEqual(['System']);
+    stops()[0].focus();
+    await press('ArrowRight');
+    expect(useSettings.getState().theme).toBe('light');
+    expect(nameOf(document.activeElement!)).toBe('Light');
+    expect(stops().map(nameOf)).toEqual(['Light']);
+    await press('End');
+    expect(useSettings.getState().theme).toBe('dark');
+    await press('ArrowRight');
+    expect(useSettings.getState().theme).toBe('system');
+    await press('ArrowLeft');
+    await press('Home');
+    expect(useSettings.getState().theme).toBe('system');
   });
 
-  it('changes the note font, the text size and the line width', async () => {
+  it('changes the note font and the text size', async () => {
     await open();
     await section('Appearance');
-    await click(byName(/^Ag\s*Serif/, '[role="radio"]'));
+    await click(byName('Serif', '[role="radio"]', byName('Note font', '[role="radiogroup"]')));
     expect(useSettings.getState().noteFont).toBe('serif');
     const size = byName<HTMLInputElement>('Text size', 'input');
     await choose(size, '19');
     expect(useSettings.getState().fontSize).toBe(19);
     expect(text(settingsDialog()!)).toContain('19px');
-    await click(byName('Wide', '[role="radio"]', byName('Line width', '[role="radiogroup"]')));
-    expect(useSettings.getState().readingWidth).toBe('wide');
   });
 });
 
-describe('Editor', () => {
-  it('chooses how notes open', async () => {
+describe('Spell check', () => {
+  it('turns spell check off', async () => {
     await open();
-    await section('Editor');
-    const group = byName('Open notes in', '[role="radiogroup"]');
-    await click(byName('Read', '[role="radio"]', group));
-    expect(useSettings.getState().defaultMode).toBe('read');
-    expect(byName('Read', '[role="radio"]', group).getAttribute('aria-checked')).toBe('true');
-  });
-
-  it('offers image thumbnails only while live preview is off', async () => {
-    await open();
-    await section('Editor');
-    expect(queryByName('Image thumbnails', '[role="switch"]')).toBeNull();
-    await click(switchNamed('Live preview'));
-    expect(useSettings.getState().livePreview).toBe(false);
-    await click(switchNamed('Image thumbnails'));
-    expect(useSettings.getState().editorImages).toBe(false);
-  });
-
-  it('turns line breaks, spell check and photo shrinking off', async () => {
-    await open();
-    await section('Editor');
-    for (const [name, key] of [
-      ['Single line breaks', 'lineBreaks'],
-      ['Spell check', 'spellcheck'],
-      ['Shrink large photos', 'compressImages'],
-    ] as const) {
-      await click(switchNamed(name));
-      expect(useSettings.getState()[key]).toBe(false);
-      expect(stored()[key]).toBe(false);
-    }
+    await section('Appearance');
+    await click(switchNamed('Spell check'));
+    expect(useSettings.getState().spellcheck).toBe(false);
+    expect(stored().spellcheck).toBe(false);
   });
 });
 
@@ -346,27 +287,26 @@ describe('settings on every device', () => {
     await open();
     await section('Appearance');
     await click(byName('Dark', '[role="radio"]'));
-    expect(syncStamp().dirty).toContain('theme');
+    expect(syncStamp().unsent).toBe(true);
     expect(puts()).toHaveLength(0);
     await advance(1600);
     expect(puts()).toHaveLength(1);
-    const body = puts()[0].body!;
-    expect(body.enc).toBe(false);
-    expect(JSON.parse(body.data).theme).toBe('dark');
-    expect(syncStamp().dirty).toEqual([]);
+    // Encrypted over the wire; `body` is what the stand-in read from it.
+    expect(puts()[0].sent.enc).toBe(true);
+    expect(JSON.parse(puts()[0].body!.data).theme).toBe('dark');
+    expect(syncStamp().unsent).toBe(false);
   });
 
   it('sends several quick changes together, once', async () => {
     await open();
-    await section('Editor');
-    await click(switchNamed('Spell check'));
+    await click(byName('Dark', '[role="radio"]'));
     await advance(500);
-    await click(switchNamed('Single line breaks'));
+    await click(byName('Serif', '[role="radio"]'));
     await advance(1600);
     expect(puts()).toHaveLength(1);
     const data = JSON.parse(puts()[0].body!.data);
-    expect(data.spellcheck).toBe(false);
-    expect(data.lineBreaks).toBe(false);
+    expect(data.theme).toBe('dark');
+    expect(data.noteFont).toBe('serif');
   });
 
   it('keeps the text size on this device only', async () => {
@@ -375,23 +315,19 @@ describe('settings on every device', () => {
     await choose(byName('Text size', 'input'), '20');
     expect(useSettings.getState().fontSize).toBe(20);
     await advance(2000);
-    expect(syncStamp().dirty).not.toContain('fontSize');
+    expect(syncStamp().unsent).toBe(false);
     expect(puts()).toHaveLength(0);
   });
 
   it('keeps locking automatically on this device only', async () => {
-    const vault = await import('../../src/lib/vault');
-    vault.useVault.setState({ state: 'unlocked' });
-    useApp.setState({ encryption: { on: true, pending: 0, rekey: 0, attachments: 0 } });
     await open();
     await section('Security');
     await choose(byName('Lock automatically', 'select'), '60');
     expect(useSettings.getState().autoLockMinutes).toBe(60);
     expect(stored().autoLockMinutes).toBe(60);
     await advance(2000);
-    expect(syncStamp().dirty).not.toContain('autoLockMinutes');
+    expect(syncStamp().unsent).toBe(false);
     expect(puts()).toHaveLength(0);
-    vault.useVault.setState({ state: 'checking' });
   });
 
   it('sends a change to images from other websites, which is synced', async () => {
@@ -410,7 +346,7 @@ describe('Data and backup', () => {
     const stats = Array.from(settingsDialog()!.querySelectorAll('.stat')).map(
       (s) => `${s.querySelector('.stat-value')!.textContent} ${s.querySelector('.stat-label')!.textContent}`,
     );
-    expect(stats).toEqual(['3 Notes', '2.0 KB 2 files', '512 B 1 drawings']);
+    expect(stats).toEqual(['3 Notes', '2.0 KB 2 files', '512 B 1 drawing']);
     expect(text(settingsDialog()!)).toContain('Cloudflare Workers KV, 1 GB free.');
   });
 
@@ -421,86 +357,15 @@ describe('Data and backup', () => {
     expect(text(settingsDialog()!)).toContain('No backup made yet.');
     await click(byName('Download backup'));
     await settle();
-    expect(backup.exportBackup).toHaveBeenCalledWith(expect.any(Function), { encrypted: false });
+    expect(backup.exportBackup).toHaveBeenCalledWith(expect.any(Function), { encrypted: true });
     expect(downloads.map((d) => d.name)).toEqual(['lumen-backup.zip']);
     expect(server.requests('POST', '/api/backups/made')).toHaveLength(1);
     expect(useApp.getState().lastBackup).toBe(NOW);
-    expect(toasts()).toContain('Backup downloaded');
+    expect(toasts()).toContain('Encrypted backup downloaded');
     expect(text(settingsDialog()!)).toContain('Last backup');
   });
 
-  describe('automatic backups', () => {
-    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-    const KEPT = [
-      { name: '2026-11-16T03-17-00-000Z.zip', size: 2048, made_at: NOW - 86_400_000, encrypted: false },
-      { name: '2026-11-09T03-17-00-000Z.zip', size: 1024, made_at: NOW - 8 * 86_400_000, encrypted: false },
-    ];
-
-    it('says they aren’t set up when the server has no bucket for them', async () => {
-      server.intercept = (req) => (req.path === '/api/backups' ? json({ available: false, keep: 8, backups: [] }) : undefined);
-      await open('data');
-      expect(text(settingsDialog()!)).toContain('Not set up on this Lumen: they need an R2 bucket of their own.');
-      expect(queryByName('Automatic backups', '[role="switch"]')).toBeNull();
-      expect(queryByName('Back up now')).toBeNull();
-    });
-
-    it('lists those kept, restores one through the usual restore, downloads one, and can be turned off', async () => {
-      const { fullDate } = await import('../../src/lib/utils');
-      server.intercept = (req) => {
-        if (req.path === '/api/backups') return json({ available: true, keep: 8, backups: KEPT });
-        if (req.path === `/api/backups/${KEPT[1].name}`) return new Response('PK zip bytes');
-        return undefined;
-      };
-      await open('data');
-      expect(text(settingsDialog()!)).toContain('The newest 8 are kept.');
-      const items = Array.from(settingsDialog()!.querySelectorAll('.kept-backup .kept-when')).map((el) => el.textContent);
-      expect(items).toEqual([`${fullDate(KEPT[0].made_at)}2.0 KB`, `${fullDate(KEPT[1].made_at)}1.0 KB`]);
-
-      await click(byName(`Restore the backup from ${fullDate(KEPT[1].made_at)}`));
-      await answer('Restore');
-      await settle();
-      const [file] = backup.restoreBackup.mock.calls[0] as [File];
-      expect(file.name).toBe(KEPT[1].name);
-      expect(await file.text()).toBe('PK zip bytes');
-      expect(toasts().some((t) => t.startsWith('Restored'))).toBe(true);
-
-      await click(byName(`Download the backup from ${fullDate(KEPT[1].made_at)}`));
-      await settle();
-      expect(downloads.map((d) => d.name)).toEqual([`lumen-${KEPT[1].name}`]);
-
-      await click(switchNamed('Automatic backups'));
-      expect(useSettings.getState().autoBackup).toBe(false);
-    });
-
-    it('makes one now when asked, and lists it', async () => {
-      useApp.setState({ status: 'ready', online: true });
-      let kept = [...KEPT];
-      server.intercept = (req) => {
-        if (req.path === '/api/backups' && req.method === 'GET') return json({ available: true, keep: 8, backups: kept });
-        if (req.path === '/api/backups' && req.method === 'POST') {
-          kept = [{ name: '2026-11-17T09-00-00-000Z.zip', size: 3, made_at: NOW, encrypted: false }, ...kept];
-          return json({ ok: true, name: kept[0].name, at: NOW }, 201);
-        }
-        return undefined;
-      };
-      await open('data');
-      await click(byName('Back up now'));
-      // Making the backup takes a varying number of turns (more on a busy build machine), so wait for
-      // it to be kept and listed rather than for a fixed number.
-      await settleUntil(
-        () => server.requests('POST', '/api/backups').length > 0 && settingsDialog()?.querySelectorAll('.kept-backup').length === 3,
-        'the backup to be kept and listed',
-      );
-      expect(backup.exportBackup).toHaveBeenCalledWith(expect.any(Function), { encrypted: false });
-      expect(server.requests('POST', '/api/backups')).toHaveLength(1);
-      expect(toasts()).toContain('Backed up your library');
-      expect(settingsDialog()!.querySelectorAll('.kept-backup')).toHaveLength(3);
-      expect(useApp.getState().lastBackup).toBe(NOW);
-    });
-  });
-
-  it('with encryption on, downloads the encrypted backup without asking', async () => {
-    useApp.setState({ encryption: { on: true, pending: 0, rekey: 0, attachments: 0 } });
+  it('downloads the encrypted backup without asking', async () => {
     await open('data');
     expect(text(settingsDialog()!)).toContain('An encrypted file of every note');
     await click(byName('Download backup'));
@@ -510,8 +375,7 @@ describe('Data and backup', () => {
     expect(toasts()).toContain('Encrypted backup downloaded');
   });
 
-  it('with encryption on, warns before a readable copy and makes none on Cancel', async () => {
-    useApp.setState({ encryption: { on: true, pending: 0, rekey: 0, attachments: 0 } });
+  it('warns before a readable copy and makes none on Cancel', async () => {
     await open('data');
     await click(byName('Readable .zip'));
     expect(text(question()!)).toContain('anyone who gets the file can read every note');
@@ -525,13 +389,8 @@ describe('Data and backup', () => {
     expect(downloads).toHaveLength(1);
   });
 
-  it('has no readable copy to offer while encryption is off', async () => {
-    await open('data');
-    expect(queryByName('Readable .zip')).toBeNull();
-  });
-
   it('says which files a backup left out', async () => {
-    backup.exportBackup.mockResolvedValue({ blob: new Blob(['zip']), filename: 'b.zip', missing: ['a.png', 'b.pdf', 'c.mp4', 'd.txt'], unreadable: [] });
+    backup.exportBackup.mockResolvedValue({ blob: new Blob(['zip']), filename: 'b.zip', missing: ['a.png', 'b.pdf', 'c.mp4', 'd.txt'], unreadable: [], unsent: [] });
     await open('data');
     await click(byName('Download backup'));
     await settle();
@@ -539,7 +398,7 @@ describe('Data and backup', () => {
   });
 
   it('says which notes a backup left out because this device can’t decrypt them', async () => {
-    backup.exportBackup.mockResolvedValue({ blob: new Blob(['zip']), filename: 'b.zip', missing: [], unreadable: ['Unlucky note'] });
+    backup.exportBackup.mockResolvedValue({ blob: new Blob(['zip']), filename: 'b.zip', missing: [], unreadable: ['Unlucky note'], unsent: [] });
     await open('data');
     await click(byName('Download backup'));
     await settle();
@@ -549,7 +408,7 @@ describe('Data and backup', () => {
   });
 
   it('says both when a backup left out notes and files', async () => {
-    backup.exportBackup.mockResolvedValue({ blob: new Blob(['zip']), filename: 'b.zip', missing: ['a.png'], unreadable: ['One', 'Two'] });
+    backup.exportBackup.mockResolvedValue({ blob: new Blob(['zip']), filename: 'b.zip', missing: ['a.png'], unreadable: ['One', 'Two'], unsent: [] });
     await open('data');
     await click(byName('Download backup'));
     await settle();
@@ -689,6 +548,32 @@ describe('Data and backup', () => {
     await settle();
     expect(backup.importMarkdownFiles).toHaveBeenCalledWith(picked.files, expect.any(Function));
     expect(toasts()).toContain('Imported 2 notes');
+    backup.importMarkdownFiles.mockResolvedValue({ count: 1, failed: ['b.txt'], reason: 'Note is too large.' });
+    await click(byName('Choose files'));
+    await settle();
+    expect(toasts()).toContain('Imported 1 note, but not b.txt: Note is too large.');
+  });
+
+  it('imports a whole folder where the browser can, saying what it left out', async () => {
+    await open('data');
+    expect(queryByName('Choose a folder')).toBeNull();
+    await unmountAll();
+    Object.defineProperty(HTMLInputElement.prototype, 'webkitdirectory', { configurable: true, value: false });
+    try {
+      picked.files = [new File(['a'], 'a.md'), new File([''], 'map.png')];
+      backup.importMarkdownFiles.mockResolvedValue({ count: 1, failed: [], reason: '', others: 1 });
+      await open('data');
+      await click(byName('Choose a folder'));
+      await settle();
+      expect(picked.from).toBe('folder');
+      expect(toasts()).toContain('Imported 1 note. 1 other file isn’t a note and was left out.');
+      backup.importMarkdownFiles.mockResolvedValue({ count: 0, failed: [], reason: '', others: 2 });
+      await click(byName('Choose a folder'));
+      await settle();
+      expect(toasts()).toContain('There are no .md or .txt files in that folder.');
+    } finally {
+      Reflect.deleteProperty(HTMLInputElement.prototype, 'webkitdirectory');
+    }
   });
 });
 
@@ -700,6 +585,20 @@ describe('Security', () => {
     expect(text(settingsDialog()!)).toContain('Signed in as owner@example.com.');
   });
 
+  it('says how to keep the sign-in from scripts, when Access leaves it readable to them', async () => {
+    await open();
+    await section('Security');
+    expect(text(settingsDialog()!)).not.toContain('can be read by scripts');
+    document.cookie = 'CF_Authorization=header.payload.signature';
+    await section('Data and backup');
+    await section('Security');
+    expect(text(settingsDialog()!)).toContain('Your sign-in can be read by scripts on this page');
+    expect(text(settingsDialog()!)).toContain('HTTP Only');
+    // The sign-in itself is never shown.
+    expect(text(settingsDialog()!)).not.toContain('header.payload.signature');
+    document.cookie = 'CF_Authorization=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+  });
+
   it('says when it runs locally without Cloudflare Access', async () => {
     useApp.setState({ me: { ...me, verified: false, via: 'local', email: null } });
     await open();
@@ -707,22 +606,11 @@ describe('Security', () => {
     expect(text(settingsDialog()!)).toContain('Running locally without Cloudflare Access');
   });
 
-  it('offers to set up encryption while it is off', async () => {
-    await open();
-    await section('Security');
-    expect(text(settingsDialog()!)).toContain('End-to-end encryption is off');
-    expect(byName('Set up encryption')).toBeTruthy();
-  });
-
-  it('warns about who can change the app while encryption is on', async () => {
-    const vault = await import('../../src/lib/vault');
-    vault.useVault.setState({ state: 'unlocked' });
-    useApp.setState({ encryption: { on: true, pending: 0, rekey: 0, attachments: 0 } });
+  it('warns about who can change the app', async () => {
     await open();
     await section('Security');
     expect(text(settingsDialog()!)).toContain('End-to-end encryption is on');
     expect(text(settingsDialog()!)).toContain('could capture your passphrase');
-    vault.useVault.setState({ state: 'checking' });
   });
 
   it('asks before signing out of this device, and keeps everything on Cancel', async () => {
@@ -765,40 +653,43 @@ describe('Shortcuts', () => {
     expect(keysFor('New note')).toBe('Alt N');
   });
 
-  it('lists every shortcut in the README’s table', async () => {
-    const readme = readFileSync(join(process.cwd(), 'README.md'), 'utf8');
-    const table = readme.slice(readme.indexOf('## Keyboard shortcuts'), readme.indexOf('## Brand'));
-    expect(table).toContain('Ctrl/⌘ Shift V');
+  it('lists the shortcuts the README sends people here for', async () => {
     const rows = await shown();
     const all = rows.map((r) => `${r.keys.join(' ')} ${r.does}`).join('\n');
     expect(all).toMatch(/Ctrl Shift V .*plain text/i);
     expect(all).toMatch(/Ctrl A .*(all|every)/i);
     expect(all).toMatch(/Shift click/i);
   });
+
+  it('on a Mac, gives the system’s plain-text paste key, which Safari has (⌘ Shift V does nothing there)', async () => {
+    const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    try {
+      const rows = await shown();
+      expect(rows.find((r) => /plain text/i.test(r.does))?.keys.join(' ')).toBe('⌘ ⌥ Shift V');
+    } finally {
+      platform.mockRestore();
+    }
+  });
 });
 
 describe('accessibility basics', () => {
   it('gives every field in every section a name', async () => {
-    const vault = await import('../../src/lib/vault');
-    vault.useVault.setState({ state: 'unlocked' });
-    useApp.setState({ encryption: { on: true, pending: 0, rekey: 0, attachments: 0 } });
     await open();
     const unnamed: string[] = [];
-    for (const label of ['General', 'Appearance', 'Editor', 'Data and backup', 'Security', 'Shortcuts']) {
+    for (const label of ['Appearance', 'Data and backup', 'Security', 'Shortcuts']) {
       await section(label);
       for (const el of settingsDialog()!.querySelectorAll<HTMLElement>('input:not([hidden]), select, textarea, button, [role="switch"], [role="radio"]')) {
         if (!nameOf(el)) unnamed.push(`${label}: ${el.outerHTML.slice(0, 80)}`);
       }
     }
-    vault.useVault.setState({ state: 'checking' });
     expect(unnamed).toEqual([]);
   });
 
   it('marks switches as switches with their state', async () => {
     await open();
-    await section('Editor');
+    await section('Appearance');
     const switches = settingsDialog()!.querySelectorAll('[role="switch"]');
-    expect(switches.length).toBe(4);
+    expect(switches.length).toBe(1);
     for (const s of switches) expect(['true', 'false']).toContain(s.getAttribute('aria-checked'));
   });
 

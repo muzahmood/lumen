@@ -12,6 +12,7 @@
  * wrap onto the next line of a paragraph), and a `$$` block that is never closed is left as text
  * here rather than swallowing the rest of the note.
  */
+import { linesOutsideCode } from '../../shared/noteText';
 
 export interface InlineMath {
   /** Offsets within the line: `from` at the opening `$`, `to` just past the closing one. */
@@ -111,32 +112,30 @@ export function scanInlineMath(s: string): InlineMath[] {
   return out;
 }
 
-const FENCE_OPEN = /^\s*(`{3,}|~{3,})(.*)$/;
-
-/** Display-math blocks in a document, given its lines (1-based, as CodeMirror numbers them). */
-export function findMathBlocks(lineAt: (n: number) => string, lines: number): MathBlock[] {
+/** Display-math blocks in a note (lines 1-based, as CodeMirror numbers them). Code, as reading view reads it, is stepped over. */
+export function findMathBlocks(md: string): MathBlock[] {
+  const lines = md.split('\n');
+  const lineAt = (n: number) => lines[n - 1];
+  const outside: boolean[] = [];
+  // ```math blocks, by their opening line (one in a list or quote stays code here).
+  const fenced = new Map<number, number>();
+  linesOutsideCode(
+    md,
+    (_line, i) => (outside[i + 1] = true),
+    (info, start, end, closed) => {
+      if (closed && /^\s*math\s*$/i.test(info) && /^\s*[`~]/.test(lines[start])) fenced.set(start + 1, end + 1);
+    },
+  );
   const out: MathBlock[] = [];
-  for (let n = 1; n <= lines; n++) {
-    const text = lineAt(n);
-
-    const fence = FENCE_OPEN.exec(text);
-    if (fence) {
-      // Any fenced block: math if its info string is "math", skipped either way so `$$` inside
-      // code is never taken for math.
-      const mark = fence[1];
-      const close = new RegExp(`^\\s*${mark[0] === '`' ? '`' : '~'}{${mark.length},}\\s*$`);
-      let end = n + 1;
-      while (end <= lines && !close.test(lineAt(end))) end++;
-      if (end > lines) break;
-      if (/^\s*math\s*$/i.test(fence[2])) {
-        const body: string[] = [];
-        for (let k = n + 1; k < end; k++) body.push(lineAt(k));
-        out.push({ start: n, end, tex: body.join('\n') });
-      }
-      n = end;
+  for (let n = 1; n <= lines.length; n++) {
+    const fenceEnd = fenced.get(n);
+    if (fenceEnd !== undefined) {
+      out.push({ start: n, end: fenceEnd, tex: lines.slice(n, fenceEnd - 1).join('\n') });
+      n = fenceEnd;
       continue;
     }
-
+    if (!outside[n]) continue;
+    const text = lineAt(n);
     const open = /^\s*\$\$(.*)$/.exec(text);
     if (!open) continue;
     const first = open[1];
@@ -149,7 +148,7 @@ export function findMathBlocks(lineAt: (n: number) => string, lines: number): Ma
 
     let end = n + 1;
     let last = '';
-    for (; end <= lines; end++) {
+    for (; end <= lines.length; end++) {
       const line = lineAt(end);
       const trimmed = line.trim();
       if (trimmed.endsWith('$$')) {
@@ -161,7 +160,7 @@ export function findMathBlocks(lineAt: (n: number) => string, lines: number): Ma
         break;
       }
     }
-    if (end > lines) continue; // never closed: leave it as text
+    if (end > lines.length) continue; // never closed: leave it as text
     const middle: string[] = [];
     for (let k = n + 1; k < end; k++) middle.push(lineAt(k));
     const parts = [first.trim() ? first : null, ...middle, last.trim() ? last : null].filter((p): p is string => p !== null);

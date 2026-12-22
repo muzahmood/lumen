@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newMasterKey } from '../../src/lib/crypto';
 import type { Codec } from '../../src/lib/api';
+import { json } from './cov-helpers';
 
 let apiModule: typeof import('../../src/lib/api');
 let codec: Codec;
@@ -15,7 +16,6 @@ let respond: (path: string, init: RequestInit) => Response;
 const calls: Array<{ path: string; init: RequestInit }> = [];
 
 const bytes = (...values: number[]) => new Uint8Array(values);
-const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 beforeEach(async () => {
   localStorage.clear();
@@ -26,7 +26,7 @@ beforeEach(async () => {
   codec = e2ee.createCodec(key);
   apiModule.setCodec(codec);
   calls.length = 0;
-  respond = () => json({ error: 'not_found', message: 'Not found.' }, 404);
+  respond = () => json(404, { error: 'not_found', message: 'Not found.' });
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string, init: RequestInit = {}) => {
@@ -74,10 +74,10 @@ describe('uploading and opening files', () => {
   it('sends only ciphertext, with no name or type, and gets back the name for the note’s link', async () => {
     respond = (_path, init) => {
       const h = init.headers as Record<string, string>;
-      return json({ id: h['x-file-id'], note_id: null, name: '', mime: 'application/octet-stream', size: 33, storage: 'kv', created_at: 1, enc: true, sealed: h['x-kb-sealed'], url: `/api/files/${h['x-file-id']}` }, 201);
+      return json(201, { id: h['x-file-id'], note_id: null, name: '', mime: 'application/octet-stream', size: 33, storage: 'kv', created_at: 1, enc: true, sealed: h['x-kb-sealed'], url: `/api/files/${h['x-file-id']}` });
     };
     const file = new Blob([bytes(7, 7, 7, 7, 7)], { type: 'image/png' });
-    const info = await apiModule.api.uploadFile(file, 'holiday.png', { noteId: 'note123456' });
+    const info = await apiModule.api.uploadFile(file, 'holiday.png');
     const sent = calls[0];
     const headers = sent.init.headers as Record<string, string>;
     expect(headers['x-kb-enc']).toBe('1');
@@ -99,38 +99,25 @@ describe('uploading and opening files', () => {
     expect(new Uint8Array(await got.blob.arrayBuffer())).toEqual(bytes(9, 8, 7));
   });
 
-  it('once every file is known to be encrypted, refuses one that isn’t (after asking the server once more)', async () => {
-    respond = (path) =>
-      path === '/api/bootstrap'
-        ? json({ me: {}, notes: [], folders: [], encryption: { on: true, pending: { notes: 0, versions: 0, folders: 0 }, attachments: { files: 0, drawings: 0 } }, serverTime: 1 })
-        : new Response(bytes(1, 2, 3) as BodyInit, { headers: { 'content-type': 'image/png' } });
-    const told = vi.fn();
-    apiModule.onAttachmentsEncrypted(told);
-    await apiModule.api.bootstrap();
-    expect(apiModule.attachmentsEncrypted()).toBe(true);
-    expect(told).toHaveBeenCalledTimes(1);
+  it('refuses a file that isn’t encrypted (after asking the server once more)', async () => {
+    respond = () => new Response(bytes(1, 2, 3) as BodyInit, { headers: { 'content-type': 'image/png' } });
     await expect(apiModule.api.fileBlob('file123456')).rejects.toMatchObject({ code: 'unencrypted' });
     expect(calls.filter((c) => c.path.startsWith('/api/files/')).map((c) => c.path.split('?')[1] ?? '')).toEqual(['', expect.stringMatching(/^fresh=/)]);
     await expect(apiModule.api.drawingPart('draw123456', 'svg')).rejects.toMatchObject({ code: 'unencrypted' });
-  });
-
-  it('still shows unencrypted files while some are left to encrypt', async () => {
-    respond = () => new Response(bytes(1, 2, 3) as BodyInit, { headers: { 'content-type': 'image/png', 'content-disposition': "inline; filename*=UTF-8''pic.png" } });
-    const got = await apiModule.api.fileBlob('file123456');
-    expect(got).toMatchObject({ name: 'pic.png', mime: 'image/png' });
   });
 
   it('saves a drawing encrypted, with its wrapped key and no text', async () => {
     const bodies: Record<string, unknown> = {};
     respond = (path, init) => {
       bodies[path.split('?')[0]] = init.body;
-      return json(path.includes('/blob/') ? { ok: true } : { id: 'draw123456', rev: 'r1' });
+      return json(200, path.includes('/blob/') ? { ok: true } : { id: 'draw123456', rev: 'r1' });
     };
-    await apiModule.api.saveDrawing('draw123456', { scene: '{"secret":1}', svg: '<svg>secret</svg>', noteId: null, text: 'secret words' });
+    await apiModule.api.saveDrawing('draw123456', { scene: '{"secret":1}', svg: '<svg>secret</svg>', text: 'secret words' } as never);
     const svg = new TextDecoder().decode(await (bodies['/api/drawings/draw123456/blob/svg'] as Blob).arrayBuffer());
     expect(svg).not.toContain('secret');
     const final = JSON.parse(bodies['/api/drawings/draw123456'] as string);
-    expect(final).toMatchObject({ enc: true, text: '', kgen: 0 });
+    expect(final).toMatchObject({ enc: true });
+    expect(final).not.toHaveProperty('text');
     expect(final.sealed).toMatch(/^e1:/);
   });
 });

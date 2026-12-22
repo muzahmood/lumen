@@ -7,6 +7,10 @@
  */
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const exported = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock('../../src/lib/exportNote', () => ({ exportNote: exported }));
+
 import {
   allByRole,
   boot,
@@ -31,19 +35,24 @@ import {
   textOf,
   toasts,
   type,
+  until,
   wait,
   type Booted,
 } from './ui-shell-helpers';
 
 let h: Booted;
 let CommandPalette: typeof import('../../src/components/CommandPalette').CommandPalette;
+let stopViews: () => void;
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: NOW });
   h = await boot();
   ({ CommandPalette } = await import('../../src/components/CommandPalette'));
+  // As the app's shell does from the start (App), so the switcher knows which notes were opened.
+  stopViews = (await import('../../src/lib/viewed')).recordViews();
 });
 afterEach(async () => {
+  stopViews();
   delete (navigator as { clipboard?: unknown }).clipboard;
   await teardown();
 });
@@ -93,7 +102,7 @@ describe('opening and closing', () => {
     expect(dialog()!.getAttribute('aria-modal')).toBe('true');
     expect(document.activeElement).toBe(input());
     expect(input().getAttribute('aria-label')).toBe('Search notes or commands');
-    expect(input().placeholder).toBe('Search notes, or type > for commands');
+    expect(input().placeholder).toBe('Search notes, folders and tags, or type > for commands');
   });
 
   it('closes on Escape, on the Esc button and on a click outside it', async () => {
@@ -120,6 +129,49 @@ describe('opening and closing', () => {
     await frame();
     expect(input().value).toBe('');
     expect(groups()[0]).toBe('Recent');
+  });
+
+  it('has a Cancel for phones, where there’s no Esc key (an installed app on an iPhone has no Back either)', async () => {
+    await openPalette();
+    await click(byRole('button', 'Cancel'));
+    expect(state().paletteOpen).toBe(false);
+  });
+
+  it('keeps Tab inside it, its list no stop of its own (the arrow keys move through that)', async () => {
+    await library();
+    await render(
+      <>
+        <button type="button">Behind</button>
+        <CommandPalette />
+      </>,
+    );
+    await setApp({ paletteOpen: true });
+    await frame();
+    expect(options().every((o) => o.tabIndex === -1)).toBe(true);
+    const tab = await press('Tab', {}, input());
+    expect(tab.defaultPrevented).toBe(true);
+    expect(dialog()!.contains(document.activeElement)).toBe(true);
+    const back = await press('Tab', { shiftKey: true }, document.activeElement);
+    expect(back.defaultPrevented).toBe(true);
+    expect(dialog()!.contains(document.activeElement)).toBe(true);
+    // A click on an option leaves focus in the box (and opens the note).
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    options()[0].dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+  });
+
+  it('does no work while shut, however often the notes change (a phone keeps it beside the note being written)', async () => {
+    const journal = await import('../../src/lib/journal');
+    const templates = vi.spyOn(journal, 'newNoteTemplates');
+    await render(<CommandPalette />);
+    templates.mockClear();
+    for (let i = 0; i < 5; i++) await seedNote(`n${i}`, { title: `Note ${i}` });
+    expect(templates).not.toHaveBeenCalled();
+    await setApp({ paletteOpen: true });
+    await frame();
+    expect(templates).toHaveBeenCalled();
+    expect(groups()[0]).toBe('Recent');
+    templates.mockRestore();
   });
 
   it('gives focus back to where it was when it closes', async () => {
@@ -158,6 +210,45 @@ describe('with nothing typed', () => {
       'New folder',
     ]);
     expect(selected()).toBe(options()[0]);
+  });
+
+  it('puts today’s journal before its template: a word’s start counts the same wherever it is', async () => {
+    await openPalette();
+    await query('>journal');
+    expect(labels().slice(0, 2)).toEqual(['Open today’s journal', 'Edit the journal template']);
+  });
+
+  it('lists the notes opened lately first, newest first, then the latest edited, leaving out the one open', async () => {
+    for (let i = 0; i < 8; i++) await seedNote(`n${i}`, { title: `Note ${i}`, updated_at: NOW - i * 1000 });
+    await render(<CommandPalette />);
+    for (const id of ['n6', 'n7', 'n5', 'n2']) {
+      h.store.openNote(id);
+      await settle();
+    }
+    await setApp({ paletteOpen: true });
+    await frame();
+    // n2 is open now; before it, n5, n7 and n6; then the latest edited of the rest.
+    expect(labels().slice(0, 6)).toEqual(['Note 5', 'Note 7', 'Note 6', 'Note 0', 'Note 1', 'Note 3']);
+    expect(groups()[0]).toBe('Recent');
+    await press('Enter', {}, input());
+    expect(state().noteId).toBe('n5');
+  });
+
+  it('lists those opened in another tab too', async () => {
+    for (let i = 0; i < 8; i++) await seedNote(`n${i}`, { title: `Note ${i}`, updated_at: NOW - i * 1000 });
+    localStorage.setItem('kb.viewed', JSON.stringify(['n6', 'gone', 'n4']));
+    await openPalette();
+    expect(labels().slice(0, 2)).toEqual(['Note 6', 'Note 4']);
+  });
+
+  it('keeps which notes were opened by id alone: no title in storage, whatever encryption says', async () => {
+    await seedNote('s', { title: 'Biopsy results' });
+    await render(<CommandPalette />);
+    h.store.openNote('s');
+    await settle();
+    const kept = localStorage.getItem('kb.viewed')!;
+    expect(JSON.parse(kept)).toEqual(['s']);
+    expect(kept).not.toContain('Biopsy');
   });
 
   it('shows each note’s folder and when it was edited', async () => {
@@ -199,11 +290,45 @@ describe('finding notes', () => {
     await library();
     await openPalette();
     await query('budget');
-    expect(groups()).toEqual(['Notes', 'Found in text', 'Create']);
+    expect(groups()).toEqual(['Notes', 'Found in text', 'Search', 'Create']);
     expect(labels().slice(0, 2)).toEqual(['Budget 2027', 'Garden plans']);
     expect(dialog()!.querySelector('.palette-snippet mark')!.textContent).toBe('budget');
-    expect(server.requests('GET', '/api/search')).toHaveLength(0);
     expect(labels()).not.toContain('Budget draft');
+  });
+
+  it('finds folders and tags by name, and goes to one when chosen', async () => {
+    await seedFolder('p', 'Projects');
+    await seedFolder('w', 'Work projects', 'p');
+    await seedNote('a', { title: 'Plan', tags: ['project-x'] });
+    await seedNote('b', { title: 'Other', tags: ['project-x', 'home'] });
+    await openPalette();
+    await query('project');
+    expect(groups()).toContain('Folders');
+    expect(groups()).toContain('Tags');
+    expect(groups().indexOf('Folders')).toBeLessThan(groups().indexOf('Search'));
+    expect(labels()).toEqual(expect.arrayContaining(['Projects', 'Work projects', 'project-x']));
+    const tag = options().find((o) => textOf(o.querySelector('.palette-label')) === 'project-x')!;
+    expect(textOf(tag.querySelector('.palette-hint'))).toBe('2 notes');
+    // A subfolder says where it is.
+    expect(textOf(options().find((o) => textOf(o).includes('Work projects'))!.querySelector('.palette-detail'))).toBe('in Projects');
+    await click(options().find((o) => textOf(o.querySelector('.palette-label')).startsWith('Projects'))!);
+    expect(state().filter).toEqual({ kind: 'folder', id: 'p' });
+    expect(state().paletteOpen).toBe(false);
+    await setApp({ paletteOpen: true });
+    await frame();
+    await query('#project');
+    await click(options().find((o) => textOf(o.querySelector('.palette-label')) === 'project-x')!);
+    expect(state().filter).toEqual({ kind: 'tag', tag: 'project-x' });
+  });
+
+  it('shows every result in the note list on “Show all results”', async () => {
+    await library();
+    await openPalette();
+    await query('budget');
+    await click(options().find((o) => textOf(o).startsWith('Show all results for “budget”'))!);
+    expect(state().filter).toEqual({ kind: 'all' });
+    expect(state().listQuery).toBe('budget');
+    expect(state().paletteOpen).toBe(false);
   });
 
   it('opens the highlighted note with Enter, closing itself', async () => {
@@ -251,7 +376,7 @@ describe('finding notes', () => {
     await seedNote('a', { title: 'Plan', content: 'steps' });
     await openPalette();
     await query('qqqq zzzz');
-    expect(labels()).toEqual(['New note “qqqq zzzz”']);
+    expect(labels()).toEqual(['Show all results for “qqqq zzzz”', 'New note “qqqq zzzz”']);
     expect(textOf(dialog()!.querySelector('.palette-empty-tip'))).toContain('Narrow a search with');
   });
 
@@ -330,16 +455,7 @@ describe('commands', () => {
     await vi.waitFor(() => expect(location.pathname).toBe('/tasks'));
   });
 
-  it('goes to a saved search by its name', async () => {
-    await setSettings({ savedSearches: [{ id: 'ss1', name: 'Quarterly budgets', query: 'budget tag:q' }] });
-    await openPalette();
-    await query('>quarterly');
-    expect(labels()[0]).toBe('Quarterly budgets');
-    await press('Enter', {}, input());
-    expect(state().filter).toEqual({ kind: 'search', id: 'ss1' });
-  });
-
-  it('switches the theme, the sidebar and focus mode, and opens Settings', async () => {
+  it('switches the theme and the sidebar, and opens Settings', async () => {
     await openPalette();
     await query('>dark theme');
     expect(labels()[0]).toBe('Use dark theme');
@@ -354,53 +470,43 @@ describe('commands', () => {
     expect(h.settings.useSettings.getState().sidebarCollapsed).toBe(true);
     await setApp({ paletteOpen: true });
     await frame();
-    await query('>focus');
-    await press('Enter', {}, input());
-    expect(state().focusMode).toBe(true);
-    await setApp({ paletteOpen: true });
-    await frame();
     await query('>settings');
     await press('Enter', {}, input());
     expect(state().settingsOpen).toBe(true);
   });
 
-  it('runs commands for the open note: pin, history, duplicate, export, trash', async () => {
+  it('runs the open note’s menu: pin, duplicate, link, history, export, trash', async () => {
     await library();
     h.store.openNote('c');
     await openPalette();
     await query('>');
     expect(groups()[0]).toBe('This note');
-    expect(labels().slice(0, 6)).toEqual([
-      'Pin this note',
-      'Version history',
-      'Duplicate this note',
-      'Export as PDF or Markdown',
-      'Copy link to this note',
-      'Move this note to trash',
-    ]);
-    await query('>pin this');
+    expect(labels().slice(0, 7)).toEqual(['Pin to top', 'Duplicate', 'Copy link', 'Version history', 'Export as PDF', 'Export as Markdown', 'Move to trash']);
+    await query('>pin to top');
     await press('Enter', {}, input());
     await settle();
     expect(state().notes.c.pinned).toBe(true);
     await setApp({ paletteOpen: true });
     await frame();
     await query('>unpin');
-    expect(labels()[0]).toBe('Unpin this note');
+    expect(labels()[0]).toBe('Unpin');
     await query('>version');
     await press('Enter', {}, input());
     expect(state().historyFor).toBe('c');
     await setApp({ paletteOpen: true });
     await frame();
-    await query('>export');
+    await query('>export as markdown');
     await press('Enter', {}, input());
-    expect(state().exportFor).toBe('c');
+    await settle();
+    expect(exported).toHaveBeenCalledWith('c', 'md');
     await setApp({ paletteOpen: true });
     await frame();
-    await query('>move this note');
+    await query('>move to trash');
     await press('Enter', {}, input());
     await settle();
     expect(state().notes.c.deleted_at).not.toBeNull();
-    expect(state().noteId).toBeNull();
+    // Back to where it was opened from, as Back is, a moment later.
+    await until(() => expect(state().noteId).toBeNull());
   });
 
   it('has no note commands for a note in the trash', async () => {

@@ -13,7 +13,7 @@ let ErrorBoundary: typeof import('../../src/components/ErrorBoundary').ErrorBoun
 const reload = vi.fn();
 
 beforeEach(async () => {
-  await boot({ encrypted: false });
+  await boot();
   ({ ErrorBoundary } = await import('../../src/components/ErrorBoundary'));
   reload.mockReset();
   // The boundary logs what it caught; keep the test output readable.

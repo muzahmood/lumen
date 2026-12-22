@@ -11,7 +11,7 @@ import { ensureSyntaxTree } from '@codemirror/language';
 import { afterEach, describe, expect, it } from 'vitest';
 import { completionSources, SLASH_ITEMS, type EditorHost, type HostRef } from '../../src/lib/editorExtensions';
 import { MERMAID_TEMPLATES } from '../../src/lib/mermaid';
-import { isoDate } from '../../src/lib/templateText';
+import { todayIso } from '../../src/lib/utils';
 
 const TITLES = ['Garden plan', 'Budget 2026', 'garage sale', 'Reading list'];
 const TEMPLATES = [
@@ -25,14 +25,17 @@ afterEach(() => {
   for (const v of views.splice(0)) v.destroy();
 });
 
-function setup(doc: string, cursor = doc.length, opts: { titles?: string[]; templates?: typeof TEMPLATES } = {}) {
+function setup(
+  doc: string,
+  cursor = doc.length,
+  opts: { titles?: string[]; templates?: typeof TEMPLATES; resolve?: (title: string) => string | null; headings?: (title: string) => Promise<string[]> } = {},
+) {
   const calls: unknown[][] = [];
   const record =
     (name: string) =>
     (...args: unknown[]) =>
       void calls.push([name, ...args]);
   const host: EditorHost = {
-    openMermaid: record('openMermaid'),
     openDrawing: record('openDrawing'),
     pickImages: record('pickImages'),
     pickFiles: record('pickFiles'),
@@ -42,13 +45,13 @@ function setup(doc: string, cursor = doc.length, opts: { titles?: string[]; temp
     templates: () => opts.templates ?? TEMPLATES,
     insertTemplate: record('insertTemplate'),
     editDrawing: record('editDrawing'),
-    editMermaid: record('editMermaid'),
     openLink: record('openLink'),
     openWikilink: record('openWikilink'),
     noteExists: () => true,
+    resolveTitle: opts.resolve,
+    headingsOf: opts.headings,
     assetUrl: (s) => s,
     viewImage: record('viewImage'),
-    viewDiagram: record('viewDiagram'),
   };
   const ref: HostRef = { current: host };
   const parent = document.createElement('div');
@@ -201,6 +204,11 @@ describe('each / menu item', () => {
       const code = MERMAID_TEMPLATES.find((t) => t.id === id)!.code;
       expect(pick(label).text(), label).toBe(`Intro\n\n\`\`\`mermaid\n${code}\n\`\`\`\n`);
     }
+    // Diagram: the flowchart, with the cursor at the end of its code (where it's drawn below as it's written).
+    const diagram = pick('Diagram');
+    const code = MERMAID_TEMPLATES[0].code;
+    expect(diagram.text()).toBe(`Intro\n\n\`\`\`mermaid\n${code}\n\`\`\`\n`);
+    expect(diagram.head()).toBe(`Intro\n\n\`\`\`mermaid\n${code}`.length);
   });
 
   it('inserts note links, footnotes and dates', () => {
@@ -219,8 +227,8 @@ describe('each / menu item', () => {
     // A due date the Tasks view reads, with the date selected so typing replaces it.
     const due = setup('- [ ] pay rent /due');
     due.choose(due.slash(), 'Due date');
-    expect(due.text()).toBe(`- [ ] pay rent 📅 ${isoDate(new Date())}`);
-    expect(due.selected()).toBe(isoDate(new Date()));
+    expect(due.text()).toBe(`- [ ] pay rent 📅 ${todayIso(new Date())}`);
+    expect(due.selected()).toBe(todayIso(new Date()));
   });
 
   it('hands pickers and editors to the app, leaving no / behind', () => {
@@ -228,7 +236,6 @@ describe('each / menu item', () => {
       ['Image', 'pickImages'],
       ['Take photo', 'takePhoto'],
       ['Drawing', 'openDrawing'],
-      ['Diagram', 'openMermaid'],
       ['File attachment', 'pickFiles'],
     ];
     for (const [label, call] of cases) {
@@ -270,5 +277,37 @@ describe('[[ note links', () => {
   it('list at most 60 titles', () => {
     const many = Array.from({ length: 100 }, (_, i) => `Note ${i}`);
     expect(labels(setup('[[note', undefined, { titles: many }).wiki())).toHaveLength(60);
+  });
+
+  it('put the title typed first, then titles starting with it, then words starting with it, however many others there are', () => {
+    // Most recently edited first, as noteTitles lists them; the exact match edited longest ago.
+    const titles = [...Array.from({ length: 80 }, (_, i) => `Old ideas ${i}`), 'An idea', 'Ideas for later', 'Ideas'];
+    expect(labels(setup('[[ideas', undefined, { titles }).wiki()).slice(0, 3)).toEqual(['Ideas', 'Ideas for later', 'Old ideas 0']);
+    // A word starting with it comes before the same letters inside a word.
+    expect(labels(setup('[[pla', undefined, { titles: ['Display', 'Garden plan', 'Plan B'] }).wiki())).toEqual(['Plan B', 'Garden plan', 'Display']);
+  });
+
+  it('link a title a [[link]] can’t hold (#, |, brackets) by the note’s address instead', () => {
+    const resolve = (t: string) => ({ 'C# basics': 'n-c', '[Draft] plan': 'n-d' })[t] ?? null;
+    const open = setup('See [[c', undefined, { titles: ['C# basics'], resolve });
+    const result = open.wiki()!;
+    expect(result.options.find((o) => o.label === 'C# basics')?.detail).toBe('Link to its address');
+    open.choose(result, 'C# basics');
+    expect(open.text()).toBe('See [C# basics](/note/n-c)');
+    // With the brackets closed as typed, and a title with brackets of its own.
+    const closed = setup('See [[dra]] more', 'See [[dra'.length, { titles: ['[Draft] plan'], resolve });
+    closed.choose(closed.wiki(), '[Draft] plan');
+    expect(closed.text()).toBe('See [\\[Draft\\] plan](/note/n-d) more');
+  });
+
+  it('offer the headings of the note named, after its #, and close the link', async () => {
+    const headings = async (t: string) => (t === 'Garden plan' ? ['Beds', 'Berries', 'Paths', 'A | b'] : []);
+    const e = setup('See [[Garden plan#Be', undefined, { headings });
+    const result = await e.wiki();
+    expect(labels(result)).toEqual(['Beds', 'Berries']);
+    expect(result!.from).toBe('See [[Garden plan#'.length);
+    e.choose(result, 'Berries');
+    expect(e.text()).toBe('See [[Garden plan#Berries]]');
+    expect(await setup('[[Nowhere#', undefined, { headings }).wiki()).toBeNull();
   });
 });

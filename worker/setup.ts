@@ -1,17 +1,8 @@
 /**
- * Which Cloudflare Access application this Lumen trusts, and the assisted first-time setup that
- * records it. (The gate that checks every request, and the setup page, are in gate.ts.)
- *
- * Two places can say:
- * - Variables: ACCESS_TEAM_DOMAIN and ACCESS_AUD (and optionally ACCESS_ALLOWED_EMAILS), set in the
- *   dashboard, with `wrangler secret put`, or in wrangler.jsonc. When both required ones are valid they
- *   win, and the database isn't read at all.
- * - Otherwise, what the owner claimed on the setup page. A new Lumen is reachable before Access is in
- *   front of it, and anyone can get a validly signed Access token from a Zero Trust team of their own,
- *   so a sign-in alone proves nothing. The claim also needs SETUP_PASSWORD, a secret only the deployer
- *   knows (asked for by the Deploy to Cloudflare screen, or made by `npm run setup`). The first person to
- *   sign in through Access and type it records their team, the Access application and their own email
- *   in kb_meta, and from then on the setup form is gone. Wrong passwords are limited to a few an hour.
+ * Which Cloudflare Access application this Lumen trusts: valid ACCESS_TEAM_DOMAIN and ACCESS_AUD variables
+ * win without reading the database; otherwise what the owner claimed on the setup page (gate.ts).
+ * A new Lumen is reachable before Access is in front of it, and anyone can get a validly signed token from
+ * a Zero Trust team of their own, so a claim also needs SETUP_PASSWORD, a secret only the deployer knows.
  */
 import type { Env } from './env';
 import { isAudTag, normalizeTeamDomain, parseList } from './auth';
@@ -22,14 +13,12 @@ export interface AccessConfig {
   audiences: string[];
   /** Lowercased. Empty: anyone the Access policy lets in. */
   allowed: string[];
-  source: 'vars' | 'setup';
 }
 
 interface Claimed {
   team: string;
   aud: string[];
   emails: string[];
-  at: number;
 }
 
 const CONFIG_KEY = 'access_config';
@@ -57,7 +46,7 @@ function parseClaimed(raw: string): Claimed | null {
     const aud = Array.isArray(v.aud) ? v.aud.filter((a): a is string => typeof a === 'string' && isAudTag(a)) : [];
     const emails = Array.isArray(v.emails) ? lower(v.emails.filter((e): e is string => typeof e === 'string' && e.includes('@'))) : [];
     if (!team || !aud.length) return null;
-    return { team, aud, emails, at: typeof v.at === 'number' ? v.at : 0 };
+    return { team, aud, emails };
   } catch {
     return null;
   }
@@ -66,10 +55,7 @@ function parseClaimed(raw: string): Claimed | null {
 /** A claimed setting goes on being used this long when reading it again fails (D1 busy, a blip). */
 const STALE_OK_MS = 24 * 60 * 60 * 1000;
 
-/**
- * The setup claimed on the setup page, if any. Not finding one is never cached; finding one is, for a
- * minute, and if reading it again then fails, the copy held is used rather than turning everyone away.
- */
+/** Not finding a claim is never cached; a found one is, and is kept if reading it again fails. */
 async function readClaimed(db: D1Database): Promise<Claimed | null> {
   const age = cache ? Date.now() - cache.at : Infinity;
   if (cache && age < CACHE_MS) return cache.value;
@@ -88,62 +74,53 @@ async function readClaimed(db: D1Database): Promise<Claimed | null> {
   }
 }
 
-/**
- * The Access settings in force, or null while there are none. Throws only if the database can't be
- * read (and only when the variables don't settle it), which the gate turns into "try again".
- */
+/** Throws only if the database is needed and can't be read, which the gate turns into "try again". */
 export async function accessConfig(env: Env): Promise<AccessConfig | null> {
   const allowedVar = lower(parseList(env.ACCESS_ALLOWED_EMAILS));
   const team = normalizeTeamDomain(env.ACCESS_TEAM_DOMAIN);
   const audiences = parseList(env.ACCESS_AUD);
-  if (team && audiences.length) return { team, audiences, allowed: allowedVar, source: 'vars' };
+  if (team && audiences.length) return { team, audiences, allowed: allowedVar };
   const claimed = await readClaimed(env.DB);
   if (!claimed) return null;
-  return { team: claimed.team, audiences: claimed.aud, allowed: allowedVar.length ? allowedVar : claimed.emails, source: 'setup' };
+  return { team: claimed.team, audiences: claimed.aud, allowed: allowedVar.length ? allowedVar : claimed.emails };
 }
 
 /** Records the owner's claim. False if someone else's got there first (only the first one counts). */
 export async function saveClaim(db: D1Database, claim: { team: string; aud: string[]; email: string }): Promise<boolean> {
-  await ensureSchema(db);
-  const value: Claimed = { team: claim.team, aud: claim.aud, emails: [claim.email.toLowerCase()], at: Date.now() };
+  const value: Claimed = { team: claim.team, aud: claim.aud, emails: [claim.email.toLowerCase()] };
   const res = await db
     .prepare(`INSERT INTO kb_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`)
     .bind(CONFIG_KEY, JSON.stringify(value))
     .run();
   forgetAccessConfig();
   if (!res.meta.changes) return false;
-  await db.prepare(`DELETE FROM kb_meta WHERE key = ?`).bind(FAILURES_KEY).run();
+  // Every team's count, and the one count older versions kept for all.
+  await db.prepare(`DELETE FROM kb_meta WHERE key = ?1 OR key LIKE ?1 || ':%'`).bind(FAILURES_KEY).run();
   return true;
 }
 
-/** Wrong setup passwords in the current window (it starts at the first one), or null if none. */
-async function readFailures(db: D1Database): Promise<{ count: number; since: number } | null> {
-  await ensureSchema(db);
-  const row = await db.prepare(`SELECT value FROM kb_meta WHERE key = ?`).bind(FAILURES_KEY).first<{ value: string }>();
-  if (!row) return null;
-  try {
-    const v = JSON.parse(row.value) as { count?: unknown; since?: unknown };
-    if (typeof v.count !== 'number' || typeof v.since !== 'number') return null;
-    return Date.now() - v.since < SETUP_FAILURE_WINDOW_MS ? { count: v.count, since: v.since } : null;
-  } catch {
-    return null;
-  }
+/**
+ * Counts an attempt before it's checked, in one statement, so attempts sent at once can't all see the
+ * old count and get through. A right password then clears the count (saveClaim). Counted per Access
+ * team: anyone can sign in through a team of their own, and their guesses mustn't lock out the owner.
+ */
+export async function reserveSetupAttempt(db: D1Database, team: string): Promise<number> {
+  const now = Date.now();
+  const row = await db
+    .prepare(
+      `INSERT INTO kb_meta (key, value) VALUES (?1, ?2)
+       ON CONFLICT(key) DO UPDATE SET value = CASE
+         WHEN json_valid(value) AND ?3 - COALESCE(json_extract(value, '$.since'), 0) < ?4
+           THEN json_set(value, '$.count', COALESCE(json_extract(value, '$.count'), 0) + 1)
+         ELSE ?2
+       END
+       RETURNING json_extract(value, '$.count') AS count`,
+    )
+    .bind(`${FAILURES_KEY}:${team}`, JSON.stringify({ count: 1, since: now }), now, SETUP_FAILURE_WINDOW_MS)
+    .first<{ count: number }>();
+  return Number(row?.count ?? 1);
 }
 
-export async function setupFailures(db: D1Database): Promise<number> {
-  return (await readFailures(db))?.count ?? 0;
-}
-
-export async function recordSetupFailure(db: D1Database): Promise<void> {
-  const current = await readFailures(db);
-  const next = current ? { count: current.count + 1, since: current.since } : { count: 1, since: Date.now() };
-  await db
-    .prepare(`INSERT INTO kb_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
-    .bind(FAILURES_KEY, JSON.stringify(next))
-    .run();
-}
-
-/** The setup password, if one is set that's long enough to use; why not otherwise. */
 export function setupPasswordState(env: Env): 'ok' | 'missing' | 'short' {
   const p = env.SETUP_PASSWORD ?? '';
   if (!p.trim()) return 'missing';

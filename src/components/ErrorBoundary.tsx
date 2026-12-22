@@ -1,6 +1,7 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Suspense, type ErrorInfo, type ReactNode } from 'react';
 import { CircleAlert, CloudOff, RefreshCw } from 'lucide-react';
-import { diagnoseLoadFailure, isChunkError, reloadForNewVersion, type LoadFailure } from '../lib/recovery';
+import { announceUpdate, diagnoseLoadFailure, isChunkError, reloadFromServer, reloadOnce, type LoadFailure } from '../lib/recovery';
+import { toast } from '../lib/store';
 import { Spinner } from './ui';
 
 type Cause = LoadFailure | 'other' | 'checking';
@@ -45,8 +46,8 @@ export class ErrorBoundary extends Component<Props, State> {
       if (this.state.error !== error) return;
       this.settle(cause);
       // A note pane or the app shell holds nothing unsaved (note edits are kept on the device), so
-      // go straight to the new version. A dialog asks first instead: see App's onFail handlers.
-      if (cause === 'updated' && this.props.scope !== 'dialog') reloadForNewVersion();
+      // go straight to the new version. A dialog asks first instead: see LazyDialog.
+      if (cause === 'updated' && this.props.scope !== 'dialog') reloadOnce();
     });
   }
 
@@ -110,7 +111,7 @@ export class ErrorBoundary extends Component<Props, State> {
           </button>
         )}
         {cause !== 'offline' && (
-          <button type="button" className="btn btn-primary" onClick={() => location.reload()}>
+          <button type="button" className="btn btn-primary" onClick={reloadFromServer}>
             <RefreshCw size={15} /> Reload
           </button>
         )}
@@ -141,4 +142,25 @@ export class ErrorBoundary extends Component<Props, State> {
       </section>
     );
   }
+}
+
+/**
+ * A dialog whose code is fetched when it opens. If that (or the dialog) fails, it closes itself with
+ * `close`, lets the download be tried again (`retry`), and says why, instead of taking the app down.
+ */
+export function LazyDialog({ label, close, retry, fallback = null, children }: { label: string; close: () => void; retry: () => void; fallback?: ReactNode; children: ReactNode }) {
+  return (
+    <ErrorBoundary
+      scope="dialog"
+      label={label}
+      onFail={(message, cause) => {
+        close();
+        retry();
+        if (cause === 'updated') announceUpdate();
+        else toast(message, { kind: 'error', ...(cause === 'other' ? { action: { label: 'Reload', run: reloadFromServer } } : {}) });
+      }}
+    >
+      <Suspense fallback={fallback}>{children}</Suspense>
+    </ErrorBoundary>
+  );
 }

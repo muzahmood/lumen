@@ -62,5 +62,19 @@ describe('comparing two versions', () => {
     const { container } = await show({ title: 'A', content: 'a' }, { title: 'A', content: 'b' });
     expect(container.querySelector('.diff')?.getAttribute('aria-label')).toBe('Changes');
     for (const sign of container.querySelectorAll('.diff-sign')) expect(sign.getAttribute('aria-hidden')).toBe('true');
+    // …and says in words which lines were removed and which added.
+    expect(container.querySelector('.diff-line.is-del .sr-only')?.textContent).toBe('Removed: ');
+    expect(container.querySelector('.diff-line.is-add .sr-only')?.textContent).toBe('Added: ');
+    expect(container.querySelector('[role="table"]')).toBeNull();
+  });
+
+  it('shows both versions in full when they’re too different to line up', async () => {
+    const many = (prefix: string) => Array.from({ length: 4000 }, (_, i) => `${prefix} line ${i}`).join('\n');
+    const { container } = await show({ title: 'A', content: many('old') }, { title: 'A', content: many('new') });
+    expect(text(container)).toContain('too different to compare line by line, so here are both in full');
+    const whole = container.querySelectorAll('.diff-whole');
+    expect(Array.from(whole, (w) => w.getAttribute('aria-label'))).toEqual(['In this version', 'In the note now']);
+    expect(whole[1].textContent).toContain('new line 3999');
+    expect(text(container)).not.toContain('Preview');
   });
 });

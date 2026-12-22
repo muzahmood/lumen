@@ -1,68 +1,61 @@
-import DOMPurify from 'dompurify';
-import { TOP_LAYER_ATTRS, TOP_LAYER_TAGS, cssLoadsRemote, dropRemoteCss, keepPositionInNote, positionStaysInNote, srcsetLoadsRemote } from './htmlSafety';
 import { isChunkError } from './recovery';
-import { useSettings } from './settings';
 import { escapeHtml } from './utils';
 
 type Mermaid = (typeof import('mermaid'))['default'];
 
-const FONT = '"Geist Variable", "Geist", system-ui, sans-serif';
-
-// Lumen palette (Prussian Ink): ink-blue nodes, marigold notes and secondary shapes.
+// Lumen palette (Harbour): steel-blue nodes on the highlighted-row tint; notes and other shapes in the greys.
 const THEMES = {
   light: {
-    background: '#EEF2F7',
-    primaryColor: '#E7EEF7',
-    primaryTextColor: '#142030',
-    primaryBorderColor: '#1E4E80',
-    secondaryColor: '#FCEFD2',
-    secondaryTextColor: '#142030',
-    secondaryBorderColor: '#B7760C',
-    tertiaryColor: '#F1F4F8',
-    tertiaryTextColor: '#142030',
-    tertiaryBorderColor: '#C9D3DF',
-    lineColor: '#46566A',
-    textColor: '#142030',
-    mainBkg: '#E7EEF7',
-    nodeBorder: '#1E4E80',
-    clusterBkg: '#F1F4F8',
-    clusterBorder: '#C9D3DF',
-    edgeLabelBackground: '#EEF2F7',
-    noteBkgColor: '#FCEFD2',
-    noteTextColor: '#142030',
-    noteBorderColor: '#B7760C',
-    actorBkg: '#E7EEF7',
-    actorBorder: '#1E4E80',
-    signalColor: '#142030',
-    fontFamily: FONT,
+    background: '#E9EDF1',
+    primaryColor: '#DCE7F1',
+    primaryTextColor: '#0F141A',
+    primaryBorderColor: '#1F5F99',
+    secondaryColor: '#FFFFFF',
+    secondaryTextColor: '#0F141A',
+    secondaryBorderColor: '#737D88',
+    tertiaryColor: '#F6F8FA',
+    tertiaryTextColor: '#0F141A',
+    tertiaryBorderColor: '#C2CBD4',
+    lineColor: '#434B55',
+    textColor: '#0F141A',
+    mainBkg: '#DCE7F1',
+    nodeBorder: '#1F5F99',
+    clusterBkg: '#F6F8FA',
+    clusterBorder: '#C2CBD4',
+    edgeLabelBackground: '#E9EDF1',
+    noteBkgColor: '#FFFFFF',
+    noteTextColor: '#0F141A',
+    noteBorderColor: '#737D88',
+    actorBkg: '#DCE7F1',
+    actorBorder: '#1F5F99',
+    signalColor: '#0F141A',
     fontSize: '15px',
   },
   dark: {
     darkMode: true,
-    background: '#151E2A',
-    primaryColor: '#1A2C44',
-    primaryTextColor: '#E3E9F0',
-    primaryBorderColor: '#7EB0E6',
-    secondaryColor: '#3A2F17',
-    secondaryTextColor: '#FBEBC4',
-    secondaryBorderColor: '#F0B550',
-    tertiaryColor: '#18222F',
-    tertiaryTextColor: '#E3E9F0',
-    tertiaryBorderColor: '#2F3F52',
-    lineColor: '#A2B0C0',
-    textColor: '#E3E9F0',
-    mainBkg: '#1A2C44',
-    nodeBorder: '#7EB0E6',
-    clusterBkg: '#18222F',
-    clusterBorder: '#2F3F52',
-    edgeLabelBackground: '#151E2A',
-    noteBkgColor: '#3A2F17',
-    noteTextColor: '#FBEBC4',
-    noteBorderColor: '#F0B550',
-    actorBkg: '#1A2C44',
-    actorBorder: '#7EB0E6',
-    signalColor: '#E3E9F0',
-    fontFamily: FONT,
+    background: '#171E26',
+    primaryColor: '#1F2B38',
+    primaryTextColor: '#E8EEF3',
+    primaryBorderColor: '#8FB6DE',
+    secondaryColor: '#0C1116',
+    secondaryTextColor: '#E8EEF3',
+    secondaryBorderColor: '#8A95A1',
+    tertiaryColor: '#19212A',
+    tertiaryTextColor: '#E8EEF3',
+    tertiaryBorderColor: '#303B47',
+    lineColor: '#B0BAC4',
+    textColor: '#E8EEF3',
+    mainBkg: '#1F2B38',
+    nodeBorder: '#8FB6DE',
+    clusterBkg: '#19212A',
+    clusterBorder: '#303B47',
+    edgeLabelBackground: '#171E26',
+    noteBkgColor: '#0C1116',
+    noteTextColor: '#E8EEF3',
+    noteBorderColor: '#8A95A1',
+    actorBkg: '#1F2B38',
+    actorBorder: '#8FB6DE',
+    signalColor: '#E8EEF3',
     fontSize: '15px',
   },
 } as const;
@@ -71,7 +64,8 @@ let loader: Promise<Mermaid> | null = null;
 let configuredTheme: 'light' | 'dark' | null = null;
 let queue: Promise<unknown> = Promise.resolve();
 let seq = 0;
-const cache = new Map<string, string>();
+/** Each drawing as a picture, by theme and code; its blob: address is let go as it leaves (see renderMermaid). */
+const cache = new Map<string, { img: string; url: string }>();
 
 function load(): Promise<Mermaid> {
   if (!loader) {
@@ -89,154 +83,61 @@ function load(): Promise<Mermaid> {
 /** The diagram library couldn't be downloaded (offline, before it was ever loaded on this device). */
 export const OFFLINE_DIAGRAM_MESSAGE = 'This diagram can’t be drawn offline yet. It appears once you’re back online.';
 
+/** How wide a Gantt chart is laid out, in px: just within a note's normal reading width (44rem, 704px). */
+export const GANTT_WIDTH = 700;
+
 function configure(mermaid: Mermaid, theme: 'light' | 'dark') {
   if (configuredTheme === theme) return;
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
+    // What a diagram's own settings (%%{init}%%, front matter) may not change: Mermaid's own list, and the
+    // ones that put text straight into the stylesheet it draws with, which is in the page while it draws
+    // (before it's a picture: e2e 18 shows a stylesheet reading the page from there).
+    // Theme colours too: Mermaid checks only their top level, and a nested one (treemap's, say) can end
+    // its rule with `;` alone and fetch a url(). A diagram still colours its own boxes with classDef/style.
+    secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'suppressErrorRendering', 'maxEdges', 'themeCSS', 'themeVariables', 'fontFamily', 'altFontFamily', 'dompurifyConfig'],
     theme: 'base',
     themeVariables: THEMES[theme],
-    fontFamily: FONT,
-    flowchart: { curve: 'basis', htmlLabels: true },
+    // Labels as SVG text in Mermaid's own fonts, as a picture can draw them (it can't use the page's).
+    htmlLabels: false,
+    // Its label lines are class "row", which the note list's rule (app.css) would skip drawing while they're measured.
+    themeCSS: '.row{content-visibility:visible}',
+    flowchart: { curve: 'basis' },
+    // A Gantt chart is otherwise laid out as wide as the whole window (where mermaid draws it) and then
+    // shrunk into the note's column, its text with it (to about 4px in reading view). Laid out about as
+    // wide as a note's text instead, it reads at its own size there and shrinks far less on a phone.
+    gantt: { useWidth: GANTT_WIDTH },
     suppressErrorRendering: true,
   } as Parameters<Mermaid['initialize']>[0]);
   configuredTheme = theme;
 }
 
 /**
- * Mermaid cleans its own output, but less strictly than Lumen cleans notes: form fields, buttons and
- * stray style rules could get through from a crafted diagram. So every diagram is cleaned again here.
- * Labels keep their HTML (inside foreignObject); form controls go; and of the CSS, only Mermaid's own
- * stylesheet at the top of the SVG stays, and in it only rules scoped to this diagram's id (plus its
- * font variables and animations), so nothing written in a diagram can style the rest of the app.
+ * Mermaid's SVG as a picture (an <img> of a blob: address): one runs no script, loads nothing and can't style or
+ * cover the page, whatever the diagram holds. Laid out at the size it was drawn, which CSS shrinks to fit.
  */
-const DIAGRAM_PURIFY = {
-  USE_PROFILES: { svg: true, svgFilters: true, html: true },
-  ADD_TAGS: ['foreignObject', 'foreignobject'],
-  HTML_INTEGRATION_POINTS: { foreignobject: true },
-  // Labels' HTML can't open a dialog or popover over the app either (see htmlSafety.ts).
-  FORBID_TAGS: ['form', 'input', 'button', 'textarea', 'select', 'option', 'script', ...TOP_LAYER_TAGS],
-  FORBID_ATTR: TOP_LAYER_ATTRS,
-};
-
-function scopedCss(css: string, id: string): string {
-  let sheet: CSSStyleSheet;
-  try {
-    sheet = new CSSStyleSheet();
-    sheet.replaceSync(css);
-  } catch {
-    return '';
+function asPicture(svg: string, theme: 'light' | 'dark'): { img: string; url: string } {
+  const root = new DOMParser().parseFromString(svg, 'text/html').querySelector('svg');
+  if (!root) throw new Error('This diagram couldn’t be drawn.');
+  const [, , w, h] = (root.getAttribute('viewBox') ?? '').split(/[\s,]+/).map((n) => Math.ceil(Number(n)));
+  const size = w > 0 && h > 0 ? ` width="${w}" height="${h}"` : '';
+  if (size) {
+    root.setAttribute('width', `${w}`);
+    root.setAttribute('height', `${h}`);
   }
-  const scope = `#${id}`;
-  const scoped = (selector: string) => {
-    const s = selector.trim();
-    return s.startsWith(scope) && !/[\w-]/.test(s.charAt(scope.length));
-  };
-  const keep = (rule: CSSRule): string | null => {
-    if (rule instanceof CSSStyleRule) {
-      // Not even its own box may pin itself over the app (a fake lock screen, say), as in notes: only
-      // positioning that stays in the note, so not a variable that turns into "fixed" either.
-      if (!positionStaysInNote(rule.style.getPropertyValue('position'))) rule.style.removeProperty('position');
-      if (rule.selectorText.split(',').every(scoped)) return rule.cssText;
-      const style = rule.style;
-      const onlyFontVars = Array.from({ length: style.length }, (_, i) => style.item(i)).every((p) => p.startsWith('--mermaid'));
-      return rule.selectorText.trim() === ':root' && onlyFontVars ? rule.cssText : null;
-    }
-    if (rule instanceof CSSKeyframesRule) return rule.cssText;
-    if (rule instanceof CSSMediaRule) {
-      const inner = Array.from(rule.cssRules, keep).filter(Boolean);
-      return inner.length ? `@media ${rule.conditionText}{${inner.join('')}}` : null;
-    }
-    return null;
-  };
-  return Array.from(sheet.cssRules, keep).filter(Boolean).join('\n');
+  // Its lines drawn in "currentColor" (a Gantt chart's grid) take the theme's text colour, as they did from the page.
+  root.style.color = THEMES[theme].textColor;
+  // Light text on a dark ground of its own, enlarged on white too (and the same as the box it sits in, --bg-sunken).
+  if (theme === 'dark') root.style.backgroundColor = THEMES.dark.background;
+  // What a screen reader read from the drawing itself: its title (accTitle), or its words.
+  const words = root.querySelector('title')?.textContent?.trim() || Array.from(root.querySelectorAll('text'), (t) => t.textContent?.trim()).filter(Boolean).join(', ');
+  const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(root)], { type: 'image/svg+xml' }));
+  return { url, img: `<img src="${url}"${size} alt="${escapeHtml(words ? `Diagram: ${words}` : 'Diagram')}">` };
 }
 
-export function sanitizeDiagram(svg: string, id: string): string {
-  const clean = DOMPurify.sanitize(svg, DIAGRAM_PURIFY) as unknown as string;
-  const box = document.createElement('template');
-  box.innerHTML = clean;
-  const root = box.content.querySelector('svg');
-  for (const style of Array.from(box.content.querySelectorAll('style'))) {
-    if (style.parentNode !== root) style.remove();
-    else style.textContent = scopedCss(style.textContent ?? '', id);
-  }
-  // Labels' own styles: the same positioning rule.
-  for (const el of Array.from(box.content.querySelectorAll('[style]'))) keepPositionInNote(el);
-  return box.innerHTML;
-}
-
-/** An address on another site (http, https or protocol-relative). */
-function remote(url: string | null): boolean {
-  if (!url) return false;
-  try {
-    const u = new URL(url.trim(), location.href);
-    return (u.protocol === 'http:' || u.protocol === 'https:') && u.origin !== location.origin;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * A stylesheet without any declaration that loads from another site, read as the browser reads it
- * (so `u\72 l(//host/x)`, an escaped url(), is caught as one). Rules inside @media and @keyframes too.
- */
-function withoutRemoteRules(css: string): string {
-  let sheet: CSSStyleSheet;
-  try {
-    sheet = new CSSStyleSheet();
-    sheet.replaceSync(css);
-  } catch {
-    return '';
-  }
-  const clean = (rules: CSSRuleList) => {
-    for (const rule of Array.from(rules)) {
-      const style = (rule as CSSRule & { style?: CSSStyleDeclaration }).style;
-      if (style) {
-        for (const prop of Array.from({ length: style.length }, (_, i) => style.item(i))) {
-          if (cssLoadsRemote(style.getPropertyValue(prop), remote)) style.removeProperty(prop);
-        }
-      }
-      const inner = (rule as CSSRule & { cssRules?: CSSRuleList }).cssRules;
-      if (inner) clean(inner);
-    }
-  };
-  clean(sheet.cssRules);
-  return Array.from(sheet.cssRules, (r) => r.cssText).join('\n');
-}
-
-/**
- * A cleaned diagram with nothing that loads from another website (Settings → Images from other
- * websites: Ask first): image nodes, pictures in labels, stylesheet backgrounds. A diagram has no
- * click-to-load box, so they're simply left out. Addresses are read as the browser reads them
- * (htmlSafety.ts), never by pattern.
- */
-function withoutRemoteLoads(svg: string): string {
-  const box = document.createElement('template');
-  box.innerHTML = svg;
-  for (const el of Array.from(box.content.querySelectorAll('*'))) {
-    const tag = el.localName.toLowerCase();
-    for (const name of ['src', 'srcset', 'href', 'xlink:href', 'poster', 'background']) {
-      const value = el.getAttribute(name);
-      if (value === null) continue;
-      // href only where it loads something (SVG image, use, feImage), not on links.
-      if (name.endsWith('href') && tag !== 'image' && tag !== 'use' && tag !== 'feimage') continue;
-      if (name === 'srcset' ? srcsetLoadsRemote(value, remote) : remote(value)) el.removeAttribute(name);
-    }
-    dropRemoteCss(el, remote);
-  }
-  for (const sheet of Array.from(box.content.querySelectorAll('style'))) {
-    sheet.textContent = withoutRemoteRules(sheet.textContent ?? '');
-  }
-  return box.innerHTML;
-}
-
-/*
- * A diagram draws a moment after its note opens, and the text below jumped down when it did. Each
- * diagram's drawn height is remembered (per view: editor or reading), so the space is kept from the
- * start next time. Keyed by a short hash of the diagram's code, never the code itself, since this is
- * kept in browser storage that encryption doesn't cover.
- */
+// Drawn heights are remembered per view so text below doesn't jump next time. Keyed by a hash of the
+// code, never the code, since this browser storage isn't encrypted.
 const HEIGHTS_KEY = 'kb.diagram-heights';
 const MAX_HEIGHTS = 300;
 let heights: Map<string, number> | null = null;
@@ -282,26 +183,78 @@ export function rememberDiagramHeight(source: string, where: 'editor' | 'reading
   }
 }
 
-/** Render one diagram to an SVG string. Calls are serialized; mermaid isn't re-entrant. */
+/** Whether any quoted text in a diagram's settings (JSON, its quotes of either kind) could end a style rule and start another. */
+function quotedRules(text: string): boolean {
+  return /\\/.test(text) || [...text.replace(/'/g, '"').matchAll(/"([^"]*)"?/g)].some((m) => /[{}@]/.test(m[1]));
+}
+
+/**
+ * The source with nothing that could write rules into Mermaid's stylesheet, which sits uncleaned in the page
+ * while it draws: settings holding a bracket, escape or at-rule are dropped whole, and classDefs lose those
+ * characters. A diagram with none of that is returned unchanged.
+ */
+export function plainStyles(source: string): string {
+  let body = source.replace(/\r\n?/g, '\n');
+  let head = '';
+  let changed = false;
+  // Front matter, as Mermaid finds it; a title on a line of its own is kept whatever the rest holds.
+  const front = /^\s*---[^\S\n]*\n([\s\S]*?)\n[^\S\n]*---[^\S\n]*(?:\n|$)/.exec(body);
+  if (front) {
+    body = body.slice(front[0].length);
+    let settings = front[1];
+    if (/[{}\\@]/.test(settings.replace(/^title:[^\n]*$/m, ''))) {
+      settings = /^title:[^\n{}\\@]*$/m.exec(settings)?.[0] ?? '';
+      changed = true;
+    }
+    if (settings.trim()) head += `---\n${settings}\n---\n`;
+  }
+  // Settings anywhere in it, moved to the top, so none stands inside a class definition.
+  body = body.replace(/%%\{[\s\S]*?\}%%/g, (directive) => {
+    if (quotedRules(directive)) changed = true;
+    else head += `${directive}\n`;
+    return ' ';
+  });
+  if (body.includes('%%{')) changed = true; // never closed
+  // [ \t], not \s: from every line start, \s ran over all the blank lines after it (80,000 of them took 4 s).
+  body = body.replace(/%%\{/g, '%% ').replace(/^[ \t]*%%[^\n]*(?:\n|$)/gm, '');
+  body = body.replace(/classDef\s+\S+\s+[^\n]*/gi, (def) => {
+    const plain = def.replace(/[{}\\@]/g, '');
+    if (plain !== def) changed = true;
+    return plain;
+  });
+  return changed ? head + body : source;
+}
+
+/** Mermaid's maxTextSize, which a diagram can't change (see `secure` above). */
+const MAX_DIAGRAM_CHARS = 50_000;
+
+/** One diagram as an <img> (see asPicture). Calls are serialized; mermaid isn't re-entrant. */
 export function renderMermaid(source: string, theme: 'light' | 'dark'): Promise<string> {
-  // What may load from other websites is part of the result, so part of what it's cached by.
-  const askFirst = useSettings.getState().remoteImages === 'ask';
-  const key = `${theme}${askFirst ? 'A' : ''}\u0000${source}`;
+  // Mermaid draws nothing longer (its maxTextSize), but only after cleaning the text, in time that grows with its square.
+  if (source.length > MAX_DIAGRAM_CHARS) return Promise.reject(new Error(`This diagram is too long to draw: over ${MAX_DIAGRAM_CHARS.toLocaleString('en')} characters.`));
+  const key = `${theme}\u0000${source}`;
   const hit = cache.get(key);
-  if (hit) return Promise.resolve(hit);
+  if (hit) return Promise.resolve(hit.img);
   const job = queue.then(async () => {
     const again = cache.get(key);
-    if (again) return again;
+    if (again) return again.img;
     const mermaid = await load();
     configure(mermaid, theme);
     const id = `kbm-${++seq}`;
     try {
-      const { svg: raw } = await mermaid.render(id, source);
-      const clean = sanitizeDiagram(raw, id);
-      const svg = askFirst ? withoutRemoteLoads(clean) : clean;
-      cache.set(key, svg);
-      if (cache.size > 200) cache.delete(cache.keys().next().value!);
-      return svg;
+      // Runs of blank lines as one: Mermaid's own comment cleaning is slow over many of them, as plainStyles' was.
+      const { svg } = await mermaid.render(id, plainStyles(source).replace(/\n\s*\n/g, '\n\n'));
+      const picture = asPicture(svg, theme);
+      cache.set(key, picture);
+      // Let go with its cache entry, not with one <img>: the same drawing may be shown in several places (reading view,
+      // an embed, the editor) or come back with an undo.
+      // shortcut: one still on screen after 200 newer drawings can't be enlarged; give each <img> its own address if that's seen.
+      if (cache.size > 200) {
+        const [oldest, old] = cache.entries().next().value!;
+        cache.delete(oldest);
+        URL.revokeObjectURL(old.url);
+      }
+      return picture.img;
     } finally {
       document.getElementById(id)?.remove();
       document.getElementById(`d${id}`)?.remove();
@@ -311,12 +264,18 @@ export function renderMermaid(source: string, theme: 'light' | 'dark'): Promise<
   return job;
 }
 
-export function mermaidErrorMessage(err: unknown): string {
+function mermaidErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   return raw.replace(/^Error:\s*/, '').split('\n').slice(0, 6).join('\n');
 }
 
-/** Fill every `.kb-mermaid` placeholder inside root with its rendered SVG. */
+// Drawn width as --w, so on a phone a wide diagram scrolls sideways at a readable size (prose.css).
+function diagramWidth(img: string): string {
+  const w = / width="(\d+)"/.exec(img)?.[1];
+  return w ? ` style="--w:${w}px"` : '';
+}
+
+/** Fill every `.kb-mermaid` placeholder inside root with its drawing. */
 export async function hydrateMermaid(root: HTMLElement, theme: 'light' | 'dark') {
   const blocks = Array.from(root.querySelectorAll<HTMLElement>('.kb-mermaid')).filter(
     (el) => !(el.dataset.rendered === `${theme}:${(el.dataset.src ?? '').length}` && el.dataset.renderedSrc === el.dataset.src),
@@ -332,9 +291,9 @@ export async function hydrateMermaid(root: HTMLElement, theme: 'light' | 'dark')
     const token = String(++seq);
     el.dataset.token = token;
     try {
-      const svg = await renderMermaid(src, theme);
+      const img = await renderMermaid(src, theme);
       if (el.dataset.token !== token || !el.isConnected) continue;
-      el.innerHTML = `<div class="kb-mermaid-svg" data-action="zoom-diagram">${svg}</div><button type="button" class="kb-block-edit" data-action="edit-mermaid">Edit diagram</button>`;
+      el.innerHTML = `<div class="kb-mermaid-svg"${diagramWidth(img)}>${img}</div>`;
       el.style.minHeight = '';
       rememberDiagramHeight(src, 'reading', el.offsetHeight);
       el.classList.remove('is-error');
@@ -349,7 +308,7 @@ export async function hydrateMermaid(root: HTMLElement, theme: 'light' | 'dark')
       }
       el.innerHTML = `<div class="kb-mermaid-error"><strong>This diagram has a syntax error.</strong><pre>${escapeHtml(
         mermaidErrorMessage(err),
-      )}</pre></div><pre class="kb-mermaid-pending">${escapeHtml(src)}</pre><button type="button" class="kb-block-edit" data-action="edit-mermaid">Fix diagram</button>`;
+      )}</pre></div><pre class="kb-mermaid-pending">${escapeHtml(src)}</pre>`;
     }
     el.dataset.rendered = `${theme}:${encoded.length}`;
     el.dataset.renderedSrc = encoded;
@@ -364,10 +323,10 @@ export function decodeMermaidSource(encoded: string): string {
   }
 }
 
-export const MERMAID_TEMPLATES: Array<{ id: string; label: string; code: string }> = [
+/** Starters for the slash menu's diagrams (Diagram and New diagram start from the flowchart). */
+export const MERMAID_TEMPLATES: Array<{ id: string; code: string }> = [
   {
     id: 'flowchart',
-    label: 'Flowchart',
     code: `flowchart TD
     A[Idea] --> B{Worth doing?}
     B -- Yes --> C[Plan it]
@@ -376,7 +335,6 @@ export const MERMAID_TEMPLATES: Array<{ id: string; label: string; code: string 
   },
   {
     id: 'sequence',
-    label: 'Sequence',
     code: `sequenceDiagram
     participant U as User
     participant A as App
@@ -388,7 +346,6 @@ export const MERMAID_TEMPLATES: Array<{ id: string; label: string; code: string 
   },
   {
     id: 'mindmap',
-    label: 'Mind map',
     code: `mindmap
   root((Topic))
     Research
@@ -400,40 +357,7 @@ export const MERMAID_TEMPLATES: Array<{ id: string; label: string; code: string 
     Next steps`,
   },
   {
-    id: 'class',
-    label: 'Class',
-    code: `classDiagram
-    class Note {
-      +String title
-      +String content
-      +save()
-    }
-    class Folder {
-      +String name
-    }
-    Folder "1" --> "*" Note : contains`,
-  },
-  {
-    id: 'state',
-    label: 'State',
-    code: `stateDiagram-v2
-    [*] --> Draft
-    Draft --> Review : submit
-    Review --> Draft : changes requested
-    Review --> Published : approve
-    Published --> [*]`,
-  },
-  {
-    id: 'er',
-    label: 'Entity relationship',
-    code: `erDiagram
-    CUSTOMER ||--o{ ORDER : places
-    ORDER ||--|{ LINE_ITEM : contains
-    PRODUCT ||--o{ LINE_ITEM : "appears in"`,
-  },
-  {
     id: 'gantt',
-    label: 'Gantt',
     code: `gantt
     title Project plan
     dateFormat YYYY-MM-DD
@@ -443,63 +367,5 @@ export const MERMAID_TEMPLATES: Array<{ id: string; label: string; code: string 
     section Build
     Prototype       :2026-01-19, 10d
     Launch          :milestone, 2026-02-02, 0d`,
-  },
-  {
-    id: 'timeline',
-    label: 'Timeline',
-    code: `timeline
-    title Milestones
-    2024 : Started the project
-    2025 : First release
-         : 1,000 users
-    2026 : Version 2`,
-  },
-  {
-    id: 'pie',
-    label: 'Pie',
-    code: `pie title Where the time goes
-    "Writing" : 45
-    "Research" : 30
-    "Meetings" : 25`,
-  },
-  {
-    id: 'journey',
-    label: 'User journey',
-    code: `journey
-    title Morning routine
-    section Wake up
-      Alarm: 2: Me
-      Coffee: 5: Me
-    section Work
-      Inbox: 3: Me
-      Deep work: 5: Me`,
-  },
-  {
-    id: 'quadrant',
-    label: 'Quadrant',
-    code: `quadrantChart
-    title Effort vs impact
-    x-axis Low effort --> High effort
-    y-axis Low impact --> High impact
-    quadrant-1 Plan carefully
-    quadrant-2 Do now
-    quadrant-3 Maybe later
-    quadrant-4 Skip
-    Idea A: [0.3, 0.8]
-    Idea B: [0.7, 0.6]
-    Idea C: [0.2, 0.2]`,
-  },
-  {
-    id: 'git',
-    label: 'Git graph',
-    code: `gitGraph
-    commit
-    branch feature
-    checkout feature
-    commit
-    commit
-    checkout main
-    merge feature
-    commit`,
   },
 ];

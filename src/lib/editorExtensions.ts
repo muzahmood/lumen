@@ -1,9 +1,8 @@
-import { EditorSelection, EditorState, RangeSetBuilder, StateField, type Extension } from '@codemirror/state';
+import { EditorSelection, EditorState, RangeSetBuilder, type Extension } from '@codemirror/state';
 import {
   Decoration,
   EditorView,
   ViewPlugin,
-  WidgetType,
   type DecorationSet,
   type ViewUpdate,
 } from '@codemirror/view';
@@ -21,16 +20,12 @@ import {
   toggleLinePrefix,
   toggleWrap,
 } from './editorCommands';
-import { setAssetSrc } from './assets';
-import { isRemoteUrl, remoteAllowed } from './markdown';
-import { useSettings } from './settings';
 import { findMathBlocks, scanInlineMath } from './mathSyntax';
 import { MERMAID_TEMPLATES } from './mermaid';
 import { endsWithBlock, markdownForPaste, startsWithBlock } from './pasteHtml';
-import { isoDate } from './templateText';
+import { escapeRe, todayIso } from './utils';
 
 export interface EditorHost {
-  openMermaid(code?: string): void;
   openDrawing(): void;
   pickImages(): void;
   pickFiles(): void;
@@ -42,16 +37,17 @@ export interface EditorHost {
   insertTemplate(id: string): void;
   /** Live preview hooks. */
   editDrawing(id: string): void;
-  editMermaid(startLine: number, endLine: number, code: string): void;
   openLink(href: string): void;
   /** A [[wikilink]] target: "Title", or "Title#Heading" to land on a section. */
   openWikilink(target: string): void;
   noteExists(title: string): boolean;
+  /** The id of the note a [[link]] to `title` opens, as reading view resolves it (for tables drawn in place). */
+  resolveTitle?(title: string): string | null;
+  /** The headings of the note titled `title`, as they'd be written in a [[Note#Heading]] link. */
+  headingsOf?(title: string): Promise<string[]> | string[];
   assetUrl(src: string): string;
-  /** Show an image (or drawing) full size, as clicking one in reading view does. */
+  /** Show an image (a drawing, a diagram) full size, as clicking one in reading view does. */
   viewImage(src: string, alt: string): void;
-  /** Show a rendered diagram full size. */
-  viewDiagram(svg: string): void;
 }
 
 export type HostRef = { current: EditorHost };
@@ -141,8 +137,7 @@ export const editorTheme = EditorView.theme({
   '.cm-completionDetail': { marginLeft: 'auto', fontStyle: 'normal', color: 'var(--text-3)', fontSize: '12px' },
   '.cm-completionIcon': { display: 'none' },
   '.cm-completionMatchedText': { textDecoration: 'none', color: 'var(--accent-text)' },
-  '.cm-panels': { backgroundColor: 'var(--bg-sunken)', color: 'var(--text)', borderColor: 'var(--border)' },
-  '.cm-panels input, .cm-panels button': { fontFamily: 'var(--font-ui)', fontSize: '13px' },
+  '.cm-panels': { backgroundColor: 'var(--bg)', color: 'var(--text)', borderColor: 'var(--border)' },
   '.cm-searchMatch': { backgroundColor: 'var(--mark)', outline: 'none' },
   '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'var(--mark-strong)' },
   '.cm-selectionMatch': { backgroundColor: 'var(--accent-soft)' },
@@ -150,10 +145,13 @@ export const editorTheme = EditorView.theme({
 
 /* -------------------------------------------------- fenced code lines --- */
 
-const codeLine = Decoration.line({ class: 'cm-code-line' });
-const codeFirst = Decoration.line({ class: 'cm-code-line cm-code-first' });
-const codeLast = Decoration.line({ class: 'cm-code-line cm-code-last' });
-const codeOnly = Decoration.line({ class: 'cm-code-line cm-code-first cm-code-last' });
+// Code is left alone by the browser's spelling check and a phone's autocorrect and capitals, which
+// would underline every identifier and "correct" them as they're typed.
+const asCode = { spellcheck: 'false', autocorrect: 'off', autocapitalize: 'off' };
+const codeLine = Decoration.line({ class: 'cm-code-line', attributes: asCode });
+const codeFirst = Decoration.line({ class: 'cm-code-line cm-code-first', attributes: asCode });
+const codeLast = Decoration.line({ class: 'cm-code-line cm-code-last', attributes: asCode });
+const codeOnly = Decoration.line({ class: 'cm-code-line cm-code-first cm-code-last', attributes: asCode });
 
 function codeDecorations(view: EditorView): DecorationSet {
   const builder = new RangeSetBuilder<Decoration>();
@@ -195,141 +193,83 @@ export const codeBlockLines = ViewPlugin.fromClass(
   { decorations: (v) => v.decorations },
 );
 
-/* ------------------------------------------------- inline image peeks --- */
-
-const IMG_RE = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
-const MEDIA_RE = /\.(mp4|webm|mov|m4v|ogv|mp3|m4a|wav|ogg|oga|flac|aac)(\?|#|$)/i;
-
-class ImagesWidget extends WidgetType {
-  constructor(readonly items: Array<{ src: string; alt: string }>) {
-    super();
-  }
-  eq(other: ImagesWidget) {
-    return other.items.length === this.items.length && other.items.every((it, i) => it.src === this.items[i].src);
-  }
-  toDOM() {
-    const wrap = document.createElement('div');
-    wrap.className = 'cm-img-peek';
-    wrap.setAttribute('aria-hidden', 'true');
-    for (const it of this.items) {
-      // Settings → Images from other websites, Ask first: no peek (live preview has the box that asks).
-      if (useSettings.getState().remoteImages === 'ask' && isRemoteUrl(it.src) && !remoteAllowed(it.src)) continue;
-      const img = document.createElement('img');
-      img.alt = '';
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      if (it.src.startsWith('/api/drawings/')) img.className = 'is-drawing';
-      img.onerror = () => img.remove();
-      // Straight from its address, or (in an encrypted library) decrypted first, never asked for by name.
-      setAssetSrc(img, it.src, () => img.remove());
-      wrap.appendChild(img);
-    }
-    return wrap;
-  }
-  get estimatedHeight() {
-    return 132;
-  }
-  ignoreEvent() {
-    return true;
-  }
-}
-
-function imageDecorations(state: EditorState): DecorationSet {
-  const builder = new RangeSetBuilder<Decoration>();
-  const doc = state.doc;
-  for (let n = 1; n <= doc.lines; n++) {
-    const line = doc.line(n);
-    if (!line.text.includes('![')) continue;
-    const items: Array<{ src: string; alt: string }> = [];
-    IMG_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = IMG_RE.exec(line.text))) {
-      const src = m[2];
-      if (!/^(\/api\/|https?:\/\/|data:image\/)/.test(src) || MEDIA_RE.test(src)) continue;
-      items.push({ src, alt: m[1] });
-    }
-    if (items.length) {
-      builder.add(line.to, line.to, Decoration.widget({ widget: new ImagesWidget(items), block: true, side: 1 }));
-    }
-  }
-  return builder.finish();
-}
-
-export const imagePeeks = StateField.define<DecorationSet>({
-  create: imageDecorations,
-  update: (deco, tr) => (tr.docChanged ? imageDecorations(tr.state) : deco),
-  provide: (f) => EditorView.decorations.from(f),
-});
-
 /* ---------------------------------------------------- slash commands ---- */
+
+type Action = (view: EditorView, host: EditorHost) => void;
 
 interface SlashItem {
   label: string;
   hint: string;
   keys: string[];
-  run: (view: EditorView, host: EditorHost) => void;
+  run: Action;
 }
 
 function template(id: string) {
   return MERMAID_TEMPLATES.find((t) => t.id === id)?.code ?? '';
 }
 
-function mermaidBlock(view: EditorView, id: string) {
+/** A Mermaid template; `inside`: with the cursor at the end of its code, so it's written with the drawing below. */
+export function mermaidBlock(view: EditorView, id: string, inside = false) {
   const code = template(id);
-  insertBlock(view, `\`\`\`mermaid\n${code}\n\`\`\``);
+  const end = '```mermaid\n'.length + code.length;
+  insertBlock(view, `\`\`\`mermaid\n${code}\n\`\`\``, inside ? [end, end] : undefined);
 }
 
 const today = () =>
   new Date().toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 
+/** What both the formatting toolbar (Toolbar.tsx) and the slash menu below do, each defined once. */
+export const ACTIONS = {
+  heading1: (v) => setHeading(v, 1),
+  heading2: (v) => setHeading(v, 2),
+  heading3: (v) => setHeading(v, 3),
+  task: (v) => toggleLinePrefix(v, 'task'),
+  bullet: (v) => toggleLinePrefix(v, 'bullet'),
+  number: (v) => toggleLinePrefix(v, 'number'),
+  quote: (v) => toggleLinePrefix(v, 'quote'),
+  image: (_v, h) => h.pickImages(),
+  photo: (_v, h) => h.takePhoto(),
+  drawing: (_v, h) => h.openDrawing(),
+  diagram: (v) => mermaidBlock(v, 'flowchart', true),
+  table: (v) => insertTable(v),
+  code: (v) => insertCodeBlock(v),
+  callout: (v) => insertBlock(v, '> [!note] Note\n> ', [10, 14]),
+  mathBlock: (v) => insertBlock(v, '$$\n\n$$', [3, 3]),
+  inlineMath: (v) => toggleWrap(v, '$', '$', 'x'),
+  toggle: (v) => insertBlock(v, '<details>\n<summary>Summary</summary>\n\nHidden content\n\n</details>', [19, 26]),
+  divider: (v) => insertBlock(v, '---'),
+  file: (_v, h) => h.pickFiles(),
+  footnote: (v) => insertFootnote(v),
+} satisfies Record<string, Action>;
+
 export const SLASH_ITEMS: SlashItem[] = [
-  { label: 'Heading 1', hint: '#', keys: ['h1', 'heading', 'title'], run: (v) => setHeading(v, 1) },
-  { label: 'Heading 2', hint: '##', keys: ['h2', 'heading', 'subtitle'], run: (v) => setHeading(v, 2) },
-  { label: 'Heading 3', hint: '###', keys: ['h3', 'heading'], run: (v) => setHeading(v, 3) },
-  { label: 'Task list', hint: '- [ ]', keys: ['todo', 'task', 'checkbox', 'check'], run: (v) => toggleLinePrefix(v, 'task') },
-  { label: 'Bulleted list', hint: '-', keys: ['bullet', 'list', 'ul'], run: (v) => toggleLinePrefix(v, 'bullet') },
-  { label: 'Numbered list', hint: '1.', keys: ['number', 'ordered', 'ol', 'list'], run: (v) => toggleLinePrefix(v, 'number') },
-  { label: 'Image', hint: 'Upload', keys: ['image', 'picture', 'photo', 'img'], run: (_v, h) => h.pickImages() },
-  { label: 'Take photo', hint: 'Camera', keys: ['camera', 'photo', 'snap'], run: (_v, h) => h.takePhoto() },
-  { label: 'Drawing', hint: 'Sketch', keys: ['drawing', 'sketch', 'whiteboard', 'excalidraw', 'draw'], run: (_v, h) => h.openDrawing() },
-  { label: 'Diagram', hint: 'Mermaid editor', keys: ['diagram', 'mermaid', 'chart'], run: (_v, h) => h.openMermaid() },
+  { label: 'Heading 1', hint: '#', keys: ['h1', 'heading', 'title'], run: ACTIONS.heading1 },
+  { label: 'Heading 2', hint: '##', keys: ['h2', 'heading', 'subtitle'], run: ACTIONS.heading2 },
+  { label: 'Heading 3', hint: '###', keys: ['h3', 'heading'], run: ACTIONS.heading3 },
+  { label: 'Task list', hint: '- [ ]', keys: ['todo', 'task', 'checkbox', 'check'], run: ACTIONS.task },
+  { label: 'Bulleted list', hint: '-', keys: ['bullet', 'list', 'ul'], run: ACTIONS.bullet },
+  { label: 'Numbered list', hint: '1.', keys: ['number', 'ordered', 'ol', 'list'], run: ACTIONS.number },
+  { label: 'Image', hint: 'Upload', keys: ['image', 'picture', 'photo', 'img'], run: ACTIONS.image },
+  { label: 'Take photo', hint: 'Camera', keys: ['camera', 'photo', 'snap'], run: ACTIONS.photo },
+  { label: 'Drawing', hint: 'Sketch', keys: ['drawing', 'sketch', 'whiteboard', 'excalidraw', 'draw'], run: ACTIONS.drawing },
+  { label: 'Diagram', hint: 'Mermaid', keys: ['diagram', 'mermaid', 'chart'], run: ACTIONS.diagram },
   { label: 'Flowchart', hint: 'Mermaid', keys: ['flowchart', 'flow', 'diagram'], run: (v) => mermaidBlock(v, 'flowchart') },
   { label: 'Sequence diagram', hint: 'Mermaid', keys: ['sequence', 'diagram'], run: (v) => mermaidBlock(v, 'sequence') },
   { label: 'Mind map', hint: 'Mermaid', keys: ['mindmap', 'mind', 'map'], run: (v) => mermaidBlock(v, 'mindmap') },
   { label: 'Gantt chart', hint: 'Mermaid', keys: ['gantt', 'timeline', 'schedule'], run: (v) => mermaidBlock(v, 'gantt') },
-  { label: 'Table', hint: '3 × 2', keys: ['table', 'grid'], run: (v) => insertTable(v) },
-  { label: 'Code block', hint: '```', keys: ['code', 'snippet', 'pre'], run: (v) => insertCodeBlock(v) },
-  {
-    label: 'Callout',
-    hint: '> [!note]',
-    keys: ['callout', 'note', 'info', 'admonition'],
-    run: (v) => insertBlock(v, '> [!note] Note\n> ', [10, 14]),
-  },
-  {
-    label: 'Tip callout',
-    hint: '> [!tip]',
-    keys: ['tip', 'callout', 'hint'],
-    run: (v) => insertBlock(v, '> [!tip] Tip\n> ', [9, 12]),
-  },
-  {
-    label: 'Warning callout',
-    hint: '> [!warning]',
-    keys: ['warning', 'callout', 'caution'],
-    run: (v) => insertBlock(v, '> [!warning] Warning\n> ', [13, 20]),
-  },
-  { label: 'Quote', hint: '>', keys: ['quote', 'blockquote'], run: (v) => toggleLinePrefix(v, 'quote') },
-  { label: 'Math block', hint: '$$', keys: ['math', 'latex', 'equation', 'formula', 'block'], run: (v) => insertBlock(v, '$$\n\n$$', [3, 3]) },
-  { label: 'Inline math', hint: '$x$', keys: ['math', 'inline', 'latex', 'formula', 'equation'], run: (v) => toggleWrap(v, '$', '$', 'x') },
-  {
-    label: 'Toggle section',
-    hint: 'Collapsible',
-    keys: ['toggle', 'details', 'collapse', 'spoiler'],
-    run: (v) => insertBlock(v, '<details>\n<summary>Summary</summary>\n\nHidden content\n\n</details>', [19, 26]),
-  },
-  { label: 'Divider', hint: '---', keys: ['divider', 'hr', 'rule', 'line'], run: (v) => insertBlock(v, '---') },
+  { label: 'Table', hint: '3 × 2', keys: ['table', 'grid'], run: ACTIONS.table },
+  { label: 'Code block', hint: '```', keys: ['code', 'snippet', 'pre'], run: ACTIONS.code },
+  { label: 'Callout', hint: '> [!note]', keys: ['callout', 'note', 'info', 'admonition'], run: ACTIONS.callout },
+  { label: 'Tip callout', hint: '> [!tip]', keys: ['tip', 'callout', 'hint'], run: (v) => insertBlock(v, '> [!tip] Tip\n> ', [9, 12]) },
+  { label: 'Warning callout', hint: '> [!warning]', keys: ['warning', 'callout', 'caution'], run: (v) => insertBlock(v, '> [!warning] Warning\n> ', [13, 20]) },
+  { label: 'Quote', hint: '>', keys: ['quote', 'blockquote'], run: ACTIONS.quote },
+  { label: 'Math block', hint: '$$', keys: ['math', 'latex', 'equation', 'formula', 'block'], run: ACTIONS.mathBlock },
+  { label: 'Inline math', hint: '$x$', keys: ['math', 'inline', 'latex', 'formula', 'equation'], run: ACTIONS.inlineMath },
+  { label: 'Toggle section', hint: 'Collapsible', keys: ['toggle', 'details', 'collapse', 'spoiler'], run: ACTIONS.toggle },
+  { label: 'Divider', hint: '---', keys: ['divider', 'hr', 'rule', 'line'], run: ACTIONS.divider },
   { label: 'Link to note', hint: '[[', keys: ['link', 'note', 'wiki', 'ref'], run: (v) => { insertText(v, '[[]]', 2); startCompletion(v); } },
-  { label: 'File attachment', hint: 'Upload', keys: ['file', 'attach', 'pdf', 'upload'], run: (_v, h) => h.pickFiles() },
-  { label: 'Footnote', hint: '[^1]', keys: ['footnote', 'cite', 'reference'], run: (v) => insertFootnote(v) },
+  { label: 'File attachment', hint: 'Upload', keys: ['file', 'attach', 'pdf', 'upload'], run: ACTIONS.file },
+  { label: 'Footnote', hint: '[^1]', keys: ['footnote', 'cite', 'reference'], run: ACTIONS.footnote },
   { label: 'Today’s date', hint: today(), keys: ['date', 'today', 'now'], run: (v) => insertText(v, today()) },
   // A due date for the Tasks view, which reads YYYY-MM-DD; the date is selected so typing replaces it.
   {
@@ -337,7 +277,7 @@ export const SLASH_ITEMS: SlashItem[] = [
     hint: '📅 YYYY-MM-DD',
     keys: ['due', 'deadline', 'date', 'by'],
     run: (v) => {
-      const date = isoDate(new Date());
+      const date = todayIso();
       const text = `📅 ${date}`;
       const from = v.state.selection.main.from;
       insertText(v, text);
@@ -388,26 +328,82 @@ function slashSource(host: HostRef) {
   };
 }
 
+/** Characters a [[link]] can't hold in a title: # starts a heading, | a label, and brackets end it. */
+const UNLINKABLE_TITLE = /[[\]|#]/;
+
+/**
+ * How well `title` matches what was typed: the title itself, then titles starting with it, then
+ * those with a word starting with it, then the rest that contain it (-1: not at all).
+ */
+function matchRank(title: string, q: string, wordStart: RegExp): number {
+  if (!q) return 0;
+  const t = title.toLowerCase();
+  if (t === q) return 0;
+  if (t.startsWith(q)) return 1;
+  if (wordStart.test(t)) return 2;
+  return t.includes(q) ? 3 : -1;
+}
+
+/** Puts `insert` in place of from–to, and the ]] that closes a [[link]] after it unless one's already there. */
+function closeLink(view: EditorView, from: number, to: number, insert: string) {
+  const closed = view.state.sliceDoc(to, to + 2) === ']]';
+  const text = closed ? insert : `${insert}]]`;
+  view.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length + (closed ? 2 : 0) } });
+}
+
+/** [[Note#…: the headings of that note, to link straight to one (read from the note, so perhaps a moment later). */
+async function headingCompletions(host: HostRef, ctx: CompletionContext, title: string, typed: string): Promise<CompletionResult | null> {
+  const headings = (await host.current.headingsOf?.(title)) ?? [];
+  if (ctx.aborted) return null;
+  const q = typed.toLowerCase();
+  const found = headings.filter((h) => h.trim() && !/[[\]|]/.test(h) && (!q || h.toLowerCase().includes(q))).slice(0, 60);
+  if (!found.length) return null;
+  return {
+    from: ctx.pos - typed.length,
+    options: found.map((heading) => ({
+      label: heading,
+      detail: 'Heading',
+      apply: (view: EditorView, _c: unknown, from: number, to: number) => closeLink(view, from, to, heading),
+    })),
+    filter: false,
+  };
+}
+
 function wikilinkSource(host: HostRef) {
-  return (ctx: CompletionContext): CompletionResult | null => {
+  return (ctx: CompletionContext): CompletionResult | null | Promise<CompletionResult | null> => {
     const before = ctx.state.sliceDoc(Math.max(0, ctx.pos - 200), ctx.pos);
+    const section = /\[\[([^\][\n|#]+)#([^\][\n|#]*)$/.exec(before);
+    if (section) return host.current.headingsOf ? headingCompletions(host, ctx, section[1].trim(), section[2]) : null;
     const m = /\[\[([^\][\n|#]*)$/.exec(before);
     if (!m) return null;
     const q = m[1].toLowerCase();
+    // Made once per key, not once per title.
+    const wordStart = new RegExp(`(^|[\\s\\-_/(.,:])${escapeRe(q)}`, 'u');
+    // Best match first, most recently edited first among equals (noteTitles' order; the sort is stable).
     const titles = host.current
       .noteTitles()
-      .filter((t) => !q || t.toLowerCase().includes(q))
+      .map((title) => ({ title, rank: matchRank(title, q, wordStart) }))
+      .filter((t) => t.rank >= 0)
+      .sort((a, b) => a.rank - b.rank)
       .slice(0, 60);
     return {
       from: ctx.pos - m[1].length,
-      options: titles.map((title) => ({
-        label: title,
-        apply: (view: EditorView, _c: unknown, from: number, to: number) => {
-          const closed = view.state.sliceDoc(to, to + 2) === ']]';
-          const insert = closed ? title : `${title}]]`;
-          view.dispatch({ changes: { from, to, insert }, selection: { anchor: from + insert.length + (closed ? 2 : 0) } });
-        },
-      })),
+      options: titles.map(({ title }) =>
+        UNLINKABLE_TITLE.test(title)
+          ? {
+              // A [[link]] can't hold this title: a link to the note's address instead, which counts as a link to it too.
+              label: title,
+              detail: 'Link to its address',
+              apply: (view: EditorView, _c: unknown, from: number, to: number) => {
+                const id = host.current.resolveTitle?.(title);
+                if (!id) return;
+                const end = view.state.sliceDoc(to, to + 2) === ']]' ? to + 2 : to;
+                const insert = `[${title.replace(/[[\]\\]/g, '\\$&')}](/note/${id})`;
+                view.dispatch({ changes: { from: from - 2, to: end, insert }, selection: { anchor: from - 2 + insert.length } });
+              },
+            }
+          : { label: title, apply: (view: EditorView, _c: unknown, from: number, to: number) => closeLink(view, from, to, title) },
+      ),
       filter: false,
     };
   };
@@ -422,13 +418,13 @@ export function completionSources(host: HostRef) {
 /** Inside a code block, inline code or a formula: pasted text goes in as it is there. */
 function inCodeOrMath(view: EditorView, pos: number): boolean {
   for (let node: SyntaxNode | null = syntaxTree(view.state).resolveInner(pos, -1); node; node = node.parent) {
-    if (/^(FencedCode|CodeBlock|InlineCode|CodeText|HTMLBlock)$/.test(node.name)) return true;
+    // `code` counts only with the cursor inside it: just after its closing backtick is ordinary text.
+    if (node.name === 'InlineCode' ? node.from < pos && pos < node.to : /^(FencedCode|CodeBlock|CodeText|HTMLBlock)$/.test(node.name)) return true;
   }
   const line = view.state.doc.lineAt(pos);
   const at = pos - line.from;
   if (scanInlineMath(line.text).some((m) => at > m.from && at < m.to)) return true;
-  const doc = view.state.doc;
-  return findMathBlocks((n) => doc.line(n).text, doc.lines).some((b) => line.number > b.start && line.number < b.end);
+  return findMathBlocks(view.state.doc.toString()).some((b) => line.number > b.start && line.number < b.end);
 }
 
 /** True if the selection is part of a link or image already (its label or its address). */
@@ -460,11 +456,21 @@ function insertPastedMarkdown(view: EditorView, md: string) {
   view.dispatch(view.state.update(changes, { userEvent: 'input.paste', scrollIntoView: true }));
 }
 
+/** Whether pasted HTML holds text or a table rather than just a picture. Parsed, not matched by pattern: a page can put 20,000 "<!--" on the clipboard. */
+function meantAsText(html: string): boolean {
+  if (!html) return false;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.querySelectorAll('style, script').forEach((el) => el.remove());
+  return !!doc.querySelector('table') || /\S/.test(doc.body.textContent ?? '');
+}
+
 export function pasteAndDrop(host: HostRef): Extension {
   return EditorView.domEventHandlers({
     paste(event, view) {
       const files = Array.from(event.clipboardData?.files ?? []);
-      if (files.length) {
+      // Excel and other Office apps put a picture of what was copied beside it: the cells or the text
+      // are what's meant, not the picture. A picture copied from a web page comes with just an <img>.
+      if (files.length && !meantAsText(event.clipboardData?.getData('text/html') ?? '')) {
         event.preventDefault();
         host.current.uploadFiles(files);
         return true;
@@ -476,14 +482,16 @@ export function pasteAndDrop(host: HostRef): Extension {
       const selected = sel.empty ? '' : view.state.sliceDoc(sel.from, sel.to);
       if (
         selected &&
-        /^https?:\/\/\S+$/.test(text) &&
+        /^(?:https?:\/\/|mailto:|www\.)\S+$/i.test(text) &&
         !/^\s*<?(?:https?:\/\/|mailto:|www\.)/i.test(selected) &&
         !inCodeOrMath(view, sel.from) &&
         !inLinkSyntax(view, sel.from, sel.to)
       ) {
         event.preventDefault();
-        const label = selected;
-        view.dispatch({ changes: { from: sel.from, to: sel.to, insert: `[${label}](${text})` }, userEvent: 'input.paste' });
+        // A bracket in the words would end the link's label early.
+        const label = selected.replace(/[[\]]/g, '\\$&');
+        const href = /^www\./i.test(text) ? `https://${text}` : text;
+        view.dispatch({ changes: { from: sel.from, to: sel.to, insert: `[${label}](${href})` }, userEvent: 'input.paste' });
         return true;
       }
       // Formatted text (a web page, a document, an email) goes in as Markdown, except into code or a

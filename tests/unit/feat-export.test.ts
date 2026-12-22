@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 /**
  * Export (src/lib/exportNote.ts): a note as Markdown (a .md, or a .zip with its images, files and
- * drawings so links work outside Lumen) and as a print layout for Save as PDF. Fetching, rendering and
- * the store are stubbed; the zip is read back with fflate.
+ * drawings so links work outside Lumen) and as a print layout for Save as PDF, from the text this device
+ * has. Fetching, rendering and the store are stubbed; the zip is read back with fflate.
  */
 import { strFromU8, unzipSync } from 'fflate';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,20 +12,27 @@ const h = vi.hoisted(() => ({
   renderMarkdown: vi.fn((_md: string, _env: { resolveTitle: (t: string) => string | null }, _opts: unknown) => ''),
   hydrateAssetsNow: vi.fn(async () => undefined),
   hydrateMermaid: vi.fn(async () => undefined),
-  notes: {} as Record<string, { id: string; title: string; deleted_at: number | null }>,
+  getNote: vi.fn(),
+  download: vi.fn(),
+  toast: vi.fn(),
+  known: null as { content: string; version: number } | null,
+  notes: {} as Record<string, { id: string; title: string; deleted_at: number | null; tags?: string[] }>,
 }));
 
-vi.mock('../../src/lib/api', () => ({ api: { assetBytes: h.assetBytes } }));
+vi.mock('../../src/lib/api', () => ({
+  api: { assetBytes: h.assetBytes, getNote: h.getNote },
+  errorMessage: (e: Error) => e.message,
+}));
 vi.mock('../../src/lib/assets', () => ({ decryptingAssets: () => false, hydrateAssetsNow: h.hydrateAssetsNow }));
-vi.mock('../../src/lib/backup', () => ({ frontMatter: (n: { title: string }) => `---\ntitle: ${JSON.stringify(n.title)}\n---\n` }));
+vi.mock('../../src/lib/liveEdit', () => ({ knownText: () => h.known }));
 vi.mock('../../src/lib/markdown', () => ({ renderMarkdown: h.renderMarkdown }));
 vi.mock('../../src/lib/mermaid', () => ({ hydrateMermaid: h.hydrateMermaid }));
-vi.mock('../../src/lib/store', () => ({ useApp: { getState: () => ({ notes: h.notes, drawingRevs: {} }) } }));
+vi.mock('../../src/lib/store', () => ({ toast: h.toast, useApp: { getState: () => ({ notes: h.notes, drawingRevs: {} }) } }));
+vi.mock('../../src/lib/utils', async (original) => ({ ...(await original<typeof import('../../src/lib/utils')>()), downloadBlob: h.download }));
 
-const { defaultPaper, exportMarkdown, noteAttachments, printNote } = await import('../../src/lib/exportNote');
+const { exportMarkdown, exportNote, noteAttachments, printNote } = await import('../../src/lib/exportNote');
 
 const note = (title: string, content: string, tags: string[] = []) => ({ id: 'n1', title, content, tags, created_at: 0, updated_at: Date.UTC(2026, 10, 17, 9) });
-const opts = { attachments: true, frontMatter: false };
 
 async function unzip(blob: Blob) {
   const files = unzipSync(new Uint8Array(await blob.arrayBuffer()));
@@ -35,6 +42,7 @@ async function unzip(blob: Blob) {
 beforeEach(() => {
   vi.clearAllMocks();
   h.notes = {};
+  h.known = null;
   h.assetBytes.mockImplementation(async (url: string) => new TextEncoder().encode(`bytes of ${url}`));
 });
 
@@ -59,25 +67,21 @@ describe('what a note links to', () => {
 
 describe('exporting as Markdown', () => {
   it('writes a .md with the title as a heading and links back to this Lumen', async () => {
-    const out = await exportMarkdown(note('Plan: Q1/Q2', 'See [other](/note/abc123def) and ![p](/api/files/abc123/p.png)'), { attachments: false, frontMatter: false });
+    const out = await exportMarkdown(note('Plan: Q1/Q2', 'See [other](/note/abc123def)'));
     expect(out.filename).toBe('Plan Q1 Q2.md');
     expect(out.missing).toBe(0);
-    expect(await out.blob.text()).toBe(`# Plan: Q1/Q2\n\nSee [other](${location.origin}/note/abc123def) and ![p](${location.origin}/api/files/abc123/p.png)`);
+    expect(await out.blob.text()).toBe(`# Plan: Q1/Q2\n\nSee [other](${location.origin}/note/abc123def)`);
   });
 
   it('doesn’t add a heading when the note starts with one, or has no title', async () => {
-    expect(await (await exportMarkdown(note('T', '\n# Already\nx'), { attachments: false, frontMatter: false })).blob.text()).toBe('\n# Already\nx');
-    const untitled = await exportMarkdown(note('  ', 'body'), { attachments: false, frontMatter: false });
+    expect(await (await exportMarkdown(note('T', '\n# Already\nx'))).blob.text()).toBe('\n# Already\nx');
+    const untitled = await exportMarkdown(note('  ', 'body'));
     expect([untitled.filename, await untitled.blob.text()]).toEqual(['Untitled.md', 'body']);
-  });
-
-  it('puts the front matter first when asked', async () => {
-    expect(await (await exportMarkdown(note('T', 'x'), { attachments: false, frontMatter: true })).blob.text()).toBe('---\ntitle: "T"\n---\n# T\n\nx');
   });
 
   it('zips the note with its files and drawings, pointing its links at the copies', async () => {
     const md = '![p](/api/files/abc123/my%20photo.png)\n![p](/api/files/abc123/my%20photo.png)\n![d](/api/drawings/dr0001.svg?v=2)\n[n](/note/abc123def)';
-    const out = await exportMarkdown(note('Trip', md), opts);
+    const out = await exportMarkdown(note('Trip', md));
     expect(out.filename).toBe('Trip.zip');
     const files = await unzip(out.blob);
     expect(Object.keys(files).sort()).toEqual(['Trip.md', 'attachments/abc123-my-photo.png', 'drawings/dr0001.excalidraw', 'drawings/dr0001.svg']);
@@ -93,7 +97,7 @@ describe('exporting as Markdown', () => {
       if (url.endsWith('/scene')) throw new Error('no scene');
       return new Uint8Array([1]);
     });
-    const out = await exportMarkdown(note('T', '![a](/api/files/gone00/a.png) ![d](/api/drawings/dr0001.svg)'), opts);
+    const out = await exportMarkdown(note('T', '![a](/api/files/gone00/a.png) ![d](/api/drawings/dr0001.svg)'));
     expect(out.missing).toBe(1);
     const files = await unzip(out.blob);
     expect(Object.keys(files).sort()).toEqual(['T.md', 'drawings/dr0001.svg']);
@@ -101,35 +105,30 @@ describe('exporting as Markdown', () => {
   });
 });
 
-describe('the paper size offered', () => {
-  const original = process.env.TZ;
-  afterEach(() => {
-    process.env.TZ = original;
-    vi.restoreAllMocks();
+describe('exporting from a menu', () => {
+  it('takes the text this device has, unsaved changes included, else the server’s, and says what was downloaded', async () => {
+    h.notes = { n1: { id: 'n1', title: 'Plan', deleted_at: null, tags: [] } };
+    h.known = { content: 'typed here', version: 3 };
+    await exportNote('n1', 'md');
+    expect(h.download.mock.calls[0][1]).toBe('Plan.md');
+    expect(await (h.download.mock.calls[0][0] as Blob).text()).toBe('# Plan\n\ntyped here');
+    expect(h.toast).toHaveBeenLastCalledWith('Downloaded Plan.md', { kind: 'success' });
+    h.known = null;
+    h.getNote.mockResolvedValueOnce(note('Plan', 'saved there'));
+    await exportNote('n1', 'md');
+    expect(h.getNote).toHaveBeenCalledWith('n1');
+    expect(await (h.download.mock.calls[1][0] as Blob).text()).toBe('# Plan\n\nsaved there');
   });
 
-  const cases: Array<[string, string, string]> = [
-    ['America/New_York', 'en-US', 'letter'],
-    ['America/Toronto', 'fr-CA', 'letter'],
-    ['America/Mexico_City', 'es-MX', 'letter'],
-    ['America/Argentina/Buenos_Aires', 'es-AR', 'a4'],
-    ['America/Sao_Paulo', 'pt-BR', 'a4'],
-    ['America/Chicago', 'en', 'letter'],
-    ['Europe/London', 'en-US', 'a4'],
-    ['Asia/Karachi', 'en-US', 'a4'],
-  ];
-  for (const [zone, language, paper] of cases) {
-    it(`is ${paper} in ${zone} with ${language}`, () => {
-      process.env.TZ = zone;
-      vi.spyOn(navigator, 'language', 'get').mockReturnValue(language);
-      expect(defaultPaper()).toBe(paper);
-    });
-  }
+  it('says why when the note can’t be had', async () => {
+    h.getNote.mockRejectedValueOnce(new Error('You’re offline.'));
+    await exportNote('n1', 'md');
+    expect(h.download).not.toHaveBeenCalled();
+    expect(h.toast).toHaveBeenLastCalledWith('Couldn’t export the note: You’re offline.', { kind: 'error' });
+  });
 });
 
 describe('the print layout', () => {
-  const pdf = { paper: 'letter' as const, title: true, details: true, breaks: false, accent: '#1e4e80' };
-
   beforeEach(() => {
     vi.spyOn(window, 'print').mockImplementation(() => undefined);
     document.title = 'Lumen';
@@ -140,19 +139,28 @@ describe('the print layout', () => {
     document.body.className = '';
   });
 
-  it('lays the note out with its title and details, escaped, and opens the print window', async () => {
+  it('lays the note out with its title, escaped, and opens the print window, which picks the paper', async () => {
     h.renderMarkdown.mockReturnValue('<p>Body</p>');
-    const before = vi.fn();
-    await printNote(note('<b>Plan</b> & co', 'Body', ['work', '<x>']), pdf, before);
+    await printNote(note('<b>Plan</b> & co', 'Body', ['work', '<x>']));
     const root = document.querySelector('.export-print')!;
     expect(root.querySelector('h1.export-title')!.textContent).toBe('<b>Plan</b> & co');
     expect(root.querySelector('h1 b')).toBeNull();
-    expect(root.querySelector('.export-details')!.textContent).toMatch(/^Last edited .+ · #work #<x>$/);
-    expect(document.head.querySelector('style[data-export-page]')!.textContent).toContain('size: letter');
-    expect(document.title).toBe('b Plan b & co');
+    expect(root.textContent).not.toContain('#work');
+    expect(document.head.querySelector('style[data-export-page]')!.textContent).not.toContain('size');
+    // Only what kind of page it is (and so the PDF's name): browsers keep titles in their history.
+    expect(document.title).toBe('Note');
     expect(document.body.classList.contains('is-exporting')).toBe(true);
-    expect(before).toHaveBeenCalledBefore(window.print as never);
     expect(window.print).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the page (and so the PDF) just “Note”, and puts the title back after printing', async () => {
+    await printNote(note('Divorce lawyer', 'x'));
+    expect(document.title).toBe('Note');
+    window.dispatchEvent(new Event('afterprint'));
+    expect(document.title).toBe('Lumen');
+    // The title is still printed on the page itself, which only the person sees.
+    await printNote(note('Divorce lawyer', 'x'));
+    expect(document.querySelector('h1.export-title')!.textContent).toBe('Divorce lawyer');
   });
 
   it('makes paper-friendly links, drops editing buttons and opens folded sections', async () => {
@@ -160,13 +168,12 @@ describe('the print layout', () => {
       '<p><a href="/note/abc123def">Other</a> <a class="kb-wikilink is-missing" href="#">Not yet</a> <a href="https://x.test/">Web</a></p>' +
         '<details><summary>More</summary>Hidden</details><button>Copy</button><div class="kb-block-edit">Edit</div>',
     );
-    await printNote(note('T', 'x'), { ...pdf, title: false, details: false, paper: 'a4' });
+    await printNote(note('T', 'x'));
     const root = document.querySelector('.export-print')!;
     expect([...root.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual([`${location.origin}/note/abc123def`, 'https://x.test/']);
     expect(root.textContent).toContain('Not yet');
-    expect(root.querySelector('button, .kb-block-edit, h1, .export-details')).toBeNull();
+    expect(root.querySelector('button, .kb-block-edit')).toBeNull();
     expect((root.querySelector('details') as HTMLDetailsElement).open).toBe(true);
-    expect(document.head.querySelector('style[data-export-page]')!.textContent).toContain('size: A4');
   });
 
   it('links [[titles]] to notes in any case, skipping notes in the trash', async () => {
@@ -175,7 +182,7 @@ describe('the print layout', () => {
       b: { id: 'b', title: 'roadmap', deleted_at: null },
       c: { id: 'c', title: 'Old', deleted_at: 5 },
     };
-    await printNote(note('T', 'x'), pdf);
+    await printNote(note('T', 'x'));
     const { resolveTitle } = h.renderMarkdown.mock.calls[0][1];
     expect([resolveTitle('ROADMAP'), resolveTitle('old'), resolveTitle('nothing')]).toEqual(['a', null, null]);
   });
@@ -184,11 +191,15 @@ describe('the print layout', () => {
     const { useSettings } = await import('../../src/lib/settings');
     try {
       useSettings.setState({ remoteImages: 'ask' });
-      await printNote(note('T', 'x'), pdf);
+      await printNote(note('T', 'x'));
       expect(h.renderMarkdown.mock.calls[0][2]).toMatchObject({ remoteImages: 'ask' });
+      // The browser's rule against them holds until the page opens again, so the print keeps to it too.
       useSettings.setState({ remoteImages: 'load' });
-      await printNote(note('T', 'x'), pdf);
-      expect(h.renderMarkdown.mock.calls[1][2]).toMatchObject({ remoteImages: 'load' });
+      await printNote(note('T', 'x'));
+      expect(h.renderMarkdown.mock.calls[1][2]).toMatchObject({ remoteImages: 'ask' });
+      document.head.querySelector('meta[data-kb-image-rule]')!.remove();
+      await printNote(note('T', 'x'));
+      expect(h.renderMarkdown.mock.calls[2][2]).toMatchObject({ remoteImages: 'load' });
     } finally {
       useSettings.setState({ remoteImages: 'load' });
     }
@@ -198,7 +209,7 @@ describe('the print layout', () => {
     const stale = document.createElement('div');
     stale.className = 'export-print';
     document.body.appendChild(stale);
-    await printNote(note('Report', 'x'), pdf);
+    await printNote(note('Report', 'x'));
     expect(document.querySelectorAll('.export-print')).toHaveLength(1);
     window.dispatchEvent(new Event('afterprint'));
     expect(document.querySelector('.export-print')).toBeNull();

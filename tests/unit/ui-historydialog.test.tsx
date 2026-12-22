@@ -83,15 +83,18 @@ describe('the list of snapshots', () => {
     expect(items()[0].textContent).toContain('2 hours ago');
     expect(items()[1].textContent).toContain('yesterday');
     expect(items()[0].className).toContain('is-active');
+    // Said to screen readers too, not only shown by its colour.
+    expect(items().map((i) => i.getAttribute('aria-pressed'))).toEqual(['true', 'false']);
   });
 
   it('shows what restoring the picked snapshot would change, compared with the note now', async () => {
     seed();
     await openHistory();
-    expect(text(dialog()!)).toContain('− In this version');
-    expect(text(dialog()!)).toContain('+ In the note now');
-    const added = Array.from(dialog()!.querySelectorAll('.diff-line.is-add .diff-text')).map((l) => l.textContent);
-    expect(added).toEqual(['three']);
+    expect(text(dialog()!)).toContain('− In the note now');
+    expect(text(dialog()!)).toContain('+ In this version');
+    // Restoring it would take out the line written since.
+    const removed = Array.from(dialog()!.querySelectorAll('.diff-line.is-del .diff-text')).map((l) => l.textContent);
+    expect(removed).toEqual(['three']);
   });
 
   it('compares with this device’s unsaved text, after sending it first', async () => {
@@ -103,8 +106,8 @@ describe('the list of snapshots', () => {
     const versionsAt = server.log.findIndex((r) => r.path.endsWith('/versions'));
     const patchAt = server.log.findIndex((r) => r.method === 'PATCH');
     expect(patchAt).toBeLessThan(versionsAt);
-    const added = Array.from(dialog()!.querySelectorAll('.diff-line.is-add .diff-text')).map((l) => l.textContent);
-    expect(added).toContain('four');
+    const removed = Array.from(dialog()!.querySelectorAll('.diff-line.is-del .diff-text')).map((l) => l.textContent);
+    expect(removed).toContain('four');
   });
 
   it('shows another snapshot when it’s picked, with its title change', async () => {
@@ -114,8 +117,9 @@ describe('the list of snapshots', () => {
     await settle();
     expect(items()[1].className).toContain('is-active');
     const title = dialog()!.querySelector('.diff-title');
-    expect(title?.querySelector('.is-del')?.textContent).toContain('Old plan');
-    expect(title?.querySelector('.is-add')?.textContent).toContain('Plan');
+    // Restoring it would bring the old title back.
+    expect(title?.querySelector('.is-del')?.textContent).toContain('Plan');
+    expect(title?.querySelector('.is-add')?.textContent).toContain('Old plan');
   });
 
   it('shows, and restores, the snapshot picked last, even when an earlier pick’s answer arrives after it', async () => {
@@ -171,11 +175,11 @@ describe('the list of snapshots', () => {
     expect(patches()).toEqual([]);
   });
 
-  it('says there are no snapshots yet, with Restore unavailable', async () => {
+  it('says there are no snapshots yet, with nothing to restore', async () => {
     seed({ versions: false });
     await openHistory();
     expect(text(dialog()!)).toContain('No earlier versions yet.');
-    expect(restoreButton().disabled).toBe(true);
+    expect(text(dialog()!)).not.toContain('Restore this version');
   });
 
   it('says why when the snapshots can’t be loaded', async () => {
@@ -247,6 +251,28 @@ describe('restoring a snapshot', () => {
     expect(patches()).toHaveLength(1);
     expect(patches()[0]).not.toHaveProperty('title');
     expect(server.notes.get(id)).toMatchObject({ title: 'Plan', content: 'recovered' });
+  });
+
+  it('keeps edits that couldn’t be saved in history first, and then they don’t come back over the restored text', async () => {
+    seed();
+    // An edit the server refused (too large, say): it's still waiting on this device.
+    server.intercept = (req) =>
+      req.method === 'PATCH' && !req.body?.force
+        ? new Response(JSON.stringify({ error: 'too_large', message: 'Too large.' }), { status: 413, headers: { 'content-type': 'application/json' } })
+        : undefined;
+    edit(id, { content: 'one\ntwo\nthree\nrefused' });
+    await openHistory();
+    expect(statusOf(id)).not.toBe('saved');
+    await click(items()[1]);
+    await settle();
+    await click(restoreButton());
+    await click(byName('Restore version'));
+    await settle();
+    expect(server.versions.some((v) => v.note_id === id && v.content === 'one\ntwo\nthree\nrefused')).toBe(true);
+    expect(server.notes.get(id)).toMatchObject({ content: 'one' });
+    expect(statusOf(id)).toBe('saved');
+    // Opened again, the note shows the version restored, not the edit that was set aside.
+    expect(track({ ...server.notes.get(id)! } as never)).toMatchObject({ content: 'one' });
   });
 
   it('says why, and stays open, when the restore doesn’t save', async () => {

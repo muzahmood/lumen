@@ -58,14 +58,18 @@ export const fetchPath = (path: string, init: RequestInit = {}, origin = LOCAL) 
 
 /* ------------------------------------------------------------- data --- */
 
+/** A note as the app makes one: encrypted, under an id it chose (its ciphertext is bound to it). */
 export async function newNote(fields: Record<string, unknown> = {}) {
-  const res = await post('/notes', { title: 'Note', content: 'Some text', ...fields });
+  const res = await post('/notes', { id: testId(), enc: true, content: cipher(), sealed: sealedFields(), ...fields });
   if (res.status !== 201) throw new Error(`newNote failed: ${res.status} ${JSON.stringify(res.body)}`);
   return res.body as { id: string; version: number; [k: string]: any };
 }
 
-export async function newFolder(name = 'Folder', fields: Record<string, unknown> = {}) {
-  const res = await post('/folders', { name, ...fields });
+/** A save of a note's new text, as the app sends it. */
+export const save = (id: string, content: string, fields: Record<string, unknown> = {}) => patch(`/notes/${id}`, { enc: true, content, ...fields });
+
+export async function newFolder(fields: Record<string, unknown> = {}) {
+  const res = await post('/folders', { id: testId('f'), enc: true, sealed: cipher(), ...fields });
   if (res.status !== 201) throw new Error(`newFolder failed: ${res.status} ${JSON.stringify(res.body)}`);
   return res.body as { id: string; parent_id: string | null; [k: string]: any };
 }
@@ -123,10 +127,7 @@ export async function accessToken(claims: Record<string, unknown> = {}, header: 
   return `${head}.${body}.${b64url(new Uint8Array(sig))}`;
 }
 
-/**
- * Empties the library (test files share one database; tests that need a fresh one call this).
- * Deleting the notes keeps the search index in step through its triggers.
- */
+/** Empties the library (test files share one database; tests that need a fresh one call this). */
 export async function resetLibrary() {
   await get('/me'); // the first API call sets up the schema
   await env.DB.batch([
@@ -135,9 +136,7 @@ export async function resetLibrary() {
     env.DB.prepare('DELETE FROM folders'),
     env.DB.prepare('DELETE FROM files'),
     env.DB.prepare('DELETE FROM drawings'),
-    env.DB.prepare('DELETE FROM blob_gc'),
     env.DB.prepare('DELETE FROM keyring'),
-    env.DB.prepare(`INSERT INTO notes_fts(notes_fts) VALUES ('delete-all')`),
     env.DB.prepare(`DELETE FROM kb_meta WHERE key != 'schema_version'`),
   ]);
 }

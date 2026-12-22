@@ -10,10 +10,8 @@ export function newId(length = 14): string {
 }
 
 /**
- * Asks the browser not to clear this site's storage when space runs low (or, in Safari, after a week
- * without a visit). It holds unsent edits, the encrypted copy of every note, and what this device knows
- * about the library being encrypted. Asked only where it matters (unlocking the device, the installed
- * app), since Firefox asks the person about it; other browsers decide by themselves.
+ * Asks the browser not to evict this site's storage (unsent edits live there). Called only where it
+ * matters, since Firefox prompts the person about it.
  */
 export function keepStorage(): void {
   try {
@@ -29,10 +27,8 @@ export function keepStorage(): void {
 }
 
 /**
- * The id of something made from `base` for `purpose` (the copy saving edits to a deleted note, say):
- * the same every time, on every device, so sending it again after a reply that never came finds the
- * first one rather than making a second. Never one newId makes (those have no "_"). A base that isn't
- * an id of the usual kind gets a random id instead.
+ * A stable id derived from `base`, so a retry after a lost reply finds the first copy instead of making
+ * a second. Never collides with newId (no "_").
  */
 export function idFor(base: string, purpose: string): string {
   const id = `${base}_${purpose}`;
@@ -51,8 +47,7 @@ export function slugify(s: string): string {
       .replace(/[̀-ͯ]/g, '')
       .replace(/[^\p{L}\p{N}\s-]/gu, '')
       .trim()
-      // Runs of spaces and dashes are one dash, so "Pros -- cons" (written in a link) reaches the
-      // heading whose "--" typography turned into "–" (dropped above).
+      // One dash per run, so a link's "--" still reaches a heading whose "--" became "–".
       .replace(/[\s-]+/g, '-')
       .replace(/^-|-$/g, '')
       .slice(0, 80) || 'section'
@@ -61,12 +56,9 @@ export function slugify(s: string): string {
 
 const rtf = typeof Intl !== 'undefined' ? new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }) : null;
 
-/**
- * Date formatters, made once each. toLocaleDateString(…, options) builds a new formatter on every
- * call, which a note list of thousands of rows does on every render (hundreds of ms per render).
- */
+/** Cached formatters: toLocaleDateString builds one per call, which costs a long list hundreds of ms. */
 const formatters = new Map<string, Intl.DateTimeFormat>();
-function dateFormat(opts: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+export function dateFormat(opts: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
   const key = JSON.stringify(opts);
   let f = formatters.get(key);
   if (!f) {
@@ -119,16 +111,28 @@ export function shortTime(ts: number, now = Date.now()): string {
   return dateFormat({ month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) }).format(d);
 }
 
-/** Section a note list falls under when sorted by date. */
-export function dateGroup(ts: number, now = Date.now()): string {
+/** The section a note list falls under when sorted by date, for a whole list: boundaries and month labels worked out once. */
+export function dateGrouper(now = Date.now()): (ts: number) => string {
   const today = startOfDay(now);
-  if (ts >= today) return 'Today';
-  if (ts >= daysBefore(today, 1)) return 'Yesterday';
-  if (ts >= daysBefore(today, 7)) return 'Previous 7 days';
-  if (ts >= daysBefore(today, 30)) return 'Previous 30 days';
-  const d = new Date(ts);
-  const sameYear = d.getFullYear() === new Date(now).getFullYear();
-  return dateFormat({ month: 'long', ...(sameYear ? {} : { year: 'numeric' }) }).format(d);
+  const yesterday = daysBefore(today, 1);
+  const week = daysBefore(today, 7);
+  const month = daysBefore(today, 30);
+  const year = new Date(now).getFullYear();
+  const labels = new Map<number, string>();
+  return (ts) => {
+    if (ts >= today) return 'Today';
+    if (ts >= yesterday) return 'Yesterday';
+    if (ts >= week) return 'Previous 7 days';
+    if (ts >= month) return 'Previous 30 days';
+    const d = new Date(ts);
+    const key = d.getFullYear() * 12 + d.getMonth();
+    let label = labels.get(key);
+    if (label === undefined) {
+      label = dateFormat({ month: 'long', ...(d.getFullYear() === year ? {} : { year: 'numeric' }) }).format(d);
+      labels.set(key, label);
+    }
+    return label;
+  };
 }
 
 export function greeting(d = new Date()): string {
@@ -156,13 +160,16 @@ export function fullDate(ts: number): string {
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  // Each unit up to where it would round to 1024 of itself ("1024 KB" reads as "1.0 MB").
+  // Compare the rounded value, so "1024 KB" shows as "1.0 MB".
   const kb = (bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0);
   if (Number(kb) < 1024) return `${kb} KB`;
   const mb = (bytes / 1024 ** 2).toFixed(1);
   if (Number(mb) < 1024) return `${mb} MB`;
   return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
+
+/** Text to match as it is inside a RegExp. */
+export const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export function todayIso(d = new Date()): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
@@ -174,73 +181,16 @@ export function wordCount(md: string): number {
   const text = md
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-    // A link counts by its text, not its address; a bare web address is one word.
     .replace(/\]\([^)\s]*(?:\s+"[^"]*")?\)/g, '] ')
     .replace(/<?\b(?:https?:\/\/|mailto:)[^\s<>]+>?/gi, ' link ')
-    // List markers aren't words ("1. one" is one), nor is a ticked box's "x", in a quote or not.
+    // List markers and a ticked box's "x" aren't words.
     .replace(/^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\](?=[ \t]|$))?)?/gm, ' ')
     .replace(/[#>*_`~=[\]()|-]/g, ' ');
-  // Combining marks belong to their word (Hindi, Arabic vowel marks, accents written separately).
-  const m = text.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}'’]*/gu);
-  return m ? m.length : 0;
-}
-
-/**
- * JSON laid out with two-space indents, as JSON.stringify(value, null, 2) lays it out, but worked on
- * the text itself, so keys, strings and numbers stay exactly as written: parsing and printing it again
- * would round big numbers, move keys like "10" ahead of the rest, and drop repeated keys. Null when
- * it isn't valid JSON.
- */
-export function formatJson(text: string): string | null {
-  try {
-    JSON.parse(text);
-  } catch {
-    return null;
-  }
-  const isSpace = (c: string) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
-  let out = '';
-  let depth = 0;
-  const newline = () => `\n${'  '.repeat(depth)}`;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === '"') {
-      // Copied whole; it's valid JSON, so the string is closed.
-      let end = i + 1;
-      while (text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
-      out += text.slice(i, end + 1);
-      i = end;
-    } else if (c === '{' || c === '[') {
-      let next = i + 1;
-      while (next < text.length && isSpace(text[next])) next++;
-      if (text[next] === (c === '{' ? '}' : ']')) {
-        out += c + text[next]; // empty: {} or []
-        i = next;
-      } else {
-        depth++;
-        out += c + newline();
-      }
-    } else if (c === '}' || c === ']') {
-      depth--;
-      out += newline() + c;
-    } else if (c === ',') {
-      out += `,${newline()}`;
-    } else if (c === ':') {
-      out += ': ';
-    } else if (!isSpace(c)) {
-      out += c;
-    }
-  }
-  return out;
-}
-
-export function debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number) {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  const wrapped = (...args: A) => {
-    clearTimeout(t);
-    t = setTimeout(() => fn(...args), ms);
-  };
-  wrapped.cancel = () => clearTimeout(t);
-  return wrapped;
+  // Combining marks (Hindi, Arabic vowels, separate accents) belong to their word.
+  const word = /[\p{L}\p{N}][\p{L}\p{N}\p{M}'’]*/gu;
+  let n = 0;
+  while (word.exec(text)) n++;
+  return n;
 }
 
 export function downloadBlob(blob: Blob, filename: string) {
@@ -272,21 +222,10 @@ export function safeName(name: string, fallback = 'Untitled'): string {
   return cleaned && !/^\.+$/.test(cleaned) ? cleaned : fallback;
 }
 
-export function uploadSafeName(name: string): string {
-  return (
-    name
-      .normalize('NFKD')
-      // Letters and digits of any script (a name in Arabic or Chinese keeps its name), not symbols.
-      .replace(/[^\p{L}\p{N}_.\- ]+/gu, '')
-      .trim()
-      .replace(/\s+/g, '-')
-      .slice(0, 120) || 'file'
-  );
-}
+export { uploadSafeName } from '../../shared/fileName';
 
 /** Search snippet (with \u0001 / \u0002 match markers) as safe HTML without Markdown punctuation. */
-// What starts a line of Markdown: quote markers, a callout's [!kind], a heading's hashes or a list
-// marker, and a task's box. Each part starts with a different character, so it's read one way only.
+// Quote markers, callout [!kind], heading or list marker, task box; each part has a distinct first char.
 const LINE_START = /^[ \t]*(?:>[ \t]*)*(?:\[![^\]\n]*\][+-]?[ \t]*)?(?:(?:#{1,6}|[-*+]|\d{1,9}[.)])[ \t]+)?(?:\[[ xX]\](?:[ \t]+|$))?/gm;
 
 export function snippetToHtml(snippet: string): string {
@@ -295,10 +234,8 @@ export function snippetToHtml(snippet: string): string {
   const plain = snippet
     .replace(/\$\$([^$]+?)\$\$/g, (_m, t: string) => ` ${tex(t)} `)
     .replace(/(^|[^\\$\w])\$(?=\S)([^$\n]*?\S)\$(?![\w$])/g, (_m, before: string, t: string) => `${before}${tex(t)}`)
-    // Line by line (a snippet keeps its line breaks until the end): table rows by their cells, then
-    // each line's markers. A snippet starting mid-line starts with "…", so it isn't taken for one.
+    // Line breaks are kept until the end, so these work per line; a mid-line start begins with "…".
     .replace(/^[ \t]*\|[ \t|:-]+$/gm, '')
-    // A row starts or ends with a pipe (a snippet can start or end partway through one, with "…").
     .replace(/^(?:[ \t]*\|.*|.*\|[ \t]*…?)$/gm, (row) => row.replace(/\\\|/g, '\u0000').replace(/\|/g, ' ').replace(/\u0000/g, '|'))
     // A code fence's own line ("```ts") says nothing; the code inside can be what matched.
     .replace(/^[ \t]*(?:>[ \t]*)*(?:`{3,}|~{3,}).*$/gm, '')
@@ -320,4 +257,29 @@ export function snippetToHtml(snippet: string): string {
 
 export function noteTitle(title: string | undefined | null): string {
   return title && title.trim() ? title : 'Untitled';
+}
+
+/** A task's dates as they're written in a note: "due:2026-11-20" or "📅 2026-11-20", and ✅ or done: the same. */
+const TASK_DATE = /(📅️?|✅️?|\b(?:due|done):)[ \t]*(\d{4})-(\d{2})-(\d{2})\b/gu;
+
+/** A note's preview without a leading repeat of its title, its tasks' dates in words ("due Nov 20"); done at display so existing notes benefit too. */
+export function previewOf(title: string | undefined | null, excerpt: string | undefined | null): string {
+  return withoutTitle(title, excerpt).replace(TASK_DATE, (written, field: string, y: string, m: string, d: string) => {
+    const date = new Date(Number(y), Number(m) - 1, Number(d));
+    // Not a day on the calendar (2026-02-30): as written, so it can be put right.
+    if (todayIso(date) !== `${y}-${m}-${d}`) return written;
+    const thisYear = date.getFullYear() === new Date().getFullYear();
+    return `${field.replace(':', '')} ${dateFormat({ month: 'short', day: 'numeric', ...(thisYear ? {} : { year: 'numeric' }) }).format(date)}`;
+  });
+}
+
+function withoutTitle(title: string | undefined | null, excerpt: string | undefined | null): string {
+  const text = excerpt ?? '';
+  const t = (title ?? '').trim();
+  if (!t || text.length < t.length) return text;
+  if (titleCollator.compare(text.slice(0, t.length), t) !== 0) return text;
+  const rest = text.slice(t.length);
+  // Only a whole title: "Plan" doesn't come off "Planning the week".
+  if (rest && !/^[\s.:,;!?\-–—]/.test(rest)) return text;
+  return rest.replace(/^[\s.:,;!?\-–—]+/, '');
 }

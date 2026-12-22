@@ -10,13 +10,16 @@
 import { api } from './api';
 import { decryptingAssets, hydrateAssets } from './assets';
 import { knownText } from './liveEdit';
-import { renderMarkdown, type RenderEnv } from './markdown';
+import { extractHeadings, headingSlug, renderMarkdown, type RenderEnv } from './markdown';
 import { hydrateMermaid } from './mermaid';
 import { useApp } from './store';
 import { noteTitle, slugify } from './utils';
 
 /** How many embeds deep: a note embedding one that embeds another, and no further. */
 export const MAX_EMBED_DEPTH = 3;
+
+/** How many a note shows in all: three levels of a dozen each would be 1,884 notes rendered, enough to stop the page. */
+const MAX_EMBEDS = 100;
 
 /** Notes being fetched, by id and the version the note list shows (so each is fetched once). */
 const fetching = new Map<string, Promise<string | null>>();
@@ -42,51 +45,27 @@ export async function noteText(id: string): Promise<{ content: string; version: 
 }
 
 /**
- * The part of `md` under the heading named `heading` (by its words, as links name it): from that
- * heading to the next one at its level or above. Null if there's no such heading.
+ * The part of `md` under the heading named `heading` (by its words, as links name it, or by its id, as
+ * a link's address has it): from that heading to the next one at its level or above. Headings are
+ * those reading view finds (underlined, indented, in a quote or callout) and are matched as their ids
+ * are made, so a link reaches the same heading here as there. Null if there's no such heading.
  */
 export function noteSection(md: string, heading: string): string | null {
-  const want = slugify(heading);
-  const lines = md.split('\n');
-  let fence: string | null = null;
-  let start = -1;
-  let level = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const f = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (f) {
-      if (!fence) fence = f[1][0];
-      else if (f[1][0] === fence) fence = null;
-      continue;
-    }
-    if (fence) continue;
-    const h = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
-    if (!h) continue;
-    if (start < 0) {
-      if (slugify(h[2]) === want) {
-        start = i;
-        level = h[1].length;
-      }
-    } else if (h[1].length <= level) {
-      return lines.slice(start, i).join('\n').trimEnd();
-    }
-  }
-  return start < 0 ? null : lines.slice(start).join('\n').trimEnd();
-}
-
-/** The first `limit` characters of `md` or so, cut at the end of a line, with "…" if anything's left. */
-function shorten(md: string, limit: number): string {
-  if (md.length <= limit) return md;
-  const cut = md.lastIndexOf('\n', limit);
-  return `${md.slice(0, cut > limit / 2 ? cut : limit).trimEnd()}\n\n…`;
+  const want = headingSlug(heading);
+  const headings = extractHeadings(md);
+  // By its words first; a repeated heading's own id ("step-2") as well.
+  let at = headings.findIndex((h) => slugify(h.text) === want);
+  if (at < 0) at = headings.findIndex((h) => h.id === `h-${want}`);
+  if (at < 0) return null;
+  const { line, level } = headings[at];
+  const end = headings.slice(at + 1).find((h) => h.level <= level)?.line;
+  // Lines counted as the renderer counts them (a lone \r ends one too).
+  return md.split(/\r\n?|\n/).slice(line, end).join('\n').trimEnd();
 }
 
 export interface PartOptions {
   resolveTitle: RenderEnv['resolveTitle'];
-  breaks: boolean;
   remoteImages: 'load' | 'ask';
-  /** Show only about this much of the text (a preview). */
-  limit?: number;
 }
 
 /** A note (or one heading's part of it) rendered to show inside another, read-only. Null if it can't be read. */
@@ -99,13 +78,12 @@ export async function renderNotePart(
   if (!text) return null;
   const section = heading ? noteSection(text.content, heading) : text.content;
   if (section === null) return { html: '', version: text.version, found: false };
-  const source = opts.limit ? shorten(section, opts.limit) : section;
   const env: RenderEnv = { resolveTitle: opts.resolveTitle, drawingRevs: useApp.getState().drawingRevs, headings: [] };
-  let html = renderMarkdown(source, env, { breaks: opts.breaks, remoteImages: opts.remoteImages, assets: decryptingAssets() ? 'decrypt' : 'load' });
+  let html = renderMarkdown(section, env, { remoteImages: opts.remoteImages, assets: decryptingAssets() ? 'decrypt' : 'load' });
   if (env.pending) {
     // Maths or code colours still loading: once in, rendered again (or as it is, if they can't load).
     await env.pending.catch(() => undefined);
-    html = renderMarkdown(source, env, { breaks: opts.breaks, remoteImages: opts.remoteImages, assets: decryptingAssets() ? 'decrypt' : 'load' });
+    html = renderMarkdown(section, env, { remoteImages: opts.remoteImages, assets: decryptingAssets() ? 'decrypt' : 'load' });
   }
   return { html: readOnly(html), version: text.version, found: true };
 }
@@ -119,10 +97,12 @@ function readOnly(html: string): string {
     box.disabled = true;
     box.removeAttribute('data-task-line');
   }
-  // Editing a diagram or drawing from here would change lines of this note, not that one.
-  for (const button of root.querySelectorAll('[data-action="edit-mermaid"], [data-action="edit-drawing"]')) button.remove();
+  // Editing a drawing from here would change lines of this note, not that one.
+  for (const button of root.querySelectorAll('[data-action="edit-drawing"]')) button.remove();
   // Its headings aren't this note's: not in its outline, or where its #links go.
   for (const el of root.querySelectorAll('[id]')) el.removeAttribute('id');
+  // So its #links (footnotes, [[#Heading]]) would jump to this note's instead. A link that makes a note stays.
+  for (const a of root.querySelectorAll('a[href^="#"]:not([data-wikilink-new])')) a.removeAttribute('href');
   for (const el of root.querySelectorAll('[data-line], [data-line-end]')) {
     el.removeAttribute('data-line');
     el.removeAttribute('data-line-end');
@@ -130,10 +110,12 @@ function readOnly(html: string): string {
   return t.innerHTML;
 }
 
-export interface EmbedOptions extends Omit<PartOptions, 'limit'> {
+export interface EmbedOptions extends PartOptions {
   theme: 'light' | 'dark';
   /** The note these are in, and those around it: none is shown inside itself. */
   within: string[];
+  /** Embeds this showing may still render, shared by every level of it (MAX_EMBEDS). */
+  budget?: { left: number };
 }
 
 /**
@@ -141,25 +123,37 @@ export interface EmbedOptions extends Omit<PartOptions, 'limit'> {
  * then theirs, up to MAX_EMBED_DEPTH. One that can't be (offline, deleted, too deep, itself) stays a link.
  */
 export async function hydrateEmbeds(root: ParentNode, opts: EmbedOptions, depth = 1): Promise<void> {
+  const budget = opts.budget ?? { left: MAX_EMBEDS };
   const spans = Array.from(root.querySelectorAll<HTMLElement>('span.kb-embed[data-embed-id]')).filter(
     // Only this level's: those inside a filled one are its own, filled with it.
     (el) => el.parentElement?.closest('.kb-embed-body') === (root instanceof Element ? root.closest('.kb-embed-body') : null),
   );
-  await Promise.all(spans.map((span) => fill(span, opts, depth)));
+  await Promise.all(spans.map((span) => fill(span, { ...opts, budget }, depth)));
 }
 
-async function fill(span: HTMLElement, opts: EmbedOptions, depth: number) {
+async function fill(span: HTMLElement, opts: EmbedOptions & { budget: { left: number } }, depth: number) {
   const id = span.dataset.embedId!;
   const heading = span.dataset.embedHeading ?? null;
-  if (depth > MAX_EMBED_DEPTH || opts.within.includes(id)) {
-    span.classList.add('is-unshown');
-    span.title = opts.within.includes(id) ? 'This note is already shown here' : 'Shown in its own note (embedded too deeply here)';
+  const inside = { ...opts, within: [...opts.within, id] };
+  const listed = useApp.getState().notes[id];
+  const version = listed && (knownText(id)?.version ?? listed.version);
+  // Shown already: only the ones inside it may have changed since.
+  if (listed && span.dataset.embedShown === String(version)) {
+    const body = span.querySelector('.kb-embed-body');
+    if (body) await hydrateEmbeds(body, inside, depth + 1);
     return;
   }
-  const listed = useApp.getState().notes[id];
+  if (depth > MAX_EMBED_DEPTH || opts.within.includes(id) || opts.budget.left <= 0) {
+    span.classList.add('is-unshown');
+    span.title = opts.within.includes(id)
+      ? 'This note is already shown here'
+      : depth > MAX_EMBED_DEPTH
+        ? 'Shown in its own note (embedded too deeply here)'
+        : 'Shown in its own note (this one shows too many)';
+    return;
+  }
   if (!listed || listed.deleted_at) return;
-  const version = knownText(id)?.version ?? listed.version;
-  if (span.dataset.embedShown === String(version)) return;
+  opts.budget.left--;
   const part = await renderNotePart(id, heading, opts);
   if (!part || !span.isConnected) return;
   const title = `${noteTitle(listed.title)}${heading ? ` › ${heading}` : ''}`;
@@ -184,5 +178,5 @@ async function fill(span: HTMLElement, opts: EmbedOptions, depth: number) {
   span.dataset.embedShown = String(part.version);
   hydrateAssets(body);
   void hydrateMermaid(body, opts.theme);
-  await hydrateEmbeds(body, { ...opts, within: [...opts.within, id] }, depth + 1);
+  await hydrateEmbeds(body, inside, depth + 1);
 }

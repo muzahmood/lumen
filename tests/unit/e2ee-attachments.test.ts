@@ -1,23 +1,20 @@
 // @vitest-environment jsdom
 /**
- * Uploads and drawings in an encrypted library (src/lib/e2ee.ts, src/lib/api.ts): encrypting those
- * saved before encryption (encryptAttachments), each one's own key bound to its id (and a drawing's to
- * one save), and a device that has seen them all encrypted refusing any that arrive unencrypted. The
- * basics of sealing and opening one file are in attachments.test.ts; this goes further. A stand-in
- * server keeps files and drawings in memory.
+ * Uploads and drawings (src/lib/e2ee.ts, src/lib/api.ts): each one's own key bound to its id (and a
+ * drawing's to one save), and any that arrive unencrypted refused. The basics of sealing and opening one
+ * file are in attachments.test.ts; this goes further. A stand-in server keeps files and drawings in memory.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decryptText, encryptBytes, encryptText, newMasterKey, toBase64Url } from '../../src/lib/crypto';
 import type { Codec } from '../../src/lib/api';
+import { json, NOW } from './cov-helpers';
 
 let apiMod: typeof import('../../src/lib/api');
 let e2ee: typeof import('../../src/lib/e2ee');
 let key: CryptoKey;
 let codec: Codec;
 
-const NOW = 1_700_000_000_000;
 const utf8 = new TextEncoder();
-const text = (b: Uint8Array) => new TextDecoder().decode(b);
 
 interface SFile {
   id: string;
@@ -41,42 +38,22 @@ let files: SFile[];
 let drawings: SDrawing[];
 /** Uploaded parts of drawing revisions not yet committed. */
 let parts: Map<string, Uint8Array>;
-let on: boolean;
 const calls = new Map<string, number>();
-let breakAt: Map<string, number>;
-let before: (route: string) => void;
-const writes: Array<{ route: string; headers: Record<string, string>; body: unknown }> = [];
 
-const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const notFound = () => json({ error: 'not_found', message: 'Not found.' }, 404);
+const notFound = () => json(404, { error: 'not_found', message: 'Not found.' });
 const bytesOf = async (body: unknown) => (body instanceof Blob ? new Uint8Array(await body.arrayBuffer()) : utf8.encode(String(body)));
 
 async function server(path: string, init: RequestInit = {}): Promise<Response> {
   const url = new URL(path, 'http://localhost');
   const method = init.method ?? 'GET';
   const p = url.pathname;
-  const headers = (init.headers ?? {}) as Record<string, string>;
   const shape = p.replace(/\/api\/(files|drawings)\/[A-Za-z0-9_-]+/, '/api/$1/:id');
   const route = `${method} ${shape}`;
   const n = (calls.get(route) ?? 0) + 1;
   calls.set(route, n);
-  if (breakAt.get(route) === n) throw new TypeError('Failed to fetch');
-  before(route);
-  if (method !== 'GET') writes.push({ route: `${method} ${p}`, headers, body: init.body });
 
-  if (route === 'GET /api/bootstrap') {
-    return json({
-      me: {},
-      notes: [],
-      folders: [],
-      encryption: on
-        ? { on: true, pending: { notes: 0, versions: 0, folders: 0 }, gen: 0, attachments: { files: files.filter((f) => !f.enc).length, drawings: drawings.filter((d) => !d.enc).length } }
-        : { on: false, pending: null },
-      serverTime: NOW,
-    });
-  }
   if (route === 'GET /api/files') {
-    return json({ files: files.map((f) => ({ id: f.id, note_id: null, name: f.enc ? '' : f.name, mime: f.enc ? 'application/octet-stream' : f.mime, size: f.body?.length ?? 0, storage: 'kv', created_at: NOW, enc: f.enc, sealed: f.sealed, url: `/api/files/${f.id}` })) });
+    return json(200, { files: files.map((f) => ({ id: f.id, note_id: null, name: f.enc ? '' : f.name, mime: f.enc ? 'application/octet-stream' : f.mime, size: f.body?.length ?? 0, storage: 'kv', created_at: NOW, enc: f.enc, sealed: f.sealed, url: `/api/files/${f.id}` })) });
   }
   const fileId = /^\/api\/files\/([A-Za-z0-9_-]+)/.exec(p)?.[1];
   if (fileId && method === 'GET') {
@@ -87,19 +64,12 @@ async function server(path: string, init: RequestInit = {}): Promise<Response> {
     else h['content-disposition'] = `inline; filename*=UTF-8''${encodeURIComponent(f.name)}`;
     return new Response(f.body as BodyInit, { headers: h });
   }
-  if (fileId && method === 'PUT' && p.endsWith('/seal')) {
-    const f = files.find((x) => x.id === fileId);
-    if (!f) return notFound();
-    if (f.enc) return json({ sealed: false });
-    Object.assign(f, { enc: true, sealed: headers['x-kb-sealed'], kgen: Number(headers['x-kb-kgen']), body: await bytesOf(init.body), name: '', mime: 'application/octet-stream' });
-    return json({ sealed: true });
-  }
   if (fileId && method === 'DELETE') {
     files = files.filter((x) => x.id !== fileId);
-    return json({ ok: true });
+    return json(200, { ok: true });
   }
   if (route === 'GET /api/drawings') {
-    return json({ drawings: drawings.map((d) => ({ id: d.id, note_id: null, rev: d.rev, storage: 'kv', size: 1, created_at: NOW, updated_at: NOW, enc: d.enc })) });
+    return json(200, { drawings: drawings.map((d) => ({ id: d.id, note_id: null, rev: d.rev, storage: 'kv', size: 1, created_at: NOW, updated_at: NOW, enc: d.enc })) });
   }
   const drawing = /^\/api\/drawings\/([A-Za-z0-9_-]+)(\.svg|\/scene|\/blob\/(scene|svg))?$/.exec(p);
   if (drawing && method === 'GET') {
@@ -110,22 +80,21 @@ async function server(path: string, init: RequestInit = {}): Promise<Response> {
   }
   if (drawing?.[3] && method === 'PUT') {
     parts.set(`${drawing[1]}:${url.searchParams.get('rev')}:${drawing[3]}`, await bytesOf(init.body));
-    return json({ ok: true });
+    return json(200, { ok: true });
   }
   if (drawing && !drawing[2] && method === 'PUT') {
     const body = JSON.parse(init.body as string);
     const d = drawings.find((x) => x.id === drawing[1]);
-    if (on && body.enc !== true) return json({ error: 'encryption_required', message: 'Encrypted only.' }, 409);
-    if (d && 'base_rev' in body && body.base_rev !== d.rev) return json({ error: 'drawing_conflict', message: 'Saved elsewhere.' }, 409);
+    if (body.enc !== true) return json(409, { error: 'encryption_required', message: 'Encrypted only.' });
+    if (d && 'base_rev' in body && body.base_rev !== d.rev) return json(409, { error: 'drawing_conflict', message: 'Saved elsewhere.' });
     const next: SDrawing = { id: drawing[1], rev: body.rev, enc: body.enc === true, sealed: body.sealed, scene: parts.get(`${drawing[1]}:${body.rev}:scene`)!, svg: parts.get(`${drawing[1]}:${body.rev}:svg`)! };
     drawings = [...drawings.filter((x) => x.id !== next.id), next];
-    return json({ id: next.id, rev: next.rev, enc: next.enc });
+    return json(200, { id: next.id, rev: next.rev, enc: next.enc });
   }
   if (drawing && method === 'DELETE') {
     drawings = drawings.filter((x) => x.id !== drawing[1]);
-    return json({ ok: true });
+    return json(200, { ok: true });
   }
-  if (route === 'POST /api/cache/clear') return json({ ok: true });
   return notFound();
 }
 
@@ -134,8 +103,6 @@ function plainAttachments(nFiles: number, nDrawings: number) {
   drawings = Array.from({ length: nDrawings }, (_, i) => ({ id: `draw00000${i}`, rev: `rev${i}`, enc: false, scene: utf8.encode(`{"secret floor plan":${i}}`), svg: utf8.encode(`<svg>secret floor plan ${i}</svg>`) }));
 }
 
-const PLAIN = /passport|secret floor plan/;
-const stored = () => [...files.map((f) => f.body), ...drawings.flatMap((d) => [d.scene, d.svg])].map((b) => (b ? text(b) : '')).join('\n');
 
 beforeEach(async () => {
   localStorage.clear();
@@ -148,11 +115,7 @@ beforeEach(async () => {
   files = [];
   drawings = [];
   parts = new Map();
-  on = true;
   calls.clear();
-  breakAt = new Map();
-  before = () => undefined;
-  writes.length = 0;
   vi.stubGlobal('fetch', vi.fn(server));
 });
 
@@ -161,81 +124,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('encrypting files and drawings saved before encryption', () => {
-  it('encrypts each under its own id, sending only ciphertext, and they open as they were', async () => {
-    plainAttachments(3, 2);
-    const progress: Array<[number, number]> = [];
-    expect(await e2ee.encryptAttachments((d, t) => void progress.push([d, t]))).toEqual({ missing: 0 });
-    expect(files.every((f) => f.enc) && drawings.every((d) => d.enc)).toBe(true);
-    expect(stored()).not.toMatch(PLAIN);
-    for (const w of writes) expect(JSON.stringify(w.headers) + (typeof w.body === 'string' ? w.body : '')).not.toMatch(PLAIN);
-    expect(progress.at(-1)).toEqual([1, 1]);
-
-    for (const [i, f] of files.entries()) {
-      const got = await apiMod.api.fileBlob(f.id);
-      expect(got).toMatchObject({ name: `passport scan ${i}.png`, mime: 'image/png' });
-      expect(text(new Uint8Array(await got.blob.arrayBuffer()))).toBe(`PNG passport bytes ${i}`);
-    }
-    expect(await apiMod.api.drawingPart('draw000001', 'svg')).toBe('<svg>secret floor plan 1</svg>');
-    expect(await apiMod.api.getDrawingScene('draw000000')).toEqual({ 'secret floor plan': 0 });
-    // Each under a key of its own.
-    const keys = await Promise.all(files.map(async (f) => JSON.parse(await decryptText(key, f.sealed!, `lumen/1/file/${f.id}/meta`)).k));
-    expect(new Set(keys).size).toBe(3);
-    // Once nothing is left unencrypted the device remembers it.
-    await apiMod.api.bootstrap();
-    expect(apiMod.attachmentsEncrypted()).toBe(true);
-  });
-
-  it('removes and counts a file whose bytes were already gone, but not one another device encrypted meanwhile', async () => {
-    plainAttachments(3, 0);
-    files[0].body = null;
-    let raced = false;
-    before = (route) => {
-      // Another device encrypts file 1 just after this one listed it.
-      if (route === 'GET /api/files/:id' && !raced && calls.get(route) === 2) {
-        raced = true;
-        Object.assign(files.find((f) => f.id === 'file000001')!, { enc: true, sealed: 'e1:fromotherdevice', body: null });
-      }
-    };
-    expect(await e2ee.encryptAttachments(() => undefined)).toEqual({ missing: 1 });
-    expect(files.map((f) => f.id)).toEqual(['file000001', 'file000002']);
-    expect(files[0].sealed).toBe('e1:fromotherdevice');
-    expect(files[1].enc).toBe(true);
-  });
-
-  it('picks up where it left off after an interruption', async () => {
-    plainAttachments(4, 1);
-    breakAt.set('PUT /api/files/:id/seal', 3);
-    await expect(e2ee.encryptAttachments(() => undefined)).rejects.toThrow(/reach the server/);
-    expect(files.map((f) => f.enc)).toEqual([true, true, false, false]);
-    writes.length = 0;
-    await e2ee.encryptAttachments(() => undefined);
-    expect(writes.filter((w) => w.route.endsWith('/seal')).map((w) => w.route)).toEqual(['PUT /api/files/file000002/seal', 'PUT /api/files/file000003/seal']);
-    expect(stored()).not.toMatch(PLAIN);
-  });
-
-  it('leaves a drawing saved meanwhile on another device as that device saved it', async () => {
-    plainAttachments(0, 1);
-    const theirs = await codec.sealDrawing('draw000000', { scene: '{"theirs":1}', svg: '<svg>theirs</svg>' });
-    before = (route) => {
-      if (route === 'PUT /api/drawings/:id' && !drawings[0].enc) {
-        drawings[0] = { id: 'draw000000', rev: 'theirs1', enc: true, sealed: theirs.sealed, scene: theirs.scene, svg: theirs.svg };
-      }
-    };
-    await e2ee.encryptAttachments(() => undefined);
-    expect(drawings[0].rev).toBe('theirs1');
-    expect(await apiMod.api.drawingPart('draw000000', 'svg')).toBe('<svg>theirs</svg>');
-  });
-
-  it('needs the library unlocked, and encryption on', async () => {
-    plainAttachments(1, 0);
-    on = false;
-    await expect(e2ee.encryptAttachments(() => undefined)).rejects.toThrow(/isn’t on/);
-    apiMod.setCodec(null);
-    await expect(e2ee.encryptAttachments(() => undefined)).rejects.toThrow('Locked');
-    expect(files[0].enc).toBe(false);
-  });
-});
 
 describe('a file’s own key', () => {
   async function upload(id: string, content: string, name: string) {
@@ -296,30 +184,14 @@ describe('a drawing’s own key', () => {
   });
 });
 
-describe('once every file and drawing is known to be encrypted', () => {
-  it('the device remembers it across page loads and refuses one that arrives unencrypted', async () => {
-    plainAttachments(1, 1);
-    await e2ee.encryptAttachments(() => undefined);
-    await apiMod.api.bootstrap();
-    expect(localStorage.getItem('kb.vault.attachments')).toBe('1');
 
-    // A page load later, the server serves plaintext again.
-    vi.resetModules();
-    apiMod = await import('../../src/lib/api');
-    e2ee = await import('../../src/lib/e2ee');
-    apiMod.setCodec(e2ee.createCodec(key));
+describe('unencrypted files and drawings', () => {
+  it('are refused, even after a fresh try past copies kept on the device', async () => {
     plainAttachments(1, 1);
     await expect(apiMod.api.fileBlob('file000000')).rejects.toMatchObject({ code: 'unencrypted' });
     await expect(apiMod.api.drawingPart('draw000000', 'scene')).rejects.toMatchObject({ code: 'unencrypted' });
     expect((await apiMod.api.assetBytes('/api/files/file000000/x.png').catch((e) => e)).code).toBe('unencrypted');
-  });
-
-  it('a device that hasn’t seen them all encrypted still shows the ones left', async () => {
-    plainAttachments(1, 0);
-    files.push({ id: 'filex00001', name: '', mime: 'application/octet-stream', enc: true, sealed: 'e1:x', body: utf8.encode('x') });
-    await apiMod.api.bootstrap();
-    expect(apiMod.attachmentsEncrypted()).toBe(false);
-    expect((await apiMod.api.fileBlob('file000000')).name).toBe('passport scan 0.png');
+    expect(calls.get('GET /api/files/:id')).toBe(4);
   });
 });
 
@@ -403,7 +275,6 @@ describe('showing attachments on the device (assets.ts)', () => {
   it('says why an attachment can’t be shown', async () => {
     await upload('lockeda001', 'x', 'x.png', 'image/png');
     files.push({ id: 'plaina0001', name: 'p.png', mime: 'image/png', enc: false, body: utf8.encode('p') });
-    localStorage.setItem('kb.vault.attachments', '1');
     const why = (src: string) => assets.resolveAsset(src).then(() => 'shown', assets.assetError);
     expect(await why('/api/files/plaina0001')).toBe('Unencrypted file (not shown)');
     expect(await why('/api/files/missing001')).toBe('File not found');

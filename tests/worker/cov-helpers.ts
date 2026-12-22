@@ -1,61 +1,10 @@
 /**
- * Helpers for the cov-*.test.ts files: an R2 bucket kept in memory (the test config binds none), and a
- * database that answers chosen queries differently, to play out races and failures the real one
+ * Helpers for the cov-*.test.ts files: a database that answers chosen queries differently, to play out races and failures the real one
  * can't be made to produce on demand.
  */
 import { env } from 'cloudflare:workers';
 import { withEnv } from './api-helpers';
 import { LOCAL } from './helpers';
-
-/** Just enough of R2Bucket for worker/storage.ts and the backups, keeping objects in memory. */
-export class MemoryR2 {
-  objects = new Map<string, { bytes: Uint8Array; type?: string; meta?: Record<string, string>; uploaded: Date }>();
-  failDelete = false;
-  deleted: string[] = [];
-
-  async put(
-    key: string,
-    body: ReadableStream | ArrayBuffer | string,
-    opts?: { httpMetadata?: { contentType?: string }; customMetadata?: Record<string, string> },
-  ) {
-    const bytes = new Uint8Array(await new Response(body as BodyInit).arrayBuffer());
-    this.objects.set(key, { bytes, type: opts?.httpMetadata?.contentType, meta: opts?.customMetadata, uploaded: new Date() });
-    return {};
-  }
-
-  async list(opts: { prefix?: string } = {}) {
-    const objects = [...this.objects]
-      .filter(([key]) => key.startsWith(opts.prefix ?? ''))
-      .map(([key, o]) => ({ key, size: o.bytes.length, uploaded: o.uploaded, customMetadata: o.meta ?? {} }));
-    return { objects, truncated: false };
-  }
-
-  /** The ranges asked for, in order. */
-  ranges: Array<{ offset: number; length: number }> = [];
-
-  async get(key: string, opts?: { range?: { offset: number; length: number } }) {
-    const o = this.objects.get(key);
-    if (!o) return null;
-    if (opts?.range) this.ranges.push(opts.range);
-    const bytes = opts?.range ? o.bytes.slice(opts.range.offset, opts.range.offset + opts.range.length) : o.bytes;
-    return { body: new Response(bytes as BodyInit).body, size: o.bytes.length };
-  }
-
-  async delete(keys: string | string[]) {
-    if (this.failDelete) throw new Error('R2 is unavailable');
-    for (const key of Array.isArray(keys) ? keys : [keys]) {
-      this.deleted.push(key);
-      this.objects.delete(key);
-    }
-  }
-
-  text(key: string) {
-    const o = this.objects.get(key);
-    return o ? new TextDecoder().decode(o.bytes) : null;
-  }
-}
-
-export const asBucket = (r2: MemoryR2) => r2 as unknown as R2Bucket;
 
 /**
  * The real database, except that a statement whose SQL passes `match` gets `answer` in place of its
@@ -82,6 +31,36 @@ export function divertedDb(match: (sql: string) => boolean, answer: unknown, tim
           }
           return target.prepare(sql);
         };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  }) as D1Database;
+}
+
+/**
+ * The real database, except that statements whose SQL passes `match` fail when they're run, on their
+ * own or in a batch (which then fails whole, as D1's does): a write that doesn't get through.
+ */
+export function failingDb(match: (sql: string) => boolean, error = new Error('D1_ERROR: Network connection lost.')): D1Database {
+  const failing = new WeakSet<object>();
+  const wrap = (stmt: D1PreparedStatement): D1PreparedStatement => {
+    const out = new Proxy(stmt, {
+      get(target, prop) {
+        if (prop === 'bind') return (...values: unknown[]) => wrap(target.bind(...values));
+        if (prop === 'first' || prop === 'run' || prop === 'all' || prop === 'raw') return () => Promise.reject(error);
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    failing.add(out);
+    return out;
+  };
+  return new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === 'prepare') return (sql: string) => (match(sql) ? wrap(target.prepare(sql)) : target.prepare(sql));
+      if (prop === 'batch') {
+        return (stmts: D1PreparedStatement[]) => (stmts.some((s) => failing.has(s)) ? Promise.reject(error) : target.batch(stmts));
       }
       const value = Reflect.get(target, prop);
       return typeof value === 'function' ? value.bind(target) : value;

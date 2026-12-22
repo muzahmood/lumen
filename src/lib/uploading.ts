@@ -9,12 +9,13 @@ import { newId } from './utils';
 /** Past this, an upload that hasn't replaced its placeholder never will. */
 const GIVE_UP_MS = 60 * 60_000;
 
-/** A placeholder: an image's (!) or a file's, the file's name, and a token (start time in base 36, and a random part). */
+/** A placeholder: the file's name and a token (start time in base 36, and a random part); older versions marked an image's (!). */
 const PLACEHOLDER = /!?\[Uploading ([^\]\n]*)…\]\(#upload-([0-9a-z]{6,12}-)?[A-Za-z0-9]{4,8}\)\n?/g;
 
-export function uploadPlaceholder(file: { name: string; type: string }, now = Date.now()): string {
+export function uploadPlaceholder(file: { name: string }, now = Date.now()): string {
   const label = file.name.replace(/[[\]()]/g, '') || 'file';
-  return `${file.type.startsWith('image/') ? '!' : ''}[Uploading ${label}…](#upload-${now.toString(36)}-${newId(4)})`;
+  // A link, not an image: as a picture its address (this page) would be loaded, or refused under Ask first.
+  return `[Uploading ${label}…](#upload-${now.toString(36)}-${newId(4)})`;
 }
 
 /**

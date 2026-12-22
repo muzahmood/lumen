@@ -429,13 +429,4 @@ describe('the lightbox', () => {
     await settle();
     expect(queryByName('Open original', 'a')).toBeNull();
   });
-
-  it('shows a diagram without an Open original link', async () => {
-    await mount(<Lightbox />);
-    await act(async () => useApp.setState({ lightbox: { kind: 'svg', html: '<svg role="img" aria-label="Flow"><g></g></svg>' } }));
-    const d = dialog()!;
-    expect(d.querySelector('.lightbox-svg svg')).not.toBeNull();
-    expect(nameOf(d)).not.toBe('');
-    expect(queryByName('Open original', 'a')).toBeNull();
-  });
 });

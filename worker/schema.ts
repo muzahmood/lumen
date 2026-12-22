@@ -1,8 +1,4 @@
-/**
- * Schema migrations. The Worker applies these on first use, so a fresh D1
- * database needs no manual setup. Each inner array runs as one atomic batch.
- * Never edit a released migration; append a new one instead.
- */
+/** Applied on first use, each inner array as one atomic batch. Never edit a released migration; append a new one. */
 const MIGRATIONS: string[][] = [
   [
     `CREATE TABLE IF NOT EXISTS folders (
@@ -148,11 +144,13 @@ const MIGRATIONS: string[][] = [
   // 6: the ids of the last few saves that changed each note's text (a JSON array, oldest first). A
   // device whose save landed but never heard back (a phone that locked, a dropped connection) can then
   // tell, when its next save is refused, that the note was built on its own text rather than changed
-  // without it, and needn't ask which version to keep.
+  // without it, and needn't ask which version to keep. No longer read or written: a 409 is now settled by
+  // merging or by which edit is later, for which a landed save is simply the other side.
   [`ALTER TABLE notes ADD COLUMN saves TEXT NOT NULL DEFAULT '[]'`],
   // 7: blobs (uploads, drawing parts) waiting to be deleted from KV or R2, each from `due` on: listed
   // before they're deleted and taken off once they're gone, so a delete that fails (or a Worker stopped
-  // partway) is tried again by the nightly job rather than leaving the blob in storage for good.
+  // partway) is tried again by the nightly job rather than leaving the blob in storage for good. Dropped
+  // by 11: deletes now go straight to storage.
   [
     `CREATE TABLE IF NOT EXISTS blob_gc (
       key TEXT PRIMARY KEY,
@@ -160,6 +158,45 @@ const MIGRATIONS: string[][] = [
       due INTEGER NOT NULL
     )`,
     `CREATE INDEX IF NOT EXISTS blob_gc_due_idx ON blob_gc(due)`,
+  ],
+  // 8: whether encryption is on (encryptionOn in util.ts) is asked on every save of an unencrypted
+  // note, upload and settings change, and part of the answer is whether any folder is encrypted: from
+  // this index that's one row read, not every folder.
+  [`CREATE INDEX IF NOT EXISTS folders_enc_idx ON folders(enc)`],
+  // 9: a token for the note list (/bootstrap), new whenever anything the list shows changes: a note or
+  // folder made or deleted, or any column the list sends of one (META_COLUMNS, and the folders'). Kept by
+  // the database, so no route can forget it. The app asks for the list only if it changed (its ETag),
+  // and this token is read first: while it's the same, the list itself isn't read at all, a few rows
+  // rather than every note on each return to the app. Random rather than counted, so a database put back
+  // to an earlier point (D1 Time Travel) can't bring back a token over different notes.
+  [
+    `INSERT INTO kb_meta (key, value) VALUES ('list_rev', lower(hex(randomblob(8)))) ON CONFLICT(key) DO NOTHING`,
+    ...(['notes_rev_ai AFTER INSERT ON notes', 'notes_rev_ad AFTER DELETE ON notes', 'folders_rev_ai AFTER INSERT ON folders', 'folders_rev_ad AFTER DELETE ON folders',
+      'notes_rev_au AFTER UPDATE OF folder_id, title, excerpt, info, tags, pinned, version, created_at, updated_at, deleted_at, enc, sealed ON notes',
+      'folders_rev_au AFTER UPDATE OF parent_id, name, sort, created_at, updated_at, enc, sealed, kgen ON folders',
+    ].map((on) => `CREATE TRIGGER IF NOT EXISTS ${on} BEGIN UPDATE kb_meta SET value = lower(hex(randomblob(8))) WHERE key = 'list_rev'; END`)),
+  ],
+  // 10: which note an encrypted file or drawing is in is no longer kept (nothing used it, and the server
+  // has no need to know): those stored before go too.
+  [
+    `UPDATE files SET note_id = NULL WHERE enc = 1 AND note_id IS NOT NULL`,
+    `UPDATE drawings SET note_id = NULL WHERE enc = 1 AND note_id IS NOT NULL`,
+  ],
+  // 11: see 7.
+  [`DROP TABLE IF EXISTS blob_gc`],
+  // 12: Lumen stores only encrypted text, so the full-text index (its triggers first: they write to it) goes,
+  // with the indexes that counted what was still unencrypted (2, 5, 8) and the mark of that conversion's end.
+  [
+    `DROP TRIGGER IF EXISTS notes_ai`,
+    `DROP TRIGGER IF EXISTS notes_ad`,
+    `DROP TRIGGER IF EXISTS notes_au`,
+    `DROP TABLE IF EXISTS notes_fts`,
+    `DROP INDEX IF EXISTS notes_enc_idx`,
+    `DROP INDEX IF EXISTS note_versions_enc_idx`,
+    `DROP INDEX IF EXISTS folders_enc_idx`,
+    `DROP INDEX IF EXISTS files_enc_idx`,
+    `DROP INDEX IF EXISTS drawings_enc_idx`,
+    `DELETE FROM kb_meta WHERE key = 'plaintext_wiped'`,
   ],
 ];
 
@@ -176,9 +213,8 @@ export function ensureSchema(db: D1Database): Promise<void> {
 }
 
 /**
- * The version the database is at: 0 only for one that was never set up (no kb_meta table yet). Any
- * other failure (D1 busy, a dropped connection) is thrown: taken for 0, it would run the migrations
- * again over a set-up database, whose ALTER TABLEs then fail on every request from then on.
+ * 0 only with no kb_meta table. Any other failure is thrown: taken for 0, the migrations would run again
+ * over a set-up database, whose ALTER TABLEs then fail on every request.
  */
 async function schemaVersion(db: D1Database): Promise<number> {
   try {
@@ -208,8 +244,7 @@ async function migrate(db: D1Database): Promise<void> {
     try {
       await db.batch(statements);
     } catch (err) {
-      // Another Worker instance may have applied this migration meanwhile (its ALTER TABLEs then fail
-      // here, and the batch is rolled back): carry on from wherever it got to.
+      // Another instance may have applied it meanwhile (the ALTERs fail, the batch rolls back): carry on from there.
       const now = await schemaVersion(db);
       if (now <= v) throw err;
       v = now - 1;

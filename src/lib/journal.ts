@@ -11,8 +11,9 @@
  */
 import { api } from './api';
 import { changeNoteText, knownText } from './liveEdit';
-import { createNote, folderDescendants, loadAll, noteCache, openNote, toastError, useApp } from './store';
-import { DEFAULT_JOURNAL, fillTemplate, isoDate, parseIsoDate } from './templateText';
+import { createNote, folderDescendants, loadAll, noteCache, openNote, toast, toastError, useApp } from './store';
+import { DEFAULT_JOURNAL, fillTemplate, parseIsoDate } from './templateText';
+import { todayIso } from './utils';
 import type { Folder, NoteMeta } from './types';
 
 const ISO = /^\d{4}-\d{2}-\d{2}$/;
@@ -24,10 +25,22 @@ export function templatesFolder(folders: Folder[] = useApp.getState().folders): 
   return folders.find((f) => !f.parent_id && f.name.trim().toLowerCase() === 'templates');
 }
 
+/**
+ * The Templates folder and every folder in it, worked out once per folder list: asked about every
+ * note (the Tasks view, task counts, the New menu), working it out each time would cost notes × folders.
+ */
+const templateFolderIds = new WeakMap<Folder[], Set<string>>();
+
 /** Whether a note is one of the templates (it then stays out of the Tasks view and task counts). */
 export function isTemplate(note: NoteMeta, folders: Folder[] = useApp.getState().folders): boolean {
-  const root = templatesFolder(folders);
-  return !!root && !!note.folder_id && folderDescendants(folders, root.id).has(note.folder_id);
+  if (!note.folder_id) return false;
+  let ids = templateFolderIds.get(folders);
+  if (!ids) {
+    const root = templatesFolder(folders);
+    ids = root ? folderDescendants(folders, root.id) : new Set<string>();
+    templateFolderIds.set(folders, ids);
+  }
+  return ids.has(note.folder_id);
 }
 
 /** Every template, by title. */
@@ -66,7 +79,7 @@ async function ensureFolder(name: string, existing: Folder | undefined): Promise
   return job;
 }
 
-/** A new note from a template, in the folder being viewed (not the templates' own), opened to edit. */
+/** A new note from a template, where any new note would go (but not in the templates' own folder), opened to edit. */
 export async function newFromTemplate(id: string) {
   try {
     const s = useApp.getState();
@@ -79,7 +92,7 @@ export async function newFromTemplate(id: string) {
     const viewing = s.filter.kind === 'folder' ? s.filter.id : null;
     const inTemplates = !!root && !!viewing && folderDescendants(s.folders, root.id).has(viewing);
     await createNote(
-      { title, content, folder_id: inTemplates ? null : viewing, tags: template.tags.filter((t) => !isTag(t, 'template')), pinned: false },
+      { title, content, folder_id: inTemplates ? null : undefined, tags: template.tags.filter((t) => !isTag(t, 'template')), pinned: false },
       { mode: 'edit' },
     );
   } catch (err) {
@@ -155,10 +168,10 @@ export function journalEntries(): Map<string, NoteMeta> {
  * missing it: still loading, or not refreshed for a while (a tab left open since the phone made today's).
  */
 async function findEntry(date: string): Promise<string | null> {
-  if (useApp.getState().status !== 'ready') await loadAll();
+  if (useApp.getState().status !== 'ready') await loadAll(false, { ifIdle: true });
   let found = journalEntries().get(date);
   if (!found && Date.now() - useApp.getState().lastSync > 10_000) {
-    await loadAll(true);
+    await loadAll(true, { ifIdle: true });
     found = journalEntries().get(date);
   }
   return found?.id ?? null;
@@ -203,7 +216,7 @@ export async function openJournal(date: string) {
 /**
  * What was typed into Home's quick capture, added to the end of today's journal entry (made from the
  * template if there isn't one yet) with the time in front; a task or list item goes in as it is, so it
- * stays one. Returns the entry's id, or null if it couldn't be saved.
+ * stays one. Says so, and returns the entry's id, or null if it couldn't be saved.
  */
 export async function captureToJournal(text: string): Promise<string | null> {
   const trimmed = text.trim();
@@ -214,11 +227,13 @@ export async function captureToJournal(text: string): Promise<string | null> {
   const append = (src: string) => `${src.replace(/\s+$/, '')}${src.trim() ? '\n\n' : ''}${block}\n`;
   try {
     // Made with this capture in it, or (already there, or being made by another call) added to.
-    const { id, made } = await ensureEntry(isoDate(now), append, false);
-    if (made) return id;
-    // The entry's text, from the server if this device hasn't loaded it yet.
-    if (!knownText(id)) noteCache.set(id, await api.getNote(id));
-    if (!changeNoteText(id, append)) throw new Error('Couldn’t open today’s journal entry.');
+    const { id, made } = await ensureEntry(todayIso(now), append, false);
+    if (!made) {
+      // The entry's text, from the server if this device hasn't loaded it yet.
+      if (!knownText(id)) noteCache.set(id, await api.getNote(id));
+      if (!changeNoteText(id, append)) throw new Error('Couldn’t open today’s journal entry.');
+    }
+    toast('Added to today’s journal', { kind: 'success', action: { label: 'Open', run: () => openNote(id) } });
     return id;
   } catch (err) {
     toastError(err);

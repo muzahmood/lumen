@@ -86,7 +86,6 @@ describe('the app’s own controls', () => {
     '<div class="kb-mermaid" data-src="x" data-line="0" data-line-end="99"><button data-action="edit-mermaid">Edit</button></div>',
     '<a href="#" data-wikilink-new="Planted note">make a note</a>',
     '<span class="kb-drawing" data-drawing-id="abcdef1"><button data-action="edit-drawing" data-drawing-id="abcdef1">Edit</button></span>',
-    '<span data-kb="0123456789abcdef01234567" data-action="edit-mermaid">guessing the stamp</span>',
   ];
 
   it('can’t be imitated by HTML written in a note', () => {
@@ -96,24 +95,18 @@ describe('the app’s own controls', () => {
   });
 
   it('still work when the note itself makes them', () => {
-    const { div, html } = render('- [ ] task\n\n```mermaid\ngraph TD\n```\n\n```js\nx\n```\n\n[[Missing note]]\n\n![d](/api/drawings/abcdef1.svg)');
+    const { div } = render('- [ ] task\n\n```mermaid\ngraph TD\n```\n\n```js\nx\n```\n\n[[Missing note]]\n\n![d](/api/drawings/abcdef1.svg)');
     expect(div.querySelector('input.kb-task-box[data-task-line]')).not.toBeNull();
     expect(div.querySelector('.kb-mermaid[data-src][data-line-end]')).not.toBeNull();
     expect(div.querySelector('button[data-action="copy-code"]')).not.toBeNull();
     expect(div.querySelector('a[data-wikilink-new="Missing note"]')).not.toBeNull();
     expect(div.querySelector('.kb-drawing[data-drawing-id] button[data-action="edit-drawing"]')).not.toBeNull();
-    // The stamp never reaches the page, so a note can't copy it from an earlier render.
-    expect(html).not.toContain('data-kb');
   });
 
-  it('keeps note HTML from pinning itself over the app', () => {
-    const { div } = render('<div style="position: fixed; inset: 0; z-index: 99">cover</div>\n\n<p style="position:sticky;top:0;color:red">x</p>\n\n<span style="position:absolute;left:0">ok</span>');
-    const byText = (text: string) => [...div.querySelectorAll<HTMLElement>('*')].find((el) => el.textContent === text && el.children.length === 0)!;
-    const [fixed, sticky, absolute] = [byText('cover'), byText('x'), byText('ok')];
-    expect(fixed.style.position).toBe('');
-    expect(sticky.style.position).toBe('');
-    expect(sticky.style.color).toBe('red');
-    expect(absolute.style.position).toBe('absolute');
+  it('keeps note HTML from pinning itself over the app: its tags keep no attributes, styles included', () => {
+    const { div } = render('<div style="position: fixed; inset: 0; z-index: 99">cover</div>\n\n<p style="position:sticky;top:0;color:red" class="modal" id="x">x</p>');
+    expect(div.querySelector('[style], [class], [id]')).toBeNull();
+    expect(div.textContent).toContain('cover');
   });
 });
 
@@ -129,33 +122,15 @@ describe('images from other websites', () => {
     expect(held.dataset.remoteSrc).toBe('https://img.example/chart.png');
     expect(held.alt).toContain('img.example');
     expect(div.querySelector('img[src="/api/files/abcdef12/p.png"]')).not.toBeNull();
-    const bg = [...div.querySelectorAll<HTMLElement>('div')].find((d) => d.textContent === 'bg')!;
-    expect(bg.style.backgroundImage).toBe('');
-    expect(bg.style.color).toBe('red');
-    expect(div.querySelector('video')!.getAttribute('poster')).toBeNull();
+    expect(div.innerHTML).not.toContain('img.example/bg.png');
+    expect(div.innerHTML).not.toContain('img.example/p.jpg');
   });
 
-  it('load as before by default, and once allowed', async () => {
-    const { allowRemote, renderMarkdown } = await import('../../src/lib/markdown');
+  it('load as before by default', async () => {
+    const { renderMarkdown } = await import('../../src/lib/markdown');
     const div = document.createElement('div');
     div.innerHTML = renderMarkdown(md);
     expect(div.querySelector('img[src="https://img.example/chart.png"]')).not.toBeNull();
-    allowRemote('https://img.example/chart.png');
-    div.innerHTML = renderMarkdown(md, {}, { remoteImages: 'ask' });
-    expect(div.querySelector('img[src="https://img.example/chart.png"]')).not.toBeNull();
-  });
-});
-
-describe('diagram output', () => {
-  it('loses form controls and any stylesheet but its own', async () => {
-    const { sanitizeDiagram } = await import('../../src/lib/mermaid');
-    const svg = `<svg id="kbm-1" xmlns="http://www.w3.org/2000/svg"><style>#kbm-1 .node{fill:red}</style><g><foreignObject width="10" height="10"><div xmlns="http://www.w3.org/1999/xhtml"><span>Label</span><form action="https://evil.example"><input name="p"><button>Go</button></form><style>input{background:url(https://evil.example/x)}</style></div></foreignObject></g></svg>`;
-    const div = document.createElement('div');
-    div.innerHTML = sanitizeDiagram(svg, 'kbm-1');
-    expect(div.textContent).toContain('Label');
-    expect(div.querySelector('form, input, button')).toBeNull();
-    expect(div.querySelectorAll('style')).toHaveLength(1);
-    expect(div.querySelector('style')!.parentElement!.tagName.toLowerCase()).toBe('svg');
   });
 });
 
@@ -191,5 +166,40 @@ describe('helpers that build HTML or file names', () => {
     expect(safeName('...', 'Folder')).toBe('Folder');
     expect(safeName('a/b:c')).toBe('a b c');
     expect(safeName('.hidden')).toBe('.hidden');
+  });
+});
+
+describe('the outline, read from a note’s blocks', () => {
+  it('gives every heading the id reading view gives it', async () => {
+    const { extractHeadings, renderMarkdown } = await import('../../src/lib/markdown');
+    const src = [
+      '# Plans (c) 2026',
+      'Some text with a [link][ref] and `code`.',
+      '## Step',
+      '## Step',
+      '## Step 1',
+      '> [!tip] A callout',
+      '> ## Inside a callout',
+      '- a list',
+      '',
+      '### See [the docs][ref] -- "quoted"',
+      '',
+      'Setext heading',
+      '==============',
+      '',
+      '```',
+      '# not a heading, in code',
+      '```',
+      '',
+      '[ref]: https://example.com',
+    ].join('\r\n');
+    const html = renderMarkdown(src);
+    const rendered = [...html.matchAll(/<h[1-6][^>]*\bid="([^"]+)"/g)].map((m) => m[1]);
+    const outline = extractHeadings(src);
+    expect(outline.map((h) => h.id)).toEqual(rendered);
+    expect(outline.map((h) => h.level)).toEqual([1, 2, 2, 2, 2, 3, 1]);
+    expect(outline[1].id).toBe('h-step');
+    expect(outline[2].id).toBe('h-step-2');
+    expect(outline[3].id).toBe('h-step-1');
   });
 });

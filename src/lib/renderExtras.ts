@@ -14,7 +14,6 @@ let katexLib: typeof Katex | null = null;
 let hljsLib: HLJSApi | null = null;
 let loading: Promise<void> | null = null;
 let failedAt = -Infinity;
-const listeners = new Set<() => void>();
 
 /** After a failed download (offline, say), wait this long before trying again rather than on every render. */
 const RETRY_AFTER_MS = 10_000;
@@ -31,7 +30,6 @@ export function loadExtras(): Promise<void> {
     .then(([k, h]) => {
       katexLib = k.default;
       hljsLib = h.default;
-      for (const fn of listeners) fn();
     })
     .catch((err: unknown) => {
       failedAt = Date.now();
@@ -41,12 +39,6 @@ export function loadExtras(): Promise<void> {
       loading = null;
     });
   return loading;
-}
-
-/** Told once both have loaded. */
-export function onExtrasLoaded(fn: () => void): () => void {
-  listeners.add(fn);
-  return () => void listeners.delete(fn);
 }
 
 /**

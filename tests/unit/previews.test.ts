@@ -57,7 +57,7 @@ describe('out-of-date previews', () => {
       vi.fn(async (path: string, init: RequestInit = {}) => {
         const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
         if (path === '/api/bootstrap') {
-          return json({ me: {}, notes: [meta], folders: [], encryption: { on: true, pending: { notes: 0, versions: 0, folders: 0 }, gen: 0 }, serverTime: NOW });
+          return json({ me: {}, notes: [meta], folders: [], serverTime: NOW });
         }
         if (path === '/api/notes/batch') return json({ notes: [note] });
         if (path === '/api/notes/previews') {

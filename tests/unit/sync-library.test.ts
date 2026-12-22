@@ -10,10 +10,9 @@ import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encryptText, newMasterKey } from '../../src/lib/crypto';
+import { at, metaOf, NOW, plainRow, polyfillMatchMedia, sealedRow, settle as settleBy, standInServer, type Req, type Row, type StandIn } from './cov-helpers';
 
-window.matchMedia ??= ((q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia;
-
-const NOW = 1_700_000_000_000;
+polyfillMatchMedia();
 
 let apiMod: typeof import('../../src/lib/api');
 let store: typeof import('../../src/lib/store');
@@ -28,120 +27,24 @@ let tabSeq = 0;
 
 /* --------------------------------------------------- stand-in server --- */
 
-interface Row {
-  id: string;
-  folder_id: string | null;
-  title: string;
-  excerpt: string;
-  info: Record<string, unknown>;
-  tags: string[];
-  pinned: boolean;
-  version: number;
-  created_at: number;
-  updated_at: number;
-  deleted_at: number | null;
-  content: string;
-  enc?: boolean;
-  sealed?: Record<string, string>;
-  kgen?: number;
-}
-interface Req {
-  method: string;
-  path: string;
-  body: Record<string, any> | undefined;
-}
-
-const rows = new Map<string, Row>();
-let log: Req[] = [];
+let rows: Map<string, Row>;
+let log: Req[];
+let serve: StandIn['serve'];
 let intercept: ((req: Req) => Promise<Response | undefined>) | null = null;
 
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const metaOf = ({ content: _c, ...meta }: Row) => meta;
 const raw = (r: Row) => ({ ...r, ...(r.enc ? { kgen: r.kgen ?? 0 } : {}) });
-
-function serve(req: Req): Response {
-  const b = req.body ?? {};
-  const one = /^\/api\/notes\/([^/]+)$/.exec(req.path);
-  if (req.method === 'POST' && req.path === '/api/notes/batch') {
-    return json(200, { notes: (b.ids as string[]).filter((id) => rows.has(id)).map((id) => raw(rows.get(id)!)) });
-  }
-  if (req.method === 'GET' && req.path === '/api/bootstrap') {
-    return json(200, {
-      me: {},
-      notes: [...rows.values()].map((r) => metaOf(raw(r))),
-      folders: [],
-      encryption: { on: true, gen: 0, pending: { notes: 0, versions: 0, folders: 0 }, rekey: { notes: 0, versions: 0, folders: 0 } },
-    });
-  }
-  if (one && req.method === 'GET') {
-    const row = rows.get(one[1]);
-    return row ? json(200, raw(row)) : json(404, { error: 'not_found', message: 'Note not found.' });
-  }
-  if (one && req.method === 'PATCH') {
-    const row = rows.get(one[1]);
-    if (!row) return json(404, { error: 'not_found', message: 'Note not found.' });
-    const textChanged = typeof b.content === 'string' || b.sealed?.t !== undefined;
-    if (textChanged && typeof b.baseVersion === 'number' && b.baseVersion !== row.version && !b.force) {
-      return json(409, { error: 'conflict', message: 'Changed on another device.', note: raw(row) });
-    }
-    if (typeof b.content === 'string') row.content = b.content;
-    if (b.sealed) row.sealed = { ...row.sealed, ...b.sealed };
-    if (textChanged) row.version++;
-    return json(200, metaOf(row));
-  }
-  return json(404, { error: 'no_route', message: 'No such route.' });
-}
-
-async function fakeFetch(input: string, init: RequestInit = {}) {
-  const url = new URL(input, 'http://localhost');
-  const req: Req = { method: init.method ?? 'GET', path: url.pathname, body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined };
-  log.push(req);
-  return (intercept ? await intercept(req) : undefined) ?? serve(req);
-}
-
 const batches = () => log.filter((r) => r.path === '/api/notes/batch').map((r) => r.body!.ids as string[]);
 const fetchedIds = () => batches().flat().sort();
 
 /* ------------------------------------------------------- the device --- */
 
-const at = (id: string, f: string) => `lumen/1/note/${id}/${f}`;
-
 /** An encrypted note on the server (in `k`, at key generation `kgen`), listed on this device. */
 async function seed(id: string, content: string, opts: { title?: string; version?: number; kgen?: number; k?: CryptoKey; plain?: boolean; tags?: string[]; folder_id?: string | null } = {}) {
-  const title = opts.title ?? `Note ${id}`;
-  const k = opts.k ?? key;
-  const base: Row = {
-    id,
-    folder_id: opts.folder_id ?? null,
-    title: '',
-    excerpt: '',
-    info: {},
-    tags: [],
-    pinned: false,
-    version: opts.version ?? 1,
-    created_at: NOW,
-    updated_at: NOW,
-    deleted_at: null,
-    content,
-  };
-  rows.set(
-    id,
-    opts.plain
-      ? { ...base, title, tags: opts.tags ?? [], enc: false }
-      : {
-          ...base,
-          enc: true,
-          kgen: opts.kgen ?? 0,
-          content: await encryptText(k, content, at(id, 'content')),
-          sealed: {
-            t: await encryptText(k, title, at(id, 'title')),
-            g: await encryptText(k, JSON.stringify(opts.tags ?? []), at(id, 'tags')),
-            p: await encryptText(k, JSON.stringify({ v: 6, e: content.slice(0, 40), i: {}, l: { n: [], w: [] } }), at(id, 'preview')),
-          },
-        },
-  );
+  const { title = `Note ${id}`, k = key, kgen = 0, plain, tags = [], ...fields } = opts;
+  rows.set(id, plain ? plainRow(id, { ...fields, title, tags, content }) : await sealedRow(k, id, { ...fields, title, tags, content, kgen }));
   // As the note list shows it once decrypted.
-  store.upsertMeta({ ...metaOf(base), title, tags: opts.tags ?? [], excerpt: content.slice(0, 40) } as never);
+  const { enc: _e, ...meta } = metaOf(plainRow(id, fields));
+  store.upsertMeta({ ...meta, title, tags, excerpt: content.slice(0, 40) } as never);
 }
 
 /** Another device saved new text into a note; the list here has heard of the new version. */
@@ -165,9 +68,8 @@ async function loadModules() {
   e2ee = await import('../../src/lib/e2ee');
 }
 
-/** Unlocks this device (a codec for `k`, at key generation `gen`) and marks the list loaded. */
-function unlock(k: CryptoKey = key, gen = 0, older: CryptoKey[] = []) {
-  apiMod.setKeyGen(gen);
+/** Unlocks this device (a codec for `k`, with earlier keys `older`) and marks the list loaded. */
+function unlock(k: CryptoKey = key, older: CryptoKey[] = []) {
   apiMod.setCodec(e2ee.createCodec(k, older));
   store.useApp.setState({ status: 'ready' });
 }
@@ -180,12 +82,10 @@ async function newSession() {
   vi.resetModules();
   await loadModules();
   store.useApp.setState({ notes });
-  log = [];
+  log.length = 0;
 }
 
-async function settle(rounds = 60) {
-  for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
-}
+const settle = (rounds = 60) => settleBy(rounds);
 
 /**
  * Settles until `check` passes, for work that runs in the background with real WebCrypto: on a busy
@@ -215,12 +115,12 @@ beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   vi.stubGlobal('indexedDB', new IDBFactory());
   vi.stubGlobal('BroadcastChannel', undefined);
-  vi.stubGlobal('fetch', fakeFetch);
+  const server = standInServer();
+  ({ rows, log, serve } = server);
+  server.on('*', /^/, (req) => intercept?.(req));
   localStorage.clear();
   sessionStorage.clear();
   sessionStorage.setItem('kb.tab-id', `libtab${++tabSeq}`);
-  rows.clear();
-  log = [];
   intercept = null;
   vi.resetModules();
   await loadModules();
@@ -244,6 +144,20 @@ describe('the first pass in an encrypted library', () => {
     expect(batches().map((b) => b.length)).toEqual([90, 5]);
     expect(library.libraryDocs().size).toBe(95);
     expect(docText('n042')).toBe('text 42');
+  });
+
+  it('asks again for the notes a batch left out (the server stops at about 8 MB of text), until none is left', async () => {
+    unlock();
+    for (const id of ['a', 'b', 'c']) await seed(id, `text of ${id}`);
+    // As if each note were large: the server sends the first asked for, and leaves the rest out.
+    intercept = async (req) => {
+      if (req.path !== '/api/notes/batch') return undefined;
+      const body = await (serve({ ...req, body: { ids: [(req.body.ids as string[])[0]] } }) as Response).json();
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    await library.syncLibrary();
+    expect(batches()).toEqual([['a', 'b', 'c'], ['b', 'c'], ['c']]);
+    expect(['a', 'b', 'c'].map(docText)).toEqual(['text of a', 'text of b', 'text of c']);
   });
 
   it('keeps on disk exactly what the server sent: ciphertext, never the text', async () => {
@@ -281,71 +195,37 @@ describe('the first pass in an encrypted library', () => {
 });
 
 describe('what’s kept on disk', () => {
-  it('is nothing at all for a library that isn’t encrypted, and leftovers from before are removed', async () => {
-    // A copy left by an encrypted session.
+  it('is left as it is while locked: nothing on it can be opened', async () => {
     unlock();
     await seed('a', 'sealed');
     await library.syncLibrary();
     await settle();
-    expect((await onDisk()).size).toBe(1);
-    // The library is no longer encrypted (a device that never had the key, say).
     await newSession();
-    rows.clear();
-    await seed('b', 'plain text', { plain: true });
-    store.useApp.setState({ status: 'ready', notes: { b: store.useApp.getState().notes.b } });
+    store.useApp.setState({ status: 'ready' });
     await library.syncLibrary();
     await settle();
-    expect(docText('b')).toBe('plain text');
-    expect((await onDisk()).size).toBe(0);
+    expect(docText('a')).toBeUndefined();
+    expect([...(await onDisk()).keys()]).toEqual(['a']);
   });
 
-  it('never includes an unencrypted row, even while unlocked', async () => {
+  it('never includes an unencrypted row, whose text isn’t opened either', async () => {
     unlock();
     await seed('a', 'sealed');
-    await seed('p', 'plaintext mid-encryption', { plain: true });
+    await seed('p', 'put there some other way', { plain: true });
     await library.syncLibrary();
     await settle();
     expect([...(await onDisk()).keys()]).toEqual(['a']);
-    // Its text is still readable here, since the library isn’t known to be fully encrypted yet.
-    expect(docText('p')).toBe('plaintext mid-encryption');
+    expect(docText('p')).toBeUndefined();
   });
 
-  it('never includes a row in a key older than the current one', async () => {
-    unlock(key, 2, [otherKey]);
+  it('keeps, and reads with the key kept, a row under a key replaced since (as Lumen once could)', async () => {
+    unlock(key, [otherKey]);
     await seed('cur', 'current key', { kgen: 2 });
     await seed('old', 'replaced key', { kgen: 1, k: otherKey });
     await library.syncLibrary();
     await settle();
-    expect([...(await onDisk()).keys()]).toEqual(['cur']);
-    // Still read (with the older key), just not kept.
+    expect([...(await onDisk()).keys()].sort()).toEqual(['cur', 'old']);
     expect(docText('old')).toBe('replaced key');
-  });
-
-  it('drops a row of an older key found on disk, and fetches the note again', async () => {
-    unlock(key, 2, [otherKey]);
-    await seed('a', 'text');
-    // A stale row written by an older version of the app, at the note's version but in key generation 1.
-    await local.setMeta('gen', 2);
-    await local.putMany([{ ...raw(rows.get('a')!), kgen: 1 } as never]);
-    rows.get('a')!.kgen = 2;
-    await library.syncLibrary();
-    expect(fetchedIds()).toEqual(['a']);
-    await settle();
-    expect((await onDisk()).get('a')!.kgen).toBe(2);
-  });
-
-  it('is cleared when the encryption key was replaced since it was written', async () => {
-    unlock(key, 0);
-    await seed('a', 'text');
-    await library.syncLibrary();
-    await settle();
-    await newSession();
-    unlock(otherKey, 1, [key]);
-    rows.get('a')!.kgen = 1;
-    rows.get('a')!.content = await encryptText(otherKey, 'text', at('a', 'content'));
-    await library.syncLibrary();
-    expect(fetchedIds()).toEqual(['a']);
-    expect(await local.getMeta('gen')).toBe(1);
   });
 
   it('drops notes that left the list, from memory and from disk', async () => {
@@ -466,7 +346,7 @@ describe('a new session', () => {
     await seed('a', 'text');
     await library.syncLibrary();
     await settle();
-    log = [];
+    log.length = 0;
     // Locked and unlocked again: a new codec, same key.
     unlock();
     await library.syncLibrary();
@@ -500,16 +380,14 @@ describe('a new session', () => {
 });
 
 describe('notes that can’t be read', () => {
-  it('are named, kept off the disk, and not fetched again until they change', async () => {
+  it('are kept off the disk, and not fetched again until they change', async () => {
     unlock();
     await seed('good', 'fine');
     await seed('bad', 'in a key this device never had', { k: otherKey, title: 'Mystery' });
-    store.upsertMeta({ ...store.useApp.getState().notes.bad, title: 'Mystery' });
     await library.syncLibrary();
     await settle();
-    expect(library.unreadableNotes()).toEqual(['Mystery']);
     expect([...(await onDisk()).keys()]).toEqual(['good']);
-    log = [];
+    log.length = 0;
     store.upsertMeta({ ...store.useApp.getState().notes.good, pinned: true });
     await library.syncLibrary();
     expect(batches()).toEqual([]);
@@ -520,16 +398,17 @@ describe('notes that can’t be read', () => {
     await library.syncLibrary();
     expect(fetchedIds()).toEqual(['bad']);
     expect(docText('bad')).toBe('fixed');
-    expect(library.unreadableNotes()).toEqual([]);
   });
 
-  it('include a plaintext note once the library is known to be fully encrypted', async () => {
-    localStorage.setItem('kb.vault.sealed', '1');
+  it('never include a plaintext note', async () => {
     unlock();
     await seed('fake', 'slipped in unencrypted', { plain: true });
     await library.syncLibrary();
     expect(docText('fake')).toBeUndefined();
-    expect(library.unreadableNotes()).toHaveLength(1);
+    // Taken for unreadable: not fetched again until it changes.
+    log.length = 0;
+    await library.syncLibrary();
+    expect(batches()).toEqual([]);
   });
 });
 
@@ -543,7 +422,7 @@ describe('notes saved from this device', () => {
     await vi.advanceTimersByTimeAsync(900);
     await saver.flush('a');
     expect(library.libraryDocs().get('a')).toMatchObject({ version: 2, content: 'after' });
-    log = [];
+    log.length = 0;
     await library.syncLibrary();
     expect(batches()).toEqual([]);
   });
@@ -684,17 +563,19 @@ describe('changing a note from outside its editor', () => {
     expect(cached && { title: cached.title, content: cached.content, version: cached.version }).toEqual(cached && { title: 'New', content: 'B!', version: 3 });
   });
 
-  it('a change made from the copy here conflicts with newer text saved elsewhere, rather than overwriting it', async () => {
+  it('a change made from the copy here is combined with newer text saved elsewhere, rather than overwriting it', async () => {
     unlock();
-    await seed('a', '- [ ] task');
+    await seed('a', '- [ ] task\nsome text\n- [ ] last');
     await library.syncLibrary();
     // Another device saved; the list here hasn't heard yet.
-    rows.get('a')!.content = await encryptText(key, '- [ ] task\n- [ ] another', at('a', 'content'));
+    rows.get('a')!.content = await encryptText(key, '- [ ] task\nsome text\n- [ ] last\n- [ ] another', at('a', 'content'));
     rows.get('a')!.version = 2;
     liveEdit.changeNoteText('a', (s) => s.replace('[ ]', '[x]'));
     await vi.advanceTimersByTimeAsync(900);
     await saver.flush('a');
-    await settleUntil(() => expect(saver.statusOf('a')).toBe('conflict'));
-    expect(saver.conflictOf('a')).toMatchObject({ content: '- [ ] task\n- [ ] another' });
+    await settleUntil(() => expect(rows.get('a')!.version).toBe(3));
+    const saves = log.filter((r) => r.method === 'PATCH');
+    expect(saves.map((r) => [r.body!.baseVersion, r.body!.force])).toEqual([[1, undefined], [2, undefined]]);
+    expect(store.noteCache.get('a')?.content).toBe('- [x] task\nsome text\n- [ ] last\n- [ ] another');
   });
 });

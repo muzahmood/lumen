@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { makeInfo } from '../../shared/noteText';
-import { foldersNamed, hasText, isEmpty, noteFilter, parseQuery, serverText, type ParsedQuery } from '../../src/lib/searchQuery';
+import { foldersNamed, hasText, isEmpty, matchLine, noteFilter, parseQuery, type ParsedQuery } from '../../src/lib/searchQuery';
 import type { Folder, NoteMeta } from '../../src/lib/types';
 
 const filter = (kind: string, value: string, not = false) => ({ kind, value, not });
@@ -40,7 +40,6 @@ describe('reading each filter on its own', () => {
       expect(q).toEqual({ words: [], phrases: [], without: [], filters: [expected] });
       expect(hasText(q)).toBe(false);
       expect(isEmpty(q)).toBe(false);
-      expect(serverText(q)).toBe('');
     });
   }
 
@@ -103,10 +102,6 @@ describe('reading filters together', () => {
 
   it('treats control characters as spaces', () => {
     expect(parseQuery('tag:work\u0000budget\ttag:home\nx').filters.map((f) => f.value)).toEqual(['work', 'home']);
-  });
-
-  it('gives the server words, phrases and exclusions only, quoting what has spaces', () => {
-    expect(serverText(parseQuery('tag:x budget -draft "a b" -"c d" in:y'))).toBe('budget "a b" -draft -"c d"');
   });
 });
 
@@ -235,5 +230,19 @@ describe('has:image and has:drawing on real notes', () => {
 
   it('doesn’t count a video as an image', () => {
     expect(keeps('has:image', '![clip](/api/files/abcdef12/clip.mp4)')).toBe(false);
+  });
+});
+
+describe('the line a search found a note by', () => {
+  const text = '# Budget\n\nthe Café plan\nplan the café budget\r\nlast';
+  it('is the first with every word, else the first with any, by the start of words and whatever the accents', () => {
+    expect(matchLine(text, 'cafe budget')).toBe(3);
+    expect(matchLine(text, '"cafe plan"')).toBe(2);
+    expect(matchLine(text, 'last budget')).toBe(0);
+    expect(matchLine(text, 'udget')).toBeNull();
+  });
+  it('is none for a search of filters only, or when only the title or tags matched', () => {
+    expect(matchLine(text, 'tag:work')).toBeNull();
+    expect(matchLine(text, 'elsewhere tag:work')).toBeNull();
   });
 });

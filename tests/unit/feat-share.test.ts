@@ -14,7 +14,8 @@ const h = vi.hoisted(() => ({
   openDailyNote: vi.fn(async () => undefined),
   toast: vi.fn(),
   setState: vi.fn(),
-  uploadForNote: vi.fn(async (file: File, _noteId: string | null) => ({ markdown: `![${file.name}](/api/files/up${file.name.length}/${file.name})` })),
+  uploadForNote: vi.fn(async (file: File) => ({ markdown: `![${file.name}](/api/files/up${file.name.length}/${file.name})` })),
+  NetworkError: class NetworkError extends Error {},
 }));
 
 vi.mock('../../src/lib/store', () => ({
@@ -26,7 +27,10 @@ vi.mock('../../src/lib/store', () => ({
   useApp: { setState: h.setState, getState: () => ({}) },
 }));
 vi.mock('../../src/lib/upload', () => ({ uploadForNote: h.uploadForNote }));
-vi.mock('../../src/lib/api', () => ({ errorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)) }));
+vi.mock('../../src/lib/api', () => ({
+  errorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
+  NetworkError: h.NetworkError,
+}));
 
 /* ------------------------------------------------ a share cache in memory --- */
 
@@ -136,7 +140,7 @@ describe('shares waiting on this device', () => {
       { mode: 'read', id: `${id}_note` },
     );
     expect(h.uploadForNote.mock.calls[0][0].type).toBe('image/jpeg');
-    expect(h.uploadForNote.mock.calls[0].slice(1)).toEqual([null, true, `${id}_file0`]);
+    expect(h.uploadForNote.mock.calls[0].slice(1)).toEqual([true, `${id}_file0`]);
     expect(h.toast).toHaveBeenLastCalledWith('Saved what was shared, with a file');
     expect(shares().entries.size).toBe(0);
   });
@@ -161,9 +165,8 @@ describe('shares waiting on this device', () => {
     expect(shares().ids()).toHaveLength(2);
   });
 
-  it('asks about the oldest share first, from this and older versions’ caches', async () => {
-    stores.set('lumen-v3-share', new MemoryCache());
-    stores.get('lumen-v3-share')!.share(idAt(NOW - 5 * DAY, 'oldver'), meta({ text: 'oldest' }));
+  it('asks about the oldest share first', async () => {
+    shares().share(idAt(NOW - 5 * DAY, 'oldver'), meta({ text: 'oldest' }));
     shares().share(idAt(NOW - 1000, 'zzzzzz'), meta({ text: 'newest' }));
     shares().share(idAt(NOW - DAY, 'mmmmmm'), meta({ text: 'middle' }));
     stores.set('other-cache', new MemoryCache());
@@ -214,9 +217,24 @@ describe('shares waiting on this device', () => {
     await settle();
     const asked = h.createNote.mock.calls.map((c) => (c[1] as { id: string }).id);
     expect(asked).toEqual([`${id}_note`, `${id}_note`]);
-    const uploads = h.uploadForNote.mock.calls.map((c) => c[3]);
+    const uploads = h.uploadForNote.mock.calls.map((c) => c[2]);
     expect(uploads).toEqual([`${id}_file0`, `${id}_file1`, `${id}_file0`, `${id}_file1`]);
     expect(shares().entries.size).toBe(0);
+  });
+
+  it('keeps the whole share for next time, files and all, when there’s no connection for its files', async () => {
+    const id = idAt(NOW - 1000);
+    shares().share(id, meta({ text: 'from the beach', files: [{ name: 'sea.jpg', type: 'image/jpeg' }] }), [{ name: 'sea.jpg', type: 'image/jpeg', body: 'x' }]);
+    h.uploadForNote.mockRejectedValueOnce(new h.NetworkError('Can’t reach the server. Check your connection.'));
+    await launch();
+    await settle();
+    // Not saved as a note without its photo (a note could be kept offline, but the photo couldn't).
+    expect(h.createNote).not.toHaveBeenCalled();
+    expect(shares().ids()).toEqual([id]);
+    expect(h.toast).toHaveBeenLastCalledWith(
+      'Couldn’t save what was shared: Can’t reach the server. Check your connection. It’s kept on this device for next time.',
+      { kind: 'error' },
+    );
   });
 
   it('keeps the share for next time when the note can’t be saved', async () => {
@@ -242,6 +260,20 @@ describe('shares waiting on this device', () => {
     await settle();
     expect(h.chooseDialog).not.toHaveBeenCalled();
     expect(shares().entries.size).toBe(0);
+  });
+
+  it('clears away the files of a share whose details never came, once a day old, but not one still arriving', async () => {
+    const stale = idAt(NOW - 2 * DAY, 'stale1');
+    const arriving = idAt(NOW - 1000, 'fresh1');
+    for (const id of [stale, arriving]) shares().entries.set(new URL(`/__kb/share/${id}/0`, location.origin).href, { blob: async () => new Blob(['photo']) });
+    // A whole share beside them is offered as ever.
+    const whole = idAt(NOW - 5000, 'whole1');
+    shares().share(whole, meta({ text: 'kept' }));
+    h.chooseDialog.mockImplementation(async () => null);
+    await launch();
+    await settle();
+    expect(h.chooseDialog).toHaveBeenCalledTimes(1);
+    expect(shares().ids().sort()).toEqual([arriving, whole].sort());
   });
 
   it('doesn’t ask twice when the app opens twice at once', async () => {

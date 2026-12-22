@@ -1,12 +1,13 @@
 import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
 import morphdom from 'morphdom';
 import { assetRef, decryptingAssets, hydrateAssets, openAsset } from '../lib/assets';
-import { allowRemote, codeToCopy, renderMarkdown, type Heading, type RenderEnv } from '../lib/markdown';
+import { codeToCopy, renderMarkdown, type Heading, type RenderEnv } from '../lib/markdown';
 import { hydrateEmbeds } from '../lib/embeds';
-import { decodeMermaidSource, hydrateMermaid } from '../lib/mermaid';
-import { useResolvedTheme, useSettings } from '../lib/settings';
-import { createNote, openNote, toast, useApp } from '../lib/store';
-import { useNotePeek } from './NotePeek';
+import { hydrateMermaid } from '../lib/mermaid';
+import { openRemoteImage, useRemoteImages } from '../lib/imagePolicy';
+import { useResolvedTheme } from '../lib/settings';
+import { newLinkedNote, openNote, toast, useApp } from '../lib/store';
+import { titleIndex as titlesToIds } from '../lib/titles';
 
 export interface PreviewHandle {
   element: () => HTMLElement | null;
@@ -18,7 +19,6 @@ interface Props {
   source: string;
   className?: string;
   onToggleTask?: (line: number) => void;
-  onEditMermaid?: (start: number, end: number, code: string) => void;
   onEditDrawing?: (id: string) => void;
   onHeadings?: (headings: Heading[]) => void;
   readOnly?: boolean;
@@ -26,12 +26,57 @@ interface Props {
   noteId?: string;
 }
 
+/**
+ * Whether an element is part of another note shown in this one (an "![[embed]]"): read-only here. Its
+ * diagrams' lines are that note's, and its drawings are edited from that note.
+ */
+const fromAnotherNote = (el: Element) => !!el.closest('.kb-embed');
+
+/** What in a note can be too wide for the page and scrolls sideways, and what each is called. */
+const SCROLLERS = [
+  ['pre', 'Code'],
+  ['.kb-table-wrap', 'Table'],
+  ['.katex-display', 'Formula'],
+  ['.kb-mermaid-svg', 'Diagram'],
+] as const;
+
+/** Makes each that does scroll a stop for Tab, with a name; one that doesn't (any more) isn't. */
+function markScrollers(root: HTMLElement) {
+  for (const [selector, label] of SCROLLERS) {
+    for (const el of root.querySelectorAll<HTMLElement>(selector)) {
+      const wide = el.scrollWidth > el.clientWidth + 1;
+      if (wide && !el.hasAttribute('tabindex')) {
+        el.dataset.scroller = '';
+        el.tabIndex = 0;
+        el.setAttribute('role', 'group');
+        el.setAttribute('aria-label', label);
+      } else if (!wide && el.dataset.scroller !== undefined) {
+        for (const name of SCROLLER_ATTRS) el.removeAttribute(name);
+      }
+    }
+  }
+}
+const SCROLLER_ATTRS = ['data-scroller', 'tabindex', 'role', 'aria-label'];
+
+/**
+ * Opens a link to an upload in an encrypted library through the app (decrypted here, asked for by its
+ * id alone) rather than following it; true if it was one. In a rendered note such a link's href has
+ * the id alone, and its whole address, name and all, is in data-kb-file (markdown.ts).
+ */
+export function openEncryptedFile(link: Element, e: { preventDefault(): void }): boolean {
+  if (!decryptingAssets()) return false;
+  const href = link.getAttribute('data-kb-file') ?? link.getAttribute('href') ?? '';
+  if (assetRef(href)?.kind !== 'file') return false;
+  e.preventDefault();
+  openAsset(href);
+  return true;
+}
+
 // React 19: `ref` is an ordinary prop.
 export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> }) {
   const rootRef = useRef<HTMLElement>(null);
   const theme = useResolvedTheme();
-  const breaks = useSettings((s) => s.lineBreaks);
-  const remoteImages = useSettings((s) => s.remoteImages);
+  const remoteImages = useRemoteImages();
   const notes = useApp((s) => s.notes);
   const drawingRevs = useApp((s) => s.drawingRevs);
   const handlers = useRef(props);
@@ -41,13 +86,7 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
   // while its contents are the same, so a save doesn't re-render the whole note below.
   const lastIndex = useRef(new Map<string, string>());
   const titleIndex = useMemo(() => {
-    const map = new Map<string, string>();
-    const list = Object.values(notes).filter((n) => !n.deleted_at);
-    list.sort((a, b) => b.updated_at - a.updated_at);
-    for (const n of list) {
-      const key = n.title.trim().toLowerCase();
-      if (key && !map.has(key)) map.set(key, n.id);
-    }
+    const map = titlesToIds(notes);
     const prev = lastIndex.current;
     if (prev.size === map.size && [...map].every(([k, v]) => prev.get(k) === v)) return prev;
     lastIndex.current = map;
@@ -55,13 +94,11 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
   }, [notes]);
 
   const resolveTitle = (t: string) => titleIndex.get(t.toLowerCase()) ?? null;
-  // Other notes shown in this one: "![[Note]]" embeds, and the preview on resting over a [[link]].
-  const partOptions = () => ({ resolveTitle, breaks, remoteImages, theme });
+  // Other notes shown in this one: "![[Note]]" embeds.
   const fillEmbeds = (root: HTMLElement) => {
     if (!root.querySelector('span.kb-embed[data-embed-id]')) return;
-    void hydrateEmbeds(root, { ...partOptions(), within: handlers.current.noteId ? [handlers.current.noteId] : [] });
+    void hydrateEmbeds(root, { resolveTitle, remoteImages, theme, within: handlers.current.noteId ? [handlers.current.noteId] : [] });
   };
-  const peek = useNotePeek(partOptions);
   // An embedded note changed (saved here or elsewhere): shown as it is now.
   useEffect(() => {
     if (rootRef.current) fillEmbeds(rootRef.current);
@@ -79,7 +116,7 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
       drawingRevs,
       headings: [] as Heading[],
     };
-    const html = renderMarkdown(props.source, env, { breaks, remoteImages, assets: decryptingAssets() ? 'decrypt' : 'load' });
+    const html = renderMarkdown(props.source, env, { remoteImages, assets: decryptingAssets() ? 'decrypt' : 'load' });
     let live = true;
     let shown = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -103,7 +140,23 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
       live = false;
       clearTimeout(timer);
     };
-  }, [props.source, theme, breaks, remoteImages, titleIndex, drawingRevs, extrasLoaded]);
+  }, [props.source, theme, remoteImages, titleIndex, drawingRevs, extrasLoaded]);
+
+  // Wide code, tables and formulas scroll sideways: once the page has settled, those that do can be
+  // Tabbed to (Safari, and Firefox for some, won't otherwise), and scrolled with the arrow keys.
+  const scrollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const scrollersSoon = () => {
+    clearTimeout(scrollTimer.current);
+    scrollTimer.current = setTimeout(() => rootRef.current && markScrollers(rootRef.current), 400);
+  };
+  useEffect(() => {
+    window.addEventListener('resize', scrollersSoon);
+    return () => {
+      window.removeEventListener('resize', scrollersSoon);
+      clearTimeout(scrollTimer.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   function apply(root: HTMLElement, html: string, headings: Heading[]) {
     morphdom(root, `<article>${html}</article>`, {
@@ -123,6 +176,10 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
           }
           if (from.classList.contains('kb-asset-failed')) to.classList.add('kb-asset-failed');
         }
+        // One that scrolls sideways stays as it was marked (see markScrollers), so it isn't seen as changed.
+        if (from instanceof HTMLElement && from.dataset.scroller !== undefined && SCROLLERS.some(([s]) => from.matches(s) && to.matches(s))) {
+          for (const name of SCROLLER_ATTRS) to.setAttribute(name, from.getAttribute(name) ?? '');
+        }
         // An embed already filled in, of the same note and heading: kept (fillEmbeds updates it if it changed).
         if (from instanceof HTMLElement && from.classList.contains('kb-embed') && from.classList.contains('is-filled')) {
           const t = to as HTMLElement;
@@ -131,7 +188,7 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
         if (from instanceof HTMLElement && from.classList.contains('kb-mermaid')) {
           const sameSrc = from.dataset.src === (to as HTMLElement).dataset.src;
           if (sameSrc && from.dataset.rendered === `${theme}:${(from.dataset.src ?? '').length}`) {
-            // Keep the rendered SVG; only refresh line numbers used for editing.
+            // Keep the rendered SVG; only refresh its line numbers.
             from.dataset.line = (to as HTMLElement).dataset.line;
             from.dataset.lineEnd = (to as HTMLElement).dataset.lineEnd;
             return false;
@@ -141,8 +198,10 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
       },
     });
     handlers.current.onHeadings?.(headings);
+    scrollersSoon();
     hydrateAssets(root);
-    void hydrateMermaid(root, theme);
+    // Again once the diagrams are drawn: a slow device draws them after the first look.
+    void hydrateMermaid(root, theme).then(scrollersSoon);
     fillEmbeds(root);
   }
 
@@ -183,7 +242,7 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
     const box = target.closest<HTMLInputElement>('input.kb-task-box');
     if (box) {
       // Another note's task, shown here: ticked in its own note.
-      if (h.readOnly || !h.onToggleTask || box.closest('.kb-embed')) {
+      if (h.readOnly || !h.onToggleTask || fromAnotherNote(box)) {
         e.preventDefault();
         return;
       }
@@ -201,35 +260,17 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
       );
       return;
     }
-    if (action === 'edit-mermaid') {
-      const block = actionEl!.closest<HTMLElement>('.kb-mermaid');
-      if (block && h.onEditMermaid && !h.readOnly) {
-        h.onEditMermaid(Number(block.dataset.line), Number(block.dataset.lineEnd), decodeMermaidSource(block.dataset.src ?? ''));
-      }
-      return;
-    }
-    if (action === 'zoom-diagram') {
-      const svg = actionEl!.innerHTML;
-      useApp.setState({ lightbox: { kind: 'svg', html: svg } });
-      return;
-    }
     if (action === 'edit-drawing') {
       const id = actionEl!.dataset.drawingId;
-      if (id && h.onEditDrawing && !h.readOnly) h.onEditDrawing(id);
+      if (id && h.onEditDrawing && !h.readOnly && !fromAnotherNote(actionEl!)) h.onEditDrawing(id);
       return;
     }
 
-    // An image from another website, held back by Settings → Security: this click loads it.
+    // An image from another website, held back by Settings → Security: this click opens it.
     const held = target.closest<HTMLImageElement>('img[data-remote-src]');
     if (held) {
       e.preventDefault();
-      const src = held.dataset.remoteSrc!;
-      allowRemote(src);
-      held.removeAttribute('data-remote-src');
-      held.classList.remove('kb-remote');
-      held.alt = '';
-      held.removeAttribute('title');
-      held.src = src;
+      openRemoteImage(held.dataset.remoteSrc!);
       return;
     }
 
@@ -244,15 +285,10 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
     const link = target.closest<HTMLAnchorElement>('a');
     if (!link) return;
     // A link to an encrypted upload: decrypted here, then opened or downloaded.
-    if (decryptingAssets() && assetRef(link.getAttribute('href') ?? '')?.kind === 'file') {
-      e.preventDefault();
-      openAsset(link.getAttribute('href')!);
-      return;
-    }
+    if (openEncryptedFile(link, e)) return;
     if (link.dataset.wikilinkNew) {
       e.preventDefault();
-      const title = link.dataset.wikilinkNew;
-      void createNote({ title, folder_id: null }).catch(() => toast('Couldn’t create the note', { kind: 'error' }));
+      void newLinkedNote(link.dataset.wikilinkNew);
       return;
     }
     const href = link.getAttribute('href') ?? '';
@@ -277,23 +313,26 @@ export function Preview({ ref, ...props }: Props & { ref?: Ref<PreviewHandle> })
     }
   };
 
+  // A middle-click opens a link in a new tab, with no click event: a link to an encrypted upload is
+  // opened through the app instead, as on a click (its own address names no file, see markdown.ts).
+  const onAuxClick = (e: React.MouseEvent<HTMLElement>) => {
+    const link = (e.target as HTMLElement).closest('a');
+    if (link && e.button === 1) openEncryptedFile(link, e);
+  };
+
   const onDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
     const drawing = (e.target as HTMLElement).closest<HTMLElement>('.kb-drawing');
     const h = handlers.current;
-    if (drawing?.dataset.drawingId && h.onEditDrawing && !h.readOnly) h.onEditDrawing(drawing.dataset.drawingId);
+    if (drawing?.dataset.drawingId && h.onEditDrawing && !h.readOnly && !fromAnotherNote(drawing)) h.onEditDrawing(drawing.dataset.drawingId);
   };
 
   return (
-    <>
-      <article
-        ref={rootRef}
-        className={`kb-prose${props.className ? ` ${props.className}` : ''}`}
-        onClick={onClick}
-        onDoubleClick={onDoubleClick}
-        onMouseOver={peek.onMouseOver}
-        onMouseOut={peek.onMouseOut}
-      />
-      {peek.element}
-    </>
+    <article
+      ref={rootRef}
+      className={`kb-prose${props.className ? ` ${props.className}` : ''}`}
+      onClick={onClick}
+      onAuxClick={onAuxClick}
+      onDoubleClick={onDoubleClick}
+    />
   );
 }

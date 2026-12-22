@@ -2,7 +2,7 @@
  * More of everyday use, on the encrypted library (where links, backlinks and renames all work from
  * the device's own copy of the notes): a [[link]] typed with its completion, the backlink it makes,
  * renaming the linked note and updating the link; settings following to another device (encrypted on
- * the server); Home's capture into the journal; Ctrl K creating a note; an untouched new note going away.
+ * the server); Ctrl K creating a note; an untouched new note going away.
  */
 import type { Page } from '@playwright/test';
 import {
@@ -12,6 +12,7 @@ import {
   expectSaved,
   focusEnd,
   listRow,
+  listSearch,
   noteList,
   noteText,
   noteTitle,
@@ -92,6 +93,30 @@ async function chooseTheme(page: Page, theme: 'System' | 'Light' | 'Dark') {
   await closeSettings(page);
 }
 
+test('a long note opens at what the search found, and Back returns to the place and view it was left in', async ({ page }) => {
+  const id = Math.random().toString(36).slice(2, 6);
+  const long = `Long read ${id}`;
+  await openEncrypted(page);
+  await createNote(page, `Aside ${id}`, 'A short one.');
+  const parts = Array.from({ length: 60 }, (_, i) => `## Part ${i}\n\nWhat part ${i} says${i === 40 ? `, quokka${id} included` : ''}.`);
+  await createNote(page, long, `${parts.join('\n\n')}\n\nBack to [[Aside ${id}]].`);
+  await open(page, `Aside ${id}`);
+
+  await listSearch(page).fill(`quokka${id}`);
+  await expect(noteList(page).getByText('1 result', { exact: true })).toBeVisible();
+  await listRow(page, long).click();
+  await expect(noteText(page).getByText(`quokka${id} included`)).toBeInViewport();
+
+  await setMode(page, 'Read');
+  await expect(preview(page).getByText(`quokka${id} included`)).toBeInViewport();
+  await listSearch(page).fill('');
+  await listRow(page, `Aside ${id}`).click();
+  await expect(noteTitle(page)).toHaveValue(`Aside ${id}`);
+  await page.goBack();
+  await expect(noteTitle(page)).toHaveValue(long);
+  await expect(preview(page).getByText(`quokka${id} included`)).toBeInViewport();
+});
+
 test('settings follow to another device, encrypted on the way', async ({ page, device }) => {
   await openEncrypted(page);
   await chooseTheme(page, 'Dark');
@@ -112,25 +137,11 @@ test('settings follow to another device, encrypted on the way', async ({ page, d
   await chooseTheme(page, 'System');
 });
 
-test('capture into the journal, Ctrl K to make a note, and an untouched new note goes away', async ({ page }) => {
+test('Ctrl K to make a note, and an untouched new note goes away', async ({ page }) => {
   await openEncrypted(page);
 
-  // Home's capture box, switched to Journal: added to the end of today's entry, with the time.
-  await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
-  await page.getByRole('radiogroup', { name: 'Save to' }).getByRole('radio', { name: 'Journal' }).click();
-  await page.getByRole('textbox', { name: 'Quick capture' }).fill('Bought stamps for the postcards');
-  await page.getByRole('button', { name: 'Add', exact: true }).click();
-  const added = toasts(page).locator('.toast', { hasText: 'Added to today’s journal' });
-  await expect(added).toBeVisible();
-  await added.getByRole('button', { name: 'Open' }).click();
-  await expect(noteTitle(page)).toHaveValue(/^\d{4}-\d{2}-\d{2}$/);
-  await expect(noteText(page)).toContainText('Bought stamps for the postcards');
-  await expectSaved(page);
-  await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
-  await page.getByRole('radiogroup', { name: 'Save to' }).getByRole('radio', { name: 'New note' }).click();
-
   // Ctrl K, a title nothing has yet, Ctrl Enter: a new note with that title.
-  await page.keyboard.press('Control+k');
+  await page.keyboard.press('ControlOrMeta+k');
   const palette = page.getByRole('dialog', { name: 'Search and commands' });
   await palette.getByRole('textbox', { name: 'Search notes or commands' }).fill('Pottery class');
   await page.keyboard.press('Control+Enter');
@@ -139,19 +150,19 @@ test('capture into the journal, Ctrl K to make a note, and an untouched new note
   await expectSaved(page);
   expect((await bootstrap(page)).notes.some((n) => n.id === pottery)).toBe(true);
 
-  // A new note left without a word in it is cleaned up.
+  // A new note left without a word in it never reaches the server, and goes from the list.
   const count = (await bootstrap(page)).notes.length;
   await sidebar(page).getByRole('button', { name: 'New note', exact: true }).click();
   await expect(noteTitle(page)).toBeFocused();
-  const empty = currentNoteId(page);
-  await expect.poll(async () => (await bootstrap(page)).notes.length).toBe(count + 1);
   await sidebar(page).getByRole('button', { name: 'Home', exact: true }).click();
-  await expect.poll(async () => (await bootstrap(page)).notes.some((n) => n.id === empty), { timeout: 10_000 }).toBe(false);
   await sidebar(page).getByRole('button', { name: /^All notes/ }).click();
   await expect(noteList(page).locator('a.row .row-title.is-untitled')).toHaveCount(0);
+  expect((await bootstrap(page)).notes.length).toBe(count);
 });
 
-test('images from other websites wait for a click when set to Ask first', async ({ page, context }) => {
+test('images from other websites wait for a click when set to Ask first', async ({ device }) => {
+  // No service worker (sw.js leaves other websites alone anyway): WebKit doesn't route what a page under one asks for.
+  const { page, context } = await device({ label: 'device 1', serviceWorkers: 'block' });
   // The "other website", answered here, so every request it gets is counted.
   const asked: string[] = [];
   const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
@@ -166,24 +177,40 @@ test('images from other websites wait for a click when set to Ask first', async 
   await closeSettings(page);
 
   await createNote(page, 'Postcard', 'Greetings from the coast\n\n![Beach](https://tracker.example/beach.png)\n\n<img src="https://tracker.example/html.png" alt="Pier">\n');
-  // While editing (live preview), the image is a button to load it, not a request.
-  const askButton = noteText(page).getByRole('button', { name: /Beach: image from tracker\.example\. Click to load/ });
+  // While editing (live preview), the image is a button to open it, not a request.
+  const askButton = noteText(page).getByRole('button', { name: /Beach: image from tracker\.example\. Click to open/ });
   await expect(askButton).toBeVisible();
-  await setMode(page, 'Split');
   await setMode(page, 'Read');
-  const held = preview(page).getByRole('img', { name: /Beach\. Image from tracker\.example: click to load/ });
+  const held = preview(page).getByRole('img', { name: /Beach\. Image from tracker\.example: click to open/ });
   await expect(held).toBeVisible();
   await page.reload();
   await expect(noteTitle(page)).toHaveValue('Postcard');
   await setMode(page, 'Read');
-  await expect(preview(page).getByRole('img', { name: /click to load/ }).first()).toBeVisible();
+  await expect(preview(page).getByRole('img', { name: /click to open/ }).first()).toBeVisible();
   expect(asked).toEqual([]);
 
-  // A click loads that one image, and only it.
+  // A click opens that one image, and only it, in a tab of its own.
+  const opening = context.waitForEvent('page');
   await preview(page).getByRole('img', { name: /Beach\. Image from tracker\.example/ }).click();
+  const tab = await opening;
   await expect.poll(() => asked).toEqual(['https://tracker.example/beach.png']);
+  expect(tab.url()).toBe('https://tracker.example/beach.png');
+  expect(await tab.evaluate(() => [document.referrer, window.opener])).toEqual(['', null]);
+  await tab.close();
 
   await openSettings(page, 'Security');
   await page.getByRole('combobox', { name: 'Images from other websites' }).selectOption('load');
+  await closeSettings(page);
+  // The browser's rule holds until the page opens again; then they load.
+  expect(asked).toHaveLength(1);
+  await page.getByRole('button', { name: 'Reload' }).click();
+  await expect(noteTitle(page)).toHaveValue('Postcard');
+  await setMode(page, 'Read');
+  await expect.poll(() => asked.length).toBeGreaterThan(1);
+  // A raw <img> in a note is never shown (raw HTML keeps only plain tags), so it never asks.
+  expect([...new Set(asked)]).toEqual(['https://tracker.example/beach.png']);
+  // As encryption set it, for the tests after this one.
+  await openSettings(page, 'Security');
+  await page.getByRole('combobox', { name: 'Images from other websites' }).selectOption('ask');
   await closeSettings(page);
 });

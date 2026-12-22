@@ -9,11 +9,13 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   allByRole,
+  answerDialog,
   boot,
   byRole,
   click,
   DAY,
   NOW,
+  pendingDialog,
   queryByRole,
   queryByText,
   render,
@@ -26,6 +28,7 @@ import {
   teardown,
   textOf,
   toasts,
+  type,
   until,
   type Booted,
 } from './ui-shell-helpers';
@@ -80,6 +83,33 @@ async function library() {
     info: { t: [0, 3] },
   });
 }
+
+describe('adding a task', () => {
+  const field = () => byRole('textbox', 'Add a task') as HTMLInputElement;
+
+  it('puts it in today’s journal entry, shows it, and empties the box', async () => {
+    await show();
+    // A box typed as in a note isn't doubled.
+    for (const text of ['Call the bank', '- [ ] Post the parcel due:2026-11-17']) {
+      await type(field(), text);
+      await click(byRole('button', 'Add'));
+      await settle(40);
+    }
+    expect(field().value).toBe('');
+    expect(sections()).toEqual([['Today', ['Post the parcel']], ['2026-11-17', ['Call the bank']]]);
+    expect(toasts(h.store).at(-1)).toBe('Added to today’s journal');
+    expect(Object.values(state().notes).map((n) => [n.title, n.tags])).toEqual([['2026-11-17', ['journal']]]);
+  });
+
+  it('gives the words back if it couldn’t be saved', async () => {
+    await show();
+    server.intercept = (req) => (req.method === 'POST' && req.path !== '/api/notes/batch' ? new Response('{"error":"boom","message":"Something broke."}', { status: 500, headers: { 'content-type': 'application/json' } }) : undefined);
+    await type(field(), 'Call the bank');
+    await click(byRole('button', 'Add'));
+    await settle(40);
+    expect(field().value).toBe('Call the bank');
+  });
+});
 
 describe('what it lists', () => {
   it('reads the notes first, then groups overdue, today and upcoming, then the rest by note', async () => {
@@ -136,6 +166,29 @@ describe('what it lists', () => {
     const nested = box('the fern too').closest('li') as HTMLElement;
     const top = box('water plants').closest('li') as HTMLElement;
     expect(parseInt(nested.style.paddingLeft)).toBeGreaterThan(parseInt(top.style.paddingLeft));
+  });
+
+  it('narrows to the tasks whose words, note, folder or tags match what’s typed in Filter', async () => {
+    await library();
+    await seedFolder('p', 'Projects');
+    await seedNote('garden', { title: 'Garden', folder_id: 'p', tags: ['home'], content: '- [ ] prune roses', info: { t: [0, 1] } });
+    await show();
+    const filter = byRole('searchbox', 'Filter tasks') as HTMLInputElement;
+    await type(filter, 'invoice');
+    expect(sections()).toEqual([['Overdue', ['send invoice']]]);
+    expect(textOf(view().querySelector('.tasks-unread'))).toMatch(/^6 more tasks don’t match the filter\./);
+    // By its note's title or folder, every word typed.
+    await type(filter, 'work tidy');
+    expect(sections()).toEqual([['Work', ['tidy desk']]]);
+    await type(filter, 'projects');
+    expect(sections()).toEqual([['Garden', ['prune roses']]]);
+    // "#home" is the tag only, not the note called Home.
+    await type(filter, '#home');
+    expect(sections()).toEqual([['Garden', ['prune roses']]]);
+    await type(filter, 'zzz');
+    expect(textOf(view().querySelector('.tasks-empty'))).toBe('No tasks match “zzz”.');
+    await click(byRole('button', 'Clear filter'));
+    expect(sections().length).toBeGreaterThan(3);
   });
 
   it('names a task’s folder by its note', async () => {
@@ -210,6 +263,48 @@ describe('what it lists', () => {
     await show();
     expect(summary()).toMatch(/^300 open tasks/);
     expect(view().querySelectorAll('li.task-row')).toHaveLength(300);
+  });
+});
+
+describe('giving a task a date', () => {
+  it('sets, changes and takes off a due date from the task’s own menu, and lists it again by its new date', async () => {
+    await library();
+    await show();
+    const { knownText } = await import('../../src/lib/liveEdit');
+    // Tidy desk had no date: tomorrow (2026-11-18), written as /due writes it.
+    await click(byRole('button', /Give “tidy desk” a date/));
+    await click(byRole('menuitem', 'Tomorrow'));
+    await settle();
+    expect(knownText('work')!.content).toContain('- [ ] tidy desk 📅 2026-11-18');
+    expect(toasts(h.store)).toContain('Due tomorrow');
+    expect(sections()[2]).toEqual(['Upcoming', ['tidy desk', 'plan Q1']]);
+    // The invoice was overdue: today, changed where it's written.
+    await click(byRole('button', /Change when “send invoice” is due/));
+    await click(byRole('menuitem', 'Today'));
+    await settle();
+    expect(knownText('work')!.content).toContain('- [ ] send invoice due:2026-11-17');
+    // And no date at all.
+    await click(byRole('button', /Change when “plan Q1” is due/));
+    await click(byRole('menuitem', 'No date'));
+    await settle();
+    expect(knownText('work')!.content).toContain('- [ ] plan Q1\n');
+    expect(h.saver.statusOf('work')).toBe('pending');
+  });
+
+  it('asks for a date with a date picker, starting from the one it has, and sets the one picked', async () => {
+    await library();
+    await show();
+    const { knownText } = await import('../../src/lib/liveEdit');
+    await click(byRole('button', /Change when “call Sam” is due/));
+    await click(byRole('menuitem', 'Pick a date…'));
+    expect(pendingDialog(h.store)).toMatchObject({ title: 'Due date', date: true, initial: '2026-11-17' });
+    await answerDialog(h.store, '2026-12-24');
+    expect(knownText('work')!.content).toContain('- [ ] call Sam 📅 2026-12-24');
+    // Cancelled, or not a date: nothing changes.
+    await click(byRole('button', /Change when “call Sam” is due/));
+    await click(byRole('menuitem', 'Pick a date…'));
+    await answerDialog(h.store, 'next week');
+    expect(knownText('work')!.content).toContain('- [ ] call Sam 📅 2026-12-24');
   });
 });
 
@@ -299,15 +394,14 @@ describe('repeating tasks', () => {
     expect(summary()).toBe('1 open task.');
   });
 
-  it('are dated only when they have a date or repeat, unless set otherwise', async () => {
-    await seedNote('list', { title: 'List', updated_at: NOW - 1000, content: '- [ ] milk\n- [ ] eggs', info: { t: [0, 2] } });
+  it('are dated only when they have a date or repeat', async () => {
+    await seedNote('list', { title: 'List', updated_at: NOW - 1000, content: '- [ ] milk\n- [ ] eggs 📅 2026-11-20', info: { t: [0, 2] } });
     await show();
     await click(box('milk'));
-    await setSettings({ taskDoneDates: 'all' });
     await click(box('eggs'));
     await settle();
     const { knownText } = await import('../../src/lib/liveEdit');
-    expect(knownText('list')!.content).toBe('- [x] milk\n- [x] eggs ✅ 2026-11-17');
+    expect(knownText('list')!.content).toBe('- [x] milk\n- [x] eggs 📅 2026-11-20 ✅ 2026-11-17');
   });
 });
 
@@ -322,12 +416,11 @@ describe('around the view', () => {
     expect(queryByRole('button', 'Show sidebar')).toBeNull();
   });
 
-  it('offers to show the sidebar on a wide screen when it’s hidden', async () => {
+  it('has no Back button on a wide screen, and leaves Show sidebar to the note list beside it', async () => {
     await show();
     expect(queryByRole('button', 'Back')).toBeNull();
     await setSettings({ sidebarCollapsed: true });
-    await click(byRole('button', 'Show sidebar'));
-    expect(h.settings.useSettings.getState().sidebarCollapsed).toBe(false);
+    expect(queryByRole('button', 'Show sidebar')).toBeNull();
   });
 
   it('labels every tick box with what ticking it does and the task, and each section', async () => {

@@ -8,27 +8,26 @@
  * Any other {{…}} is left as it is.
  */
 
-const pad = (n: number) => String(n).padStart(2, '0');
+import { todayIso } from './utils';
 
-export function isoDate(d: Date): string {
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
+
+const pad = (n: number) => String(n).padStart(2, '0');
 
 /** A YYYY-MM-DD date as a local date (at the given time of day), or null if it isn't one. */
 export function parseIsoDate(text: string, at: Date = new Date(0, 0, 1, 12)): Date | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text.trim());
   if (!m) return null;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), at.getHours(), at.getMinutes());
-  return isoDate(d) === text.trim() ? d : null;
+  return todayIso(d) === text.trim() ? d : null;
 }
 
 export function fillTemplate(text: string, vars: { date: Date; title?: string }): string {
   const d = vars.date;
   const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   const values: Record<string, string> = {
-    date: isoDate(d),
+    date: todayIso(d),
     time,
-    datetime: `${isoDate(d)} ${time}`,
+    datetime: `${todayIso(d)} ${time}`,
     weekday: d.toLocaleDateString(undefined, { weekday: 'long' }),
     longdate: d.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }),
     year: String(d.getFullYear()),

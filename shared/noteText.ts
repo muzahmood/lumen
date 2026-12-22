@@ -1,7 +1,9 @@
-/**
- * Note text helpers: cleaning titles and tags, and the summaries shown in lists. Shared by the Worker
- * (plaintext notes) and the app (end-to-end encrypted notes, whose text the Worker never sees).
- */
+// Shared by the Worker (plaintext notes) and the app (encrypted notes, whose text the Worker never sees).
+
+import { isMediaAddress, UNSHOWN_ADDRESS } from './media';
+
+/** Not a picture: video, audio, or a file no browser shows (see media.ts). */
+const notPicture = (src: string) => isMediaAddress(src) || UNSHOWN_ADDRESS.test(src);
 
 export function cleanTitle(value: unknown): string {
   if (typeof value !== 'string') return '';
@@ -15,7 +17,7 @@ export function cleanTags(value: unknown): string[] {
   for (const raw of value) {
     if (typeof raw !== 'string') continue;
     // Spaces around the tag (and around a leading #) are dropped, not made into dashes: " #job" is "job".
-    const tag = raw.trim().replace(/^#+/, '').trim().replace(/\s+/g, '-').slice(0, 60);
+    const tag = cutAt(raw.trim().replace(/^#+/, '').trim().replace(/\s+/g, '-'), 60);
     if (!tag) continue;
     const key = tag.toLowerCase();
     if (seen.has(key)) continue;
@@ -26,19 +28,12 @@ export function cleanTags(value: unknown): string[] {
   return out;
 }
 
-/*
- * These run in the Worker on every save, under a CPU limit of a few milliseconds, so every pattern must
- * stay linear on any input:
- * - A bracket's contents exclude the opening character too ([^\[\]]*, [^()]*, [^<>]+), so a scan stops
- *   at the next opener instead of running to the end of the note from every one of them. (40 KB of
- *   "![" took over a second before.)
- * - Line starts use [ \t], not \s: with the m flag, \s* also runs across blank lines, so a long run of
- *   them was rescanned from every line (20,000 blank lines took half a second).
- */
+// These run in the Worker on every save under a few-ms CPU limit, so every pattern must stay linear: bracket
+// contents exclude the opener too, so a scan stops at the next one; line starts use [ \t], not \s (with the
+// m flag \s* runs across blank lines, rescanning them from every line).
 const IMAGE_RE = /!\[[^[\]]*\]\([^()]*\)/g;
 const LINK_RE = /\[([^[\]]*)\]\([^()]*\)/g;
 
-/** Plain-text preview of a Markdown body, used in note lists. */
 /* ------------------------------------------------- math as plain text --- */
 
 const TEX_SYMBOLS: Record<string, string> = {
@@ -66,11 +61,7 @@ function script(text: string, map: Record<string, string>, mark: string): string
   return chars.length === 1 ? `${mark}${text}` : `${mark}(${text})`;
 }
 
-/**
- * A formula's TeX as plain text for list previews: Greek letters and common symbols as characters,
- * powers and indices as small digits where possible, fractions and roots spelled out. Not typesetting,
- * just readable: "e^{i\pi}" reads "e^(iπ)", "x^2" reads "x²".
- */
+/** A formula's TeX as readable plain text for list previews: "e^{i\pi}" reads "e^(iπ)", "x^2" reads "x²". */
 export function texToText(tex: string): string {
   const simple = (s: string) => (/^[\p{L}\p{N}.]+$/u.test(s) ? s : `(${s})`);
   // Innermost first, a few levels deep: a root inside a fraction, or a fraction inside a root.
@@ -141,22 +132,15 @@ export function makeExcerpt(md: string): string {
 
 /* ----------------------------------------------------- outside code --- */
 
-/**
- * `fn` applied to the parts of an inline run that aren't code spans (`code`, ``code``), as CommonMark
- * reads them: a span closes at the next run of exactly as many backticks. Linear time: each length's
- * runs are walked once, so a note full of unmatched backticks can't make this slow.
- */
+// `fn` applied outside code spans, as CommonMark reads them (a span closes at the next run of exactly as many
+// backticks). Linear: each length's runs are walked once, so unmatched backticks can't make it slow.
 function outsideInlineCode(text: string, fn: (part: string) => string, code: (part: string) => string = (part) => part): string {
   const runs: Array<[number, number]> = [];
-  for (let i = 0; i < text.length; ) {
-    if (text.charCodeAt(i) !== 96) {
-      i++;
-      continue;
-    }
+  for (let i = text.indexOf('`'); i !== -1; ) {
     let j = i;
     while (text.charCodeAt(j) === 96) j++;
     runs.push([i, j - i]);
-    i = j;
+    i = text.indexOf('`', j);
   }
   if (!runs.length) return fn(text);
   const byLength = new Map<number, number[]>();
@@ -190,65 +174,98 @@ function outsideInlineCode(text: string, fn: (part: string) => string, code: (pa
 
 const same = (part: string) => part;
 
-/**
- * `fn` applied to a note's Markdown outside fenced code blocks and code spans, and `code` (by default
- * nothing) to the code: each fenced line, fences included, and each code span, backticks included.
- */
+/** `fn` applied outside fenced code and code spans; `code` (default: unchanged) to the code, fences and backticks included. */
 export function outsideCode(src: string, fn: (part: string) => string, code: (part: string) => string = same): string {
   const out: string[] = [];
-  let prose: string[] = [];
+  eachOutsideCode(src, fn, code, out);
+  return out.join('\n');
+}
+
+/** outsideCode's pass over the note, gathering what `fn` and `code` return in `out` (proseOnly needs none of it). */
+function eachOutsideCode(src: string, fn: (part: string) => string, code: (part: string) => string, out: string[] | null) {
+  // The paragraph being gathered is src from `from` to `to` (whole lines); `from` is -1 while there's none.
+  let from = -1;
+  let to = 0;
   let fence: string | null = null;
   let fenceDepth = 0;
   const flush = () => {
-    if (prose.length) out.push(outsideInlineCode(prose.join('\n'), fn, code));
-    prose = [];
+    if (from >= 0) {
+      const done = outsideInlineCode(src.slice(from, to), fn, code);
+      out?.push(done);
+    }
+    from = -1;
   };
-  for (const line of src.split('\n')) {
-    // As linesOutsideCode reads fences: one can sit in a quote or callout (its lines start with the
-    // same ">" markers, and it ends when that quote does) or under a list item (indented past 3
-    // spaces). In doubt it counts as code: renaming a note then leaves a link alone rather than
-    // rewriting code.
-    const quote = QUOTE_PREFIX.exec(line)![1];
-    const depth = quote.split('>').length - 1;
-    const inner = line.slice(quote.length);
+  const gather = (start: number, end: number) => {
+    if (from < 0) from = start;
+    to = end;
+  };
+  for (let start = 0, end = 0; start <= src.length; start = end + 1) {
+    end = src.indexOf('\n', start);
+    if (end === -1) end = src.length;
+    const first = src.charCodeAt(start);
+    // Fast path: a line not starting with a space, ">", "#", ` or ~ is text (unless in an unquoted fence).
+    if (first > 32 && first < 128 && first !== 62 && first !== 35 && first !== 96 && first !== 126 && !(fence && fenceDepth === 0)) {
+      // A fence in a quote ends at a line outside the quote.
+      fence = null;
+      gather(start, end);
+      continue;
+    }
+    const line = src.slice(start, end);
+    // Fences are read loosely (in a quote or callout, under a list item, at any indent): in doubt it's code,
+    // so renaming a note leaves a link alone rather than rewriting code.
+    let depth = 0;
+    let inner = line;
+    const lead = line.charCodeAt(0);
+    // Only a line starting with a space, a tab or ">" can have quote markers (most lines don't).
+    if (lead === 62 || lead === 32 || lead === 9) {
+      const quote = QUOTE_PREFIX.exec(line)![1];
+      depth = quote.split('>').length - 1;
+      inner = line.slice(quote.length);
+    }
     if (fence && depth < fenceDepth) fence = null;
     if (fence) {
-      out.push(code(line));
-      const close = /^[ \t]*(`{3,}|~{3,})\s*$/.exec(inner);
+      const done = code(line);
+      out?.push(done);
+      const close = FENCE_CLOSE.exec(inner);
       if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
       continue;
     }
-    // A run of backticks followed by more backticks on the line is code in the text, not a fence.
-    const open = /^[ \t]*(?:(`{3,})(?![^\n]*`)|(~{3,}))/.exec(inner);
+    const mark = firstMark(inner);
+    const open = mark === 96 || mark === 126 ? FENCE_OPEN.exec(inner) : null;
     if (open) {
       flush();
       fence = open[1] ?? open[2];
       fenceDepth = depth;
-      out.push(code(line));
+      const done = code(line);
+      out?.push(done);
       continue;
     }
-    // A code span can't reach past its paragraph: a blank line ends one, and a heading is one of its own.
-    // So a lone backtick in one paragraph doesn't pair with another paragraphs later, hiding the links between.
-    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line)) {
+    // A code span can't reach past its paragraph (a blank line or a heading), so a lone backtick can't pair
+    // with one paragraphs later and hide the links between.
+    if ((lead === 35 || lead === 32) && /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line)) {
       flush();
-      prose.push(line);
+      gather(start, end);
       flush();
       continue;
     }
-    prose.push(line);
+    gather(start, end);
     if (!line.trim()) flush();
   }
   flush();
-  return out.join('\n');
 }
 
 /** The note's Markdown with code (fenced blocks and code spans) left out. */
 function proseOnly(md: string): string {
   const parts: string[] = [];
-  outsideCode(md, (part) => {
-    parts.push(part);
-    return part;
-  });
+  eachOutsideCode(
+    md,
+    (part) => {
+      parts.push(part);
+      return part;
+    },
+    same,
+    null,
+  );
   return parts.join('\n');
 }
 
@@ -258,11 +275,7 @@ export interface NoteLinks {
   w: string[];
 }
 
-/**
- * The links a note makes to other notes. Encrypted notes keep these in their encrypted preview, so the
- * app can tell which notes link to which from the note list alone. Capped, so a note made of nothing
- * but links can't push its preview past the server's size limit. Links written inside code aren't links.
- */
+/** Kept in encrypted notes' previews (backlinks from the list alone), so capped to fit the server's size limit. */
 export function makeLinks(source: string): NoteLinks {
   const md = proseOnly(source);
   const ids = new Set<string>();
@@ -283,97 +296,266 @@ export function makeLinks(source: string): NoteLinks {
   return { n: [...ids], w: [...titles] };
 }
 
-/**
- * Small summary shown in note lists: first image (thumbnail), task progress,
- * diagram/drawing counts and a word count. Stored as compact JSON.
- */
-// The quote markers ("> > ") can be read only one way, so a line of many of them fails fast instead of
-// trying every way to split their spaces (exponential in the depth).
+// Quote markers ("> > ") parse only one way, so many of them fail fast instead of backtracking exponentially.
 const TASK_BOX = /^(?:[ \t]*>)*[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[([ xX])\](?:[ \t]|$)/;
-const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})/;
 /** A line's quote markers, taken whole (a lookahead isn't backtracked into), so many of them fail fast. */
 const QUOTE_PREFIX = /^(?=((?:[ \t]*>[ \t]?)*))\1/;
+/** A fence's opening line; backticks with more later on the line are inline code (```npm i```), not a fence. */
+const FENCE_OPEN = /^[ \t]*(?:(`{3,})(?![^\n]*`)|(~{3,}))/;
+/** A line that can close a fence: one opened with no more of the same character. */
+const FENCE_CLOSE = /^[ \t]*(`{3,}|~{3,})\s*$/;
+
+// The line reading below runs on every line in the Worker on every save, so it reads characters, not patterns.
+
+function skipBlank(s: string, from: number): number {
+  let i = from;
+  while (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9) i++;
+  return i;
+}
+
+/** The first character of a line that isn't a space or a tab, as a character code (NaN on a blank line). */
+const firstMark = (s: string) => s.charCodeAt(skipBlank(s, 0));
+
+/** The column reached from `col` across the spaces and tabs from `from` to `to` (a tab reaches the next multiple of four). */
+function columnAfter(s: string, from: number, to: number, col: number): number {
+  let c = col;
+  for (let i = from; i < to; i++) c = s.charCodeAt(i) === 9 ? c + 4 - (c % 4) : c + 1;
+  return c;
+}
+
+/** A space, a tab, or the end of the line. */
+const endsWord = (s: string, i: number) => i >= s.length || s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9;
+
+/** Where a list item's marker at `at` ends (a bullet, or a number of up to nine digits with "." or ")"), or -1 for none. */
+function listMarkerEnd(s: string, at: number): number {
+  const c = s.charCodeAt(at);
+  let end = at + 1;
+  if (c !== 45 && c !== 42 && c !== 43) {
+    let j = at;
+    while (j - at < 9 && s.charCodeAt(j) >= 48 && s.charCodeAt(j) <= 57) j++;
+    const after = s.charCodeAt(j);
+    if (j === at || (after !== 46 && after !== 41)) return -1;
+    end = j + 1;
+  }
+  return endsWord(s, end) ? end : -1;
+}
+
+/** A thematic break from `at` to the end ("---", "* * *"), which isn't a list item even where it starts like one. */
+function isBreak(s: string, at: number): boolean {
+  const c = s.charCodeAt(at);
+  if (c !== 45 && c !== 42 && c !== 95) return false;
+  let n = 0;
+  for (let i = at; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch === c) n++;
+    else if (ch !== 32 && ch !== 9) return false;
+  }
+  return n >= 3;
+}
+
+function isHeading(s: string, at: number): boolean {
+  let j = at;
+  while (s.charCodeAt(j) === 35) j++;
+  return j > at && j - at <= 6 && endsWord(s, j);
+}
+
+/** A fenced block: its info string, its opening line and last line, and whether that last line is its closing fence. */
+export type FenceFn = (info: string, start: number, end: number, closed: boolean) => void;
 
 /**
- * Calls `fn` for each line outside fenced code, as CommonMark reads it: a fence can sit in a quote or
- * callout (its lines then start with the same ">" markers), and ends when that quote does. Lines are
- * passed without a Windows "\r" (`raw` keeps it). Shared by the list's task count and the Tasks view.
+ * Calls `fn` for each line outside code and `fence` for each fenced block, exactly as reading view
+ * (markdown-it) reads them: the Tasks view ticks a task by editing its line, so code must never count.
+ * `line` comes without a Windows "\r" (`raw` keeps it).
  */
-export function linesOutsideCode(md: string, fn: (line: string, index: number, raw: string) => void) {
+function eachLine(
+  md: string,
+  fn: ((line: string, index: number, raw: string) => void) | null,
+  fence?: FenceFn,
+) {
   const lines = md.split('\n');
-  let fence: string | null = null;
-  let fenceDepth = 0;
+  // The open fence's backticks or tildes, its quote depth, its list item's text column (0 outside a list), its line and info string.
+  let open: string | null = null;
+  let openDepth = 0;
+  let openBase = 0;
+  let openAt = 0;
+  let openInfo = '';
+  let depth = 0;
+  // Where the text of each list item the line can be inside starts (a column), innermost last.
+  let items: number[] = [];
+  // The line before was text, which a line indented more carries on rather than starting code.
+  let afterText = false;
+  const leave = (cols: number) => {
+    while (items.length && items[items.length - 1] > cols) items.pop();
+  };
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    const quote = QUOTE_PREFIX.exec(line)![1];
-    const depth = quote.split('>').length - 1;
-    const inner = line.slice(quote.length);
-    if (fence && depth < fenceDepth) fence = null;
-    const f = FENCE_LINE.exec(inner);
-    if (fence) {
-      if (f && f[1][0] === fence[0] && f[1].length >= fence.length && /^ {0,3}(`{3,}|~{3,})\s*$/.test(inner)) fence = null;
+    let d = 0;
+    let inner = line;
+    const lead = line.charCodeAt(0);
+    // Only a line starting with a space, a tab or ">" can have quote markers (most lines don't).
+    if (lead === 62 || lead === 32 || lead === 9) {
+      const quote = QUOTE_PREFIX.exec(line)![1];
+      if (quote) {
+        d = quote.split('>').length - 1;
+        inner = line.slice(quote.length);
+      }
+    }
+    const at = skipBlank(inner, 0);
+    const cols = columnAfter(inner, 0, at, 0);
+    if (open !== null) {
+      // A fence ends with its quote, or its list item (a non-blank line less indented than the item's text)…
+      if (d < openDepth || (at < inner.length && cols < openBase)) {
+        open = null;
+        fence?.(openInfo, openAt, i - 1, false);
+      } else {
+        // …or at a line of at least as many of its backticks or tildes, indented less than code would be.
+        const close = cols < openBase + 4 ? FENCE_CLOSE.exec(inner) : null;
+        if (close && close[1][0] === open[0] && close[1].length >= open.length) {
+          open = null;
+          fence?.(openInfo, openAt, i, true);
+        }
+        continue;
+      }
+    }
+    if (d !== depth) {
+      // Inside a new quote starts afresh; after one ends, a line right after its text carries it on, not code.
+      if (d > depth) afterText = false;
+      depth = d;
+      items = [];
+    }
+    if (at === inner.length) {
+      // A blank line ends text; an indented code block goes on past it.
+      afterText = false;
+      fn?.(line, i, raw);
       continue;
     }
-    if (f) {
-      fence = f[1];
-      fenceDepth = depth;
+    // After a blank line or a block, a line is only inside the list items whose text it reaches…
+    if (!afterText) leave(cols);
+    if (cols >= (items.length ? items[items.length - 1] : 0) + 4) {
+      // …and 4+ columns past the innermost one's text it's indented code, or right after text, that text carried on.
+      if (afterText) fn?.(line, i, raw);
       continue;
     }
-    fn(line, i, raw);
+    const c = inner.charCodeAt(at);
+    if (c === 96 || c === 126) {
+      const f = FENCE_OPEN.exec(inner);
+      if (f) {
+        leave(cols);
+        open = f[1] ?? f[2];
+        openDepth = d;
+        openBase = items.length ? items[items.length - 1] : 0;
+        openAt = i;
+        openInfo = inner.slice(at + open.length);
+        afterText = false;
+        continue;
+      }
+    }
+    if (isBreak(inner, at)) {
+      leave(cols);
+      afterText = false;
+      fn?.(line, i, raw);
+      continue;
+    }
+    const after = listMarkerEnd(inner, at);
+    if (after !== -1) {
+      // A list item: inside the items whose text starts no further in than its marker.
+      leave(cols);
+      const marker = cols + (after - at);
+      const textAt = skipBlank(inner, after);
+      const textCol = columnAfter(inner, after, textAt, marker);
+      const empty = textAt === inner.length;
+      // Text five or more columns past the marker is indented code inside the item ("-     [ ] x").
+      const code = !empty && textCol - marker > 4;
+      // The item's text starts past the 1 to 4 spaces after its marker; otherwise one past the marker.
+      items.push(empty || code ? marker + 1 : textCol);
+      // A fence as the item's text ("- ```js") opens inside the item.
+      const t = inner.charCodeAt(textAt);
+      const f = !code && (t === 96 || t === 126) ? FENCE_OPEN.exec(inner.slice(textAt)) : null;
+      if (f) {
+        open = f[1] ?? f[2];
+        openDepth = d;
+        openBase = textCol;
+        openAt = i;
+        openInfo = inner.slice(textAt + open.length);
+        afterText = false;
+        continue;
+      }
+      afterText = !empty && !code;
+      if (!code) fn?.(line, i, raw);
+      continue;
+    }
+    if (isHeading(inner, at)) {
+      leave(cols);
+      afterText = false;
+    } else {
+      afterText = true;
+    }
+    fn?.(line, i, raw);
   }
+  if (open !== null) fence?.(openInfo, openAt, lines.length - 1, false);
 }
+
+/** Calls `fn` for each line of `md` outside code, and `fence` for each fenced block, as reading view reads them (see eachLine). */
+export function linesOutsideCode(md: string, fn: (line: string, index: number, raw: string) => void, fence?: FenceFn) {
+  eachLine(md, fn, fence);
+}
+
+/** A fence's info string names a Mermaid diagram (as reading view reads it: its first word). */
+const MERMAID_INFO = /^\s*mermaid(?:\s|$)/i;
 
 /**
- * Tasks as [done, total]: list items starting with [ ] or [x] and something after it, bulleted or
- * numbered, quoted or not, outside code blocks. The same rule as the Tasks view (src/lib/tasks.ts),
- * so the counts agree.
+ * The JSON summary shown in note lists. Runs in the Worker on every save under a few-ms CPU limit, so each
+ * part is skipped when the note can't have what it looks for.
  */
-function countTasks(md: string): [number, number] {
-  if (!/\[[ xX]\]/.test(md)) return [0, 0];
-  let done = 0;
-  let total = 0;
-  linesOutsideCode(md, (line) => {
-    const m = TASK_BOX.exec(line);
-    // An empty box isn't a task until it says something (as the Tasks view reads it).
-    if (!m || !line.slice(m[0].length).trim()) return;
-    total++;
-    if (m[1] !== ' ') done++;
-  });
-  return [done, total];
-}
-
 export function makeInfo(md: string): string {
-  const info: { th?: string; t?: [number, number]; d?: number; dr?: number; w?: number; im?: number } = {};
-  const media = /\.(mp4|webm|mov|m4v|ogv|mp3|m4a|wav|ogg|oga|flac|aac)$/i;
-  // At most one path segment (the file name) after the id, so a link such as /api/files/x/../../… can't
-  // point the list's thumbnail at some other address of the site.
-  const thumb = /!\[[^[\]]*\]\((\/api\/(?:files\/[A-Za-z0-9_-]+(?:\/[^\s)/]*)?|drawings\/[A-Za-z0-9_-]+\.svg))\)/g;
-  let m: RegExpExecArray | null;
-  while ((m = thumb.exec(md))) {
-    if (!media.test(m[1])) {
-      info.th = m[1];
-      break;
+  const info: { th?: string; t?: [number, number]; d?: number; dr?: number; im?: number } = {};
+  if (md.includes('![')) {
+    // At most one path segment after the id, so /api/files/x/../../… can't point the thumbnail elsewhere on the site.
+    const thumb = /!\[[^[\]]*\]\((\/api\/(?:files\/[A-Za-z0-9_-]+(?:\/[^\s)/]*)?|drawings\/[A-Za-z0-9_-]+\.svg))\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = thumb.exec(md))) {
+      if (!notPicture(m[1])) {
+        info.th = m[1];
+        break;
+      }
     }
+    // Pictures (for has:image): not drawings, video, audio, or examples written in code.
+    let images = 0;
+    for (const img of proseOnly(md).matchAll(/!\[[^[\]]*\]\(([^()]*)\)/g)) {
+      const url = img[1].trim().replace(/^<|>$/g, '').split(/\s/)[0];
+      if (url && !url.startsWith('/api/drawings/') && !notPicture(url) && ++images >= 99) break;
+    }
+    if (images) info.im = images;
   }
-  // Pictures (for has:image): uploaded or from other websites, not drawings, video or audio, and not
-  // an example written in code.
-  let images = 0;
-  for (const img of (md.includes('![') ? proseOnly(md) : '').matchAll(/!\[[^[\]]*\]\(([^()]*)\)/g)) {
-    const url = img[1].trim().replace(/^<|>$/g, '').split(/\s/)[0];
-    if (url && !url.startsWith('/api/drawings/') && !media.test(url) && ++images >= 99) break;
+  // Tasks (read as the Tasks view reads them, so the counts agree) and Mermaid diagrams, in one pass.
+  const boxes = /\[[ xX]\]/.test(md);
+  const charts = /mermaid/i.test(md);
+  if (boxes || charts) {
+    let done = 0;
+    let total = 0;
+    let diagrams = 0;
+    eachLine(
+      md,
+      boxes
+        ? (line) => {
+            const m = TASK_BOX.exec(line);
+            // An empty box isn't a task until it says something (as the Tasks view reads it).
+            if (!m || !line.slice(m[0].length).trim()) return;
+            total++;
+            if (m[1] !== ' ') done++;
+          }
+        : null,
+      charts
+        ? (fenceInfo) => {
+            if (MERMAID_INFO.test(fenceInfo)) diagrams++;
+          }
+        : undefined,
+    );
+    if (total) info.t = [done, total];
+    if (diagrams) info.d = diagrams;
   }
-  if (images) info.im = images;
-  const tasks = countTasks(md);
-  if (tasks[1]) info.t = tasks;
-  const diagrams = md.match(/^[ \t]*```+[ \t]*mermaid/gm)?.length ?? 0;
-  if (diagrams) info.d = diagrams;
-  const drawings = md.match(/\/api\/drawings\/[A-Za-z0-9_-]+\.svg/g)?.length ?? 0;
+  const drawings = md.includes('/api/drawings/') ? (md.match(/\/api\/drawings\/[A-Za-z0-9_-]+\.svg/g)?.length ?? 0) : 0;
   if (drawings) info.dr = drawings;
-  const words = md
-    .replace(/```[\s\S]*?(```|$)/g, ' ')
-    .replace(IMAGE_RE, ' ')
-    .match(/[\p{L}\p{N}][\p{L}\p{N}'’]*/gu)?.length;
-  if (words) info.w = words;
   return JSON.stringify(info);
 }

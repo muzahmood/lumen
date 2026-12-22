@@ -1,101 +1,68 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  CalendarDays,
-  CircleCheck,
   FileText,
   Folder as FolderIcon,
   HardDriveDownload,
-  PanelLeftOpen,
   PenTool,
-  Search,
   Settings,
   Workflow,
 } from 'lucide-react';
-import { useSettings } from '../lib/settings';
+import { readCapture, writeCapture } from '../lib/capture';
 import {
   captureNote,
-  newDiagramNote,
-  newDrawingNote,
-  newNote,
-  openDailyNote,
   openNote,
   openTasks as openTasksView,
   setFilter,
-  toast,
   useApp,
 } from '../lib/store';
-import { captureToJournal, isTemplate } from '../lib/journal';
-import type { NoteMeta } from '../lib/types';
-import { greeting, modKey, noteTitle, shortTime } from '../lib/utils';
-import { APP_NAME, BrandMark, wordmarkClass } from './Sidebar';
+import { isTemplate } from '../lib/journal';
+import { syncNotes } from '../lib/library';
+import { knownText } from '../lib/liveEdit';
+import { tasksOf } from '../lib/tasks';
+import { greeting, modKey, noteTitle, previewOf, shortTime, todayIso } from '../lib/utils';
+import { APP_NAME, BrandMark } from './Sidebar';
 import { AssetImg } from './AssetImg';
-import { IconButton, Segmented, Skeleton } from './ui';
+import { noteMenuItems, useNotePress } from './NoteList';
+import { IconButton, MenuPopover, Skeleton } from './ui';
 
-const CAPTURE_KEY = 'kb.capture';
+/** As last counted: still shown while the text of a note changed on another device is on its way. */
+let dueCounts = { overdue: 0, dueToday: 0 };
 
-function QuickAction({
-  icon,
-  title,
-  desc,
-  tone,
-  onClick,
-  kbd,
-}: {
-  icon: React.ReactNode;
-  title: string;
-  desc: string;
-  tone: string;
-  onClick: () => void;
-  kbd?: string;
-}) {
-  return (
-    <button type="button" className={`quick quick-${tone}`} onClick={onClick}>
-      <span className="quick-icon">{icon}</span>
-      <span className="quick-text">
-        <span className="quick-title">{title}</span>
-        <span className="quick-desc">{desc}</span>
-      </span>
-      {kbd && <kbd className="quick-kbd">{kbd}</kbd>}
-    </button>
-  );
-}
-
-function NoteCard({ note, folder }: { note: NoteMeta; folder?: string }) {
-  const thumb = note.info?.th;
-  return (
-    <a
-      className={`card${thumb ? ' has-cover' : ''}`}
-      href={`/note/${note.id}`}
-      onClick={(e) => {
-        if (e.metaKey || e.ctrlKey) return;
-        e.preventDefault();
-        openNote(note.id);
-      }}
-    >
-      {thumb && (
-        <span className={`card-cover${thumb.startsWith('/api/drawings/') ? ' is-drawing' : ''}`}>
-          <AssetImg src={thumb} alt="" loading="lazy" />
-        </span>
-      )}
-      <span className="card-body">
-        <span className="card-title">{noteTitle(note.title)}</span>
-        {!thumb && <span className="card-excerpt">{note.excerpt || 'No additional text'}</span>}
-        <span className="card-meta">
-          <span>{shortTime(note.updated_at)}</span>
-          {folder && (
-            <span className="card-folder">
-              <FolderIcon size={11} /> {folder}
-            </span>
-          )}
-          {note.info?.t && (
-            <span className="card-folder">
-              <CircleCheck size={11} /> {note.info.t[0]}/{note.info.t[1]}
-            </span>
-          )}
-        </span>
-      </span>
-    </a>
-  );
+/**
+ * How many open tasks are overdue and due today. Only a note's text says, so those of `ids` (the notes with
+ * open tasks) are read, from this device where it has them, a moment after Lumen opens rather than as it does.
+ */
+function useDueCounts(ids: string[]): typeof dueCounts {
+  // Drawn again when the date moves on.
+  useApp((s) => s.day);
+  const [, redraw] = useState(0);
+  useEffect(() => {
+    if (!ids.length) return;
+    let live = true;
+    const timer = setTimeout(() => {
+      void syncNotes(ids).then(
+        () => live && redraw((n) => n + 1),
+        () => undefined,
+      );
+    }, 1500);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [ids]);
+  const today = todayIso();
+  const counts = { overdue: 0, dueToday: 0 };
+  for (const id of ids) {
+    const text = knownText(id)?.content;
+    if (text === undefined) return dueCounts;
+    for (const t of tasksOf(id, text)) {
+      if (t.done || !t.due) continue;
+      if (t.due < today) counts.overdue++;
+      else if (t.due === today) counts.dueToday++;
+    }
+  }
+  dueCounts = counts;
+  return counts;
 }
 
 const BACKUP_SNOOZE = 'kb.backup.snooze';
@@ -107,7 +74,6 @@ const DAY = 86_400_000;
  */
 function BackupNudge({ total }: { total: number }) {
   const lastBackup = useApp((s) => s.lastBackup);
-  const encrypted = useApp((s) => s.encryption.on);
   const [snoozed, setSnoozed] = useState(() => {
     try {
       return Number(localStorage.getItem(BACKUP_SNOOZE) || 0) > Date.now();
@@ -134,7 +100,7 @@ function BackupNudge({ total }: { total: number }) {
       <span className="backup-nudge-text">
         <strong>{days === null ? 'You haven’t backed up your notes yet' : `Your last backup was ${days} days ago`}</strong>
         <span>
-          A backup is your own copy of everything, in case something goes wrong.{encrypted ? ' It’s encrypted, and takes a minute.' : ' It takes a minute.'}
+          A backup is your own copy of everything, in case something goes wrong. It’s encrypted, and takes a minute.
         </span>
       </span>
       <span className="backup-nudge-actions">
@@ -149,22 +115,20 @@ function BackupNudge({ total }: { total: number }) {
   );
 }
 
-export function Home() {
+// Memoised: it has no props, so the app redrawing around it (the drawer, a setting) leaves it be.
+export const Home = memo(function Home() {
   const notes = useApp((s) => s.notes);
   const folders = useApp((s) => s.folders);
   const status = useApp((s) => s.status);
-  const sidebarCollapsed = useSettings((s) => s.sidebarCollapsed);
-  const workspaceName = useSettings((s) => s.workspaceName);
-  const updateSettings = useSettings((s) => s.update);
-  const captureTo = useSettings((s) => s.captureTo);
   const [draft, setDraft] = useState(() => {
     try {
-      return localStorage.getItem(CAPTURE_KEY) ?? '';
+      return readCapture();
     } catch {
       return '';
     }
   });
   const [saving, setSaving] = useState(false);
+  const { menu, closeMenu, press } = useNotePress();
   const areaRef = useRef<HTMLTextAreaElement>(null);
   // The date and greeting as of each redraw, and Home redraws once a minute and when it comes back into
   // view: an installed app left open overnight shows today, not yesterday's "Good evening".
@@ -185,8 +149,7 @@ export function Home() {
 
   useEffect(() => {
     try {
-      if (draft) localStorage.setItem(CAPTURE_KEY, draft);
-      else localStorage.removeItem(CAPTURE_KEY);
+      writeCapture(draft);
     } catch {
       /* ignore */
     }
@@ -200,40 +163,34 @@ export function Home() {
   }, [draft]);
 
   const folderName = useMemo(() => new Map(folders.map((f) => [f.id, f.name])), [folders]);
-  const { pinned, recent, openTasks, taskNotes, total } = useMemo(() => {
+  const { recent, openTasks, withTasks, total } = useMemo(() => {
     const live = Object.values(notes).filter((n) => !n.deleted_at);
     const byRecent = live.slice().sort((a, b) => b.updated_at - a.updated_at);
     let openTasks = 0;
-    let taskNotes = 0;
+    const withTasks: string[] = [];
     for (const n of live) {
       if (n.info?.t && n.info.t[0] < n.info.t[1] && !isTemplate(n, folders)) {
         openTasks += n.info.t[1] - n.info.t[0];
-        taskNotes++;
+        withTasks.push(n.id);
       }
     }
     return {
-      pinned: byRecent.filter((n) => n.pinned).slice(0, 6),
-      // Pinned notes already have their own cards above.
-      recent: byRecent.filter((n) => !n.pinned).slice(0, 8),
+      recent: byRecent.slice(0, 8),
       openTasks,
-      taskNotes,
+      withTasks,
       total: live.length,
     };
   }, [notes, folders]);
+  const { overdue, dueToday } = useDueCounts(withTasks);
 
   const save = async () => {
     if (!draft.trim() || saving) return;
+    const sent = draft;
     setSaving(true);
-    let ok: boolean;
-    if (captureTo === 'journal') {
-      const id = await captureToJournal(draft);
-      ok = !!id;
-      if (id) toast('Added to today’s journal', { kind: 'success', action: { label: 'Open', run: () => openNote(id) } });
-    } else {
-      ok = await captureNote(draft);
-    }
+    const ok = !!(await captureNote(sent));
     setSaving(false);
-    if (ok) setDraft('');
+    // Only what was sent: the box stays open while it saves, and words typed meanwhile stay in it.
+    if (ok) setDraft((d) => (d.startsWith(sent) ? d.slice(sent.length).trimStart() : d));
   };
 
   const dateLabel = now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
@@ -241,26 +198,18 @@ export function Home() {
   return (
     <section className="note-pane home" aria-label="Home">
       <header className="pane-header home-header">
-        {sidebarCollapsed && (
-          <IconButton label="Show sidebar" shortcut={`${modKey()} \\`} className="sidebar-open-btn" onClick={() => updateSettings({ sidebarCollapsed: false })}>
-            <PanelLeftOpen size={17} />
-          </IconButton>
-        )}
         <div className="home-brand">
           <BrandMark size={24} />
-          <span className={wordmarkClass(workspaceName || APP_NAME)}>{workspaceName || APP_NAME}</span>
+          <span className="wordmark">{APP_NAME}</span>
         </div>
         <span className="spacer" />
-        <IconButton label="Search" className="home-mobile-only" onClick={() => useApp.setState({ paletteOpen: true })}>
-          <Search size={18} />
-        </IconButton>
         <IconButton label="Settings" className="home-mobile-only" onClick={() => useApp.setState({ settingsOpen: true })}>
           <Settings size={18} />
         </IconButton>
       </header>
 
       <div className="home-scroll">
-        <div className="home-inner">
+        <div className="home-inner" {...press}>
           <div className="home-hero">
             <p className="home-date">{dateLabel}</p>
             <h1 className="home-greeting">{greeting(now)}</h1>
@@ -280,8 +229,10 @@ export function Home() {
                     {total} {total === 1 ? 'note' : 'notes'}, with{' '}
                     <button type="button" className="link-btn home-tasks-link" onClick={openTasksView}>
                       {openTasks} open {openTasks === 1 ? 'task' : 'tasks'}
-                    </button>{' '}
-                    across {taskNotes} {taskNotes === 1 ? 'note' : 'notes'}.
+                    </button>
+                    {overdue || dueToday
+                      ? `: ${[overdue && `${overdue} overdue`, dueToday && `${dueToday} due today`].filter(Boolean).join(', ')}.`
+                      : ` across ${withTasks.length} ${withTasks.length === 1 ? 'note' : 'notes'}.`}
                   </>
                 ) : (
                   `${total} ${total === 1 ? 'note' : 'notes'}, and no open tasks.`
@@ -313,42 +264,22 @@ export function Home() {
               name="quick-capture"
             />
             <div className="capture-bar">
-              <Segmented
-                size="sm"
-                label="Save to"
-                value={captureTo}
-                onChange={(v) => updateSettings({ captureTo: v })}
-                options={[
-                  { value: 'note', label: 'New note' },
-                  { value: 'journal', label: 'Journal' },
-                ]}
-              />
-              <span className="capture-hint">
-                {captureTo === 'journal' ? 'Added to today’s entry, with the time.' : 'The first line becomes the title.'}
-              </span>
+              <span className="capture-hint">The first line becomes the title.</span>
               <span className="spacer" />
               <span className="capture-keys" aria-hidden="true">
                 <kbd>{modKey()}</kbd>
                 <kbd>Enter</kbd>
               </span>
               <button type="submit" className="btn btn-primary btn-sm" disabled={!draft.trim() || saving}>
-                {captureTo === 'journal' ? 'Add' : 'Save note'}
+                Save note
               </button>
             </div>
           </form>
 
-          <div className="quick-grid">
-            <QuickAction icon={<FileText size={18} />} title="New note" desc="Start from a blank page" tone="accent" kbd="Alt N" onClick={() => void newNote()} />
-            <QuickAction icon={<PenTool size={18} />} title="Drawing" desc="Sketch on a whiteboard" tone="rose" onClick={() => void newDrawingNote()} />
-            <QuickAction icon={<Workflow size={18} />} title="Diagram" desc="Flowcharts and more" tone="teal" onClick={() => void newDiagramNote()} />
-            <QuickAction icon={<CalendarDays size={18} />} title="Journal" desc="Today’s entry" tone="amber" onClick={() => void openDailyNote()} />
-          </div>
-
           {status === 'ready' && <BackupNudge total={total} />}
 
           {status === 'loading' ? (
-            // Placeholder rows until the notes are in, replaced whole by the sections below rather than
-            // filled in: a Pinned section arriving above them would push them down the page.
+            // Placeholder rows until the notes are in, replaced whole by the section below.
             <div className="home-section home-loading" aria-hidden="true">
               <div className="home-section-head">
                 <Skeleton width={128} height={14} />
@@ -367,22 +298,6 @@ export function Home() {
             </div>
           ) : (
             <>
-              {pinned.length > 0 && (
-                <section className="home-section" aria-label="Pinned">
-                  <div className="home-section-head">
-                    <h2>Pinned</h2>
-                    <button type="button" className="link-btn" onClick={() => setFilter({ kind: 'pinned' })}>
-                      Show all
-                    </button>
-                  </div>
-                  <div className="card-grid">
-                    {pinned.map((n) => (
-                      <NoteCard key={n.id} note={n} folder={n.folder_id ? folderName.get(n.folder_id) : undefined} />
-                    ))}
-                  </div>
-                </section>
-              )}
-
               <section className="home-section" aria-label="Recently edited">
                 <div className="home-section-head">
                   <h2>Recently edited</h2>
@@ -393,15 +308,14 @@ export function Home() {
                   )}
                 </div>
                 {recent.length === 0 ? (
-                  <p className="home-empty">
-                    {pinned.length ? 'Your pinned notes are above. Other notes show up here as you edit them.' : 'Notes you edit show up here.'}
-                  </p>
+                  <p className="home-empty">Notes you edit show up here.</p>
                 ) : (
                   <div className="recent-list">
                     {recent.map((n) => (
                       <a
                         key={n.id}
                         href={`/note/${n.id}`}
+                        data-id={n.id}
                         className="recent"
                         onClick={(e) => {
                           if (e.metaKey || e.ctrlKey) return;
@@ -428,7 +342,7 @@ export function Home() {
                                 <FolderIcon size={11} /> {folderName.get(n.folder_id)}
                               </span>
                             )}
-                            <span className="recent-snippet">{n.excerpt || 'No additional text'}</span>
+                            <span className="recent-snippet">{previewOf(n.title, n.excerpt) || 'No additional text'}</span>
                           </span>
                         </span>
                         <time className="recent-time">{shortTime(n.updated_at)}</time>
@@ -441,6 +355,7 @@ export function Home() {
           )}
         </div>
       </div>
+      {menu && <MenuPopover anchor={menu} items={noteMenuItems(menu.note, folders)} onClose={closeMenu} />}
     </section>
   );
-}
+});

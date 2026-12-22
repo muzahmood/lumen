@@ -3,14 +3,13 @@
  * The note list (src/lib/store.ts) with the app's real API client, against a stand-in server: changes
  * to several notes at once (shown at once, saved a few at a time, put back where they fail), the trash,
  * renaming, merging and removing tags with Undo, the cached text of open notes, and the clean-up of a
- * new note left empty.
+ * new note left empty. The app is unlocked with a key the stand-in reads with (cov-helpers.ts).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { decryptText, encryptText, newMasterKey } from '../../src/lib/crypto';
+import { newMasterKey } from '../../src/lib/crypto';
+import { json, metaOf, NOW, plainRow, polyfillMatchMedia, settle, standInServer, type Req, type Row } from './cov-helpers';
 
-window.matchMedia ??= ((q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia;
-
-const NOW = 1_700_000_000_000;
+polyfillMatchMedia();
 
 let store: typeof import('../../src/lib/store');
 let saver: typeof import('../../src/lib/saver');
@@ -20,115 +19,11 @@ let tabSeq = 0;
 
 /* --------------------------------------------------- stand-in server --- */
 
-interface Row {
-  id: string;
-  folder_id: string | null;
-  title: string;
-  excerpt: string;
-  info: Record<string, unknown>;
-  tags: string[];
-  pinned: boolean;
-  version: number;
-  created_at: number;
-  updated_at: number;
-  deleted_at: number | null;
-  content: string;
-  enc?: boolean;
-  sealed?: Record<string, string>;
-  kgen?: number;
-}
-interface Req {
-  method: string;
-  path: string;
-  query: URLSearchParams;
-  body: Record<string, any> | undefined;
-}
-
-const rows = new Map<string, Row>();
-let folders: Array<{ id: string; parent_id: string | null; name: string; sort: number; created_at: number; updated_at: number }> = [];
-let log: Req[] = [];
-let created = 0;
+let server: ReturnType<typeof standInServer>;
+let rows: Map<string, Row>;
+let folders: Array<Record<string, unknown>>;
+let log: Req[];
 let intercept: ((req: Req) => Promise<Response | undefined>) | null = null;
-
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const metaOf = ({ content: _c, ...meta }: Row) => meta;
-const missing = () => json(404, { error: 'not_found', message: 'Note not found.' });
-
-function serve(req: Req): Response {
-  const b = req.body ?? {};
-  const one = /^\/api\/notes\/([^/]+)$/.exec(req.path);
-  const act = /^\/api\/notes\/([^/]+)\/(trash|restore)$/.exec(req.path);
-  if (req.method === 'GET' && req.path === '/api/bootstrap') {
-    return json(200, { me: {}, notes: [...rows.values()].map(metaOf), folders, serverTime: Date.now() });
-  }
-  if (req.method === 'POST' && req.path === '/api/notes') {
-    const id = (b.id as string) ?? `srv${++created}`;
-    const row: Row = {
-      id,
-      folder_id: b.folder_id ?? null,
-      title: b.title ?? '',
-      excerpt: '',
-      info: {},
-      tags: b.tags ?? [],
-      pinned: !!b.pinned,
-      version: 1,
-      created_at: Date.now(),
-      updated_at: Date.now(),
-      deleted_at: null,
-      content: b.content ?? '',
-      ...(b.enc ? { enc: true, sealed: b.sealed, kgen: b.kgen } : {}),
-    };
-    rows.set(id, row);
-    return json(200, metaOf(row));
-  }
-  if (req.method === 'POST' && req.path === '/api/trash/empty') {
-    const gone = [...rows.values()].filter((r) => r.deleted_at);
-    gone.forEach((r) => rows.delete(r.id));
-    return json(200, { ok: true, deleted: gone.length });
-  }
-  if (act && req.method === 'POST') {
-    const row = rows.get(act[1]);
-    if (!row) return missing();
-    row.deleted_at = act[2] === 'trash' ? Date.now() : null;
-    return json(200, metaOf(row));
-  }
-  if (one && req.method === 'GET') {
-    const row = rows.get(one[1]);
-    return row ? json(200, row) : missing();
-  }
-  if (one && req.method === 'DELETE') {
-    const row = rows.get(one[1]);
-    const ifVersion = req.query.get('ifVersion');
-    const deleted = !!row && (ifVersion === null || Number(ifVersion) === row.version);
-    if (deleted) rows.delete(one[1]);
-    return json(200, { ok: true, deleted });
-  }
-  if (one && req.method === 'PATCH') {
-    const row = rows.get(one[1]);
-    if (!row) return missing();
-    if (b.folder_id && !folders.some((f) => f.id === b.folder_id)) {
-      return json(409, { error: 'folder_missing', message: 'That folder no longer exists. It may have been deleted on another device.' });
-    }
-    const textChanged = (typeof b.content === 'string' && b.content !== row.content) || (typeof b.title === 'string' && b.title !== row.title);
-    if (typeof b.content === 'string') row.content = b.content;
-    if (typeof b.title === 'string') row.title = b.title;
-    if (Array.isArray(b.tags)) row.tags = b.tags;
-    if ('folder_id' in b) row.folder_id = b.folder_id;
-    if ('pinned' in b) row.pinned = !!b.pinned;
-    if (b.sealed) row.sealed = { ...row.sealed, ...b.sealed };
-    if (textChanged) row.version++;
-    row.updated_at = Date.now();
-    return json(200, metaOf(row));
-  }
-  return json(404, { error: 'no_route', message: 'No such route.' });
-}
-
-async function fakeFetch(input: string, init: RequestInit = {}) {
-  const url = new URL(input, 'http://localhost');
-  const req: Req = { method: init.method ?? 'GET', path: url.pathname, query: url.searchParams, body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined };
-  log.push(req);
-  return (intercept ? await intercept(req) : undefined) ?? serve(req);
-}
 
 /** Requests held until the test lets them through. */
 let held: Array<() => void> = [];
@@ -137,48 +32,12 @@ const failFor = (id: string, status = 500, error = 'internal', message = 'Someth
   intercept = async (req) => (req.path.startsWith(`/api/notes/${id}`) && req.method !== 'GET' ? json(status, { error, message }) : undefined);
 };
 
-async function settle(rounds = 30) {
-  for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
-}
-
 /* ------------------------------------------------------- the device --- */
 
-const at = (id: string, f: string) => `lumen/1/note/${id}/${f}`;
-
-/** A note on the server and in this device's note list (as bootstrap would list it). */
+/** A note on the server (kept readable by the stand-in, sent encrypted) and in this device's note list (as bootstrap would list it). */
 async function seed(id: string, init: Partial<Row> = {}) {
-  const note: Row = {
-    id,
-    folder_id: null,
-    title: `Note ${id}`,
-    excerpt: '',
-    info: {},
-    tags: [],
-    pinned: false,
-    version: 1,
-    created_at: NOW,
-    updated_at: NOW,
-    deleted_at: null,
-    content: `text of ${id}`,
-    ...init,
-  };
-  if (key) {
-    rows.set(id, {
-      ...note,
-      title: '',
-      tags: [],
-      content: await encryptText(key, note.content, at(id, 'content')),
-      enc: true,
-      kgen: 0,
-      sealed: {
-        t: await encryptText(key, note.title, at(id, 'title')),
-        g: await encryptText(key, JSON.stringify(note.tags), at(id, 'tags')),
-        p: await encryptText(key, JSON.stringify({ v: 6, e: '', i: {}, l: { n: [], w: [] } }), at(id, 'preview')),
-      },
-    });
-  } else {
-    rows.set(id, { ...note });
-  }
+  const { enc: _e, ...note } = plainRow(id, { content: `text of ${id}`, ...init });
+  rows.set(id, { ...note });
   store.upsertMeta(metaOf(note));
   return note;
 }
@@ -197,16 +56,14 @@ function answer(value: boolean) {
   d.resolve(value);
 }
 
-const serverTags = async (id: string) => {
-  const row = rows.get(id)!;
-  return key && row.enc ? JSON.parse(await decryptText(key, row.sealed!.g, at(id, 'tags'))) : row.tags;
-};
+const serverTags = async (id: string) => rows.get(id)!.tags;
 
+/** Unlocks this device with a new key, which the stand-in reads with. */
 async function encrypted() {
   key = await newMasterKey();
   const e2ee = await import('../../src/lib/e2ee');
-  apiMod.setKeyGen(0);
   apiMod.setCodec(e2ee.createCodec(key));
+  server.key = key;
 }
 
 beforeEach(async () => {
@@ -214,10 +71,12 @@ beforeEach(async () => {
   sessionStorage.clear();
   sessionStorage.setItem('kb.tab-id', `storetab${++tabSeq}`);
   vi.stubGlobal('BroadcastChannel', undefined);
-  vi.stubGlobal('fetch', fakeFetch);
-  rows.clear();
-  folders = [];
-  log = [];
+  server = standInServer();
+  ({ rows, folders, log } = server);
+  server.on('PATCH', /^\/api\/notes\//, ({ body: b }) =>
+    b.folder_id && !folders.some((f) => f.id === b.folder_id) ? json(409, { error: 'folder_missing', message: 'That folder no longer exists. It may have been deleted on another device.' }) : undefined,
+  );
+  server.on('*', /^/, (req) => intercept?.(req));
   held = [];
   intercept = null;
   key = null;
@@ -226,6 +85,7 @@ beforeEach(async () => {
   apiMod = await import('../../src/lib/api');
   store = await import('../../src/lib/store');
   saver = await import('../../src/lib/saver');
+  await encrypted();
 });
 
 afterEach(() => {
@@ -259,6 +119,7 @@ describe('the cached text of notes', () => {
     await store.loadAll(true);
     expect(listed('a').version).toBe(2);
     await store.duplicateNote('a');
+    await saver.flushAll();
     const copy = [...rows.values()].find((r) => r.id !== 'a')!;
     expect(copy.content).toBe('new text');
   });
@@ -292,7 +153,7 @@ describe('the cached text of notes', () => {
 describe('changing several notes at once', () => {
   it('shows the change at once, saves each note, and says which were saved', async () => {
     for (const id of ['a', 'b', 'c']) await seed(id);
-    folders = [{ id: 'fold1', parent_id: null, name: 'Work', sort: 0, created_at: NOW, updated_at: NOW }];
+    folders.push({ id: 'fold1', parent_id: null, name: 'Work', sort: 0, created_at: NOW, updated_at: NOW });
     intercept = async (req) => (req.method === 'PATCH' ? hold() : undefined);
     const done = store.updateNotesMeta(['a', 'b', 'c'].map((id) => ({ id, patch: { folder_id: 'fold1' } })));
     expect(['a', 'b', 'c'].map((id) => listed(id).folder_id)).toEqual(['fold1', 'fold1', 'fold1']);
@@ -332,7 +193,7 @@ describe('changing several notes at once', () => {
 
   it('refreshes the list when the folder was deleted on another device', async () => {
     await seed('a');
-    folders = [];
+    folders.length = 0;
     const saved = await store.updateNotesMeta([{ id: 'a', patch: { folder_id: 'goneFolder' } }]);
     expect(saved).toEqual([]);
     expect(listed('a').folder_id).toBeNull();
@@ -361,11 +222,11 @@ describe('changing several notes at once', () => {
     expect(store.noteCache.get('a')).toMatchObject({ content: 'typed', version: 2 });
   });
 
-  it('in an encrypted library, never sends a tag in plaintext', async () => {
-    await encrypted();
+  it('never sends a tag in plaintext', async () => {
     await seed('a', { tags: ['secret-project'] });
     await store.updateNotesMeta([{ id: 'a', patch: { tags: ['secret-project', 'clients'] } }]);
-    expect(JSON.stringify(patches()[0].body)).not.toMatch(/secret-project|clients/);
+    // What went over the wire (`body` is what the stand-in read from it).
+    expect(JSON.stringify(patches()[0].sent)).not.toMatch(/secret-project|clients/);
     expect(await serverTags('a')).toEqual(['secret-project', 'clients']);
     expect(tagsOf('a')).toEqual(['secret-project', 'clients']);
   });
@@ -378,7 +239,7 @@ describe('the trash', () => {
     await store.trashNotes(['a', 'b']);
     expect(listed('a').deleted_at).toBeTruthy();
     expect(listed('b').deleted_at).toBeTruthy();
-    expect(store.useApp.getState().noteId).toBeNull();
+    await vi.waitFor(() => expect(store.useApp.getState().noteId).toBeNull());
     const t = lastToast()!;
     expect(t.message).toBe('Moved 2 notes to the trash');
     t.action!.run();
@@ -397,7 +258,7 @@ describe('the trash', () => {
     expect(listed('b').deleted_at).toBeNull();
     expect(toasts().map((t) => t.message)).toEqual(['Something broke.', 'Moved 2 notes to the trash']);
     intercept = null;
-    log = [];
+    log.length = 0;
     lastToast()!.action!.run();
     await settle();
     expect(log.filter((r) => r.path.endsWith('/restore')).map((r) => r.path).sort()).toEqual(['/api/notes/a/restore', '/api/notes/c/restore']);
@@ -498,44 +359,39 @@ describe('the trash', () => {
 });
 
 describe('a new note left empty', () => {
-  it('is deleted only while still at the version it was left at, and leaves the list', async () => {
-    await seed('a', { title: '', content: '' });
-    await store.discardEmptyNote('a', 1);
-    expect(log.find((r) => r.method === 'DELETE')?.query.get('ifVersion')).toBe('1');
-    expect(rows.has('a')).toBe(false);
-    expect(listed('a')).toBeUndefined();
+  it('never reaches the server, and is forgotten when left, leaving the list (Alt N, then closing, left an empty “Untitled”)', async () => {
+    const meta = await store.createNote({}, { open: false });
+    expect(listed(meta.id)).toMatchObject({ version: 0 });
+    await saver.flushAll();
+    expect(saver.discardIfEmpty(meta.id)).toBe(true);
+    expect(listed(meta.id)).toBeUndefined();
+    expect(log.filter((r) => r.method !== 'GET')).toEqual([]);
+    expect(Object.keys(localStorage).filter((k) => k.startsWith('kb.draft.'))).toEqual([]);
   });
 
-  it('stays when another device saved text into it meanwhile', async () => {
-    await seed('a', { title: '', content: '' });
-    Object.assign(rows.get('a')!, { content: 'typed on the phone', version: 2 });
-    await store.discardEmptyNote('a', 1);
-    expect(rows.get('a')!.content).toBe('typed on the phone');
-    expect(listed('a')).toBeTruthy();
+  it('stays once something is typed in it, and reaches the server with that first save', async () => {
+    const meta = await store.createNote({}, { open: false });
+    saver.edit(meta.id, { title: 'Now it has a title' });
+    expect(saver.discardIfEmpty(meta.id)).toBe(false);
+    await saver.flush(meta.id);
+    expect(rows.get(meta.id)).toMatchObject({ title: 'Now it has a title', content: '', version: 1 });
   });
 
-  it('stays when there’s unsaved text for it on this device', async () => {
-    const n = await seed('a', { title: '', content: '' });
-    saver.track({ ...metaOf(n), content: '' } as never);
-    saver.edit('a', { content: 'just typed' });
-    await store.discardEmptyNote('a', 1);
-    expect(log.filter((r) => r.method === 'DELETE')).toEqual([]);
-    expect(listed('a')).toBeTruthy();
+  it('kept empty on a device before (an older version wrote its draft), is dropped on the next start, not made', async () => {
+    localStorage.setItem('kb.draft.empty01~oldtab', JSON.stringify({ title: '', content: '', baseVersion: 0, at: NOW, create: { folder_id: null, tags: [], pinned: false, created_at: NOW } }));
+    saver.recoverDrafts();
+    await saver.flushAll();
+    expect(listed('empty01')).toBeUndefined();
+    expect(log.filter((r) => r.method === 'POST')).toEqual([]);
+    expect(localStorage.getItem('kb.draft.empty01~oldtab')).toBeNull();
   });
 
-  it('stays when it can’t be deleted (offline), with nothing said', async () => {
-    await seed('a', { title: '', content: '' });
-    intercept = async () => Promise.reject(new TypeError('Failed to fetch'));
-    await store.discardEmptyNote('a', 1);
-    expect(listed('a')).toBeTruthy();
+  it('moved to the trash, is simply forgotten', async () => {
+    const meta = await store.createNote({}, { open: false });
+    await store.trashNote(meta.id);
+    expect(listed(meta.id)).toBeUndefined();
+    expect(log.filter((r) => r.method !== 'GET')).toEqual([]);
     expect(toasts()).toEqual([]);
-  });
-
-  it('a note that had text and was emptied keeps its history: it isn’t deleted at its first version', async () => {
-    await seed('a', { title: '', content: '', version: 3 });
-    // Whatever version the clean-up is asked for that isn't the note's own, the server keeps it.
-    await store.discardEmptyNote('a', 1);
-    expect(rows.has('a')).toBe(true);
   });
 });
 
@@ -618,7 +474,7 @@ describe('renaming a tag', () => {
     const undo = toasts().find((t) => t.action?.label === 'Undo')!;
     expect(undo.message).toBe('Renamed #work to #job in 1 note');
     intercept = null;
-    log = [];
+    log.length = 0;
     undo.action!.run();
     await settle();
     expect(patches().map((r) => r.path)).toEqual(['/api/notes/a']);
@@ -640,11 +496,39 @@ describe('renaming a tag', () => {
     expect(store.useApp.getState().filter).toEqual({ kind: 'tag', tag: 'job' });
   });
 
-  it('in an encrypted library, renames it without the server seeing either name', async () => {
-    await encrypted();
+  it('takes the tags under it along, the list on one of them included, and leaves one that only starts the same', async () => {
+    await seed('a', { tags: ['work', 'work/clients'] });
+    await seed('b', { tags: ['Work/clients/acme', 'workshop'] });
+    store.setFilter({ kind: 'tag', tag: 'work/clients' });
+    await store.renameTag('work', 'job');
+    expect([tagsOf('a'), tagsOf('b')]).toEqual([['job', 'job/clients'], ['job/clients/acme', 'workshop']]);
+    expect(store.useApp.getState().filter).toEqual({ kind: 'tag', tag: 'job/clients' });
+    lastToast()!.action!.run();
+    await settle();
+    expect([tagsOf('a'), tagsOf('b')]).toEqual([['work', 'work/clients'], ['Work/clients/acme', 'workshop']]);
+  });
+
+  it('goes alone to a place under itself, where the others already are', async () => {
+    await seed('a', { tags: ['work'] });
+    await seed('b', { tags: ['work/clients'] });
+    await store.renameTag('work', 'work/general');
+    expect([tagsOf('a'), tagsOf('b')]).toEqual([['work/general'], ['work/clients']]);
+  });
+
+  it('asks before one under it runs into a tag already used, naming that one', async () => {
+    await seed('a', { tags: ['work/clients'] });
+    await seed('b', { tags: ['job/Clients'] });
+    const done = store.renameTag('work', 'job');
+    expect(store.useApp.getState().dialog).toMatchObject({ title: 'Merge #work into #job?', message: expect.stringContaining('#job/Clients is already a tag.') });
+    answer(true);
+    await done;
+    expect([tagsOf('a'), tagsOf('b')]).toEqual([['job/clients'], ['job/Clients']]);
+  });
+
+  it('renames it without the server seeing either name', async () => {
     await seed('a', { tags: ['old-name', 'keep'] });
     await store.renameTag('old-name', 'new-name');
-    expect(JSON.stringify(patches().map((r) => r.body))).not.toMatch(/old-name|new-name|keep/);
+    expect(JSON.stringify(patches().map((r) => r.sent))).not.toMatch(/old-name|new-name|keep/);
     expect(await serverTags('a')).toEqual(['new-name', 'keep']);
     expect(tagsOf('a')).toEqual(['new-name', 'keep']);
   });
@@ -669,6 +553,21 @@ describe('removing a tag', () => {
     expect([tagsOf('a'), tagsOf('b')]).toEqual([['draft', 'work'], ['Draft']]);
   });
 
+  it('takes the tags under it too, the list on one of them included, and leaves one that only starts the same', async () => {
+    await seed('a', { tags: ['work', 'work/clients'] });
+    await seed('b', { tags: ['Work/clients/acme', 'workshop'] });
+    store.setFilter({ kind: 'tag', tag: 'work/clients' });
+    const done = store.removeTag('work');
+    expect(store.useApp.getState().dialog).toMatchObject({ message: 'It comes off 2 notes, with the tags under it. The notes themselves stay.' });
+    answer(true);
+    await done;
+    expect([tagsOf('a'), tagsOf('b')]).toEqual([[], ['workshop']]);
+    expect(store.useApp.getState().filter).toEqual({ kind: 'all' });
+    lastToast()!.action!.run();
+    await settle();
+    expect([tagsOf('a'), tagsOf('b')]).toEqual([['work', 'work/clients'], ['Work/clients/acme', 'workshop']]);
+  });
+
   it('removes nothing when the question is declined', async () => {
     await seed('a', { tags: ['draft'] });
     const done = store.removeTag('draft');
@@ -681,16 +580,18 @@ describe('removing a tag', () => {
 
 describe('new notes', () => {
   it('go in the folder or tag being looked at, open ready to type, with their text cached', async () => {
-    folders = [{ id: 'fold1', parent_id: null, name: 'Work', sort: 0, created_at: NOW, updated_at: NOW }];
+    folders.push({ id: 'fold1', parent_id: null, name: 'Work', sort: 0, created_at: NOW, updated_at: NOW });
     store.setFilter({ kind: 'folder', id: 'fold1' });
     const meta = await store.createNote({ content: 'hello' });
-    expect(rows.get(meta.id)).toMatchObject({ folder_id: 'fold1', content: 'hello' });
     expect(store.useApp.getState().noteId).toBe(meta.id);
     expect(store.preferredMode.get(meta.id)).toBe('edit');
+    expect(store.noteCache.get(meta.id)).toMatchObject({ content: 'hello', version: 0 });
+    // On the device first; on the server with its first save.
+    await saver.flush(meta.id);
+    expect(rows.get(meta.id)).toMatchObject({ folder_id: 'fold1', content: 'hello' });
     expect(store.noteCache.get(meta.id)).toMatchObject({ content: 'hello', version: 1 });
     store.setFilter({ kind: 'tag', tag: 'ideas' });
-    const tagged = await store.createNote();
-    expect(rows.get(tagged.id)!.tags).toEqual(['ideas']);
+    expect(await store.createNote()).toMatchObject({ tags: ['ideas'] });
   });
 
   it('a quick capture makes its first line the title, and keeps a long first line as text', async () => {
@@ -698,6 +599,7 @@ describe('new notes', () => {
     expect(await store.captureNote('   ')).toBe(false);
     const long = 'x'.repeat(100);
     await store.captureNote(long);
+    await saver.flushAll();
     const made = [...rows.values()];
     expect(made[0]).toMatchObject({ title: 'Call Sam', content: 'about the move' });
     expect(made[1]).toMatchObject({ title: `${'x'.repeat(60)}…`, content: long });

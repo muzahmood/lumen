@@ -1,16 +1,13 @@
 /**
- * The Worker's fallbacks and error paths (worker/index.ts, worker/gate.ts): search and backlinks when
- * the full-text index can't answer, turning on encryption on an SQLite without secure-delete, and
- * what an unexpected failure looks like from outside (a plain 500, no details, the usual headers).
+ * The Worker's error paths (worker/index.ts, worker/api/*, worker/gate.ts): what an unexpected failure
+ * looks like from outside (a plain 500, no details, the usual headers), and a note id that's taken.
  */
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withEnv } from './api-helpers';
-import { callWith, divertedDb } from './cov-helpers';
-import { get, keyringData, LOCAL, newNote, post, resetLibrary } from './helpers';
+import { divertedDb } from './cov-helpers';
+import { cipher, get, LOCAL, post, resetLibrary, sealedFields } from './helpers';
 import { secureResponse } from '../../worker/gate';
-
-const ftsDown = () => divertedDb((sql) => sql.includes('notes_fts MATCH'), new Error('SQLITE_ERROR: fts5: syntax error near "secret"'));
 
 beforeEach(async () => {
   await resetLibrary();
@@ -18,69 +15,6 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.restoreAllMocks();
-});
-
-describe('when the full-text index can’t answer', () => {
-  it('search falls back to plain matching on titles and text, still leaving out the trash', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const live = await newNote({ title: 'Harbour plans', content: 'Two tug boats and a crane' });
-    const trashed = await newNote({ title: 'Old tug notes', content: 'scrapped' });
-    await post(`/notes/${trashed.id}/trash`);
-    const byTitle = await newNote({ title: 'Tugboat rota', content: 'Mondays' });
-    const res = await withEnv({ DB: ftsDown() }, `${LOCAL}/api/search?q=tug`);
-    expect(res.status).toBe(200);
-    const ids = res.body.results.map((r: { id: string }) => r.id).sort();
-    expect(ids).toEqual([live.id, byTitle.id].sort());
-    expect(res.body.results.find((r: { id: string }) => r.id === live.id)).toMatchObject({ title: 'Harbour plans', tags: [], snippet: expect.any(String) });
-    expect(warn).toHaveBeenCalledWith('FTS query failed, falling back to LIKE', expect.any(Error));
-  });
-
-  it('the fallback copes with a % in what’s searched for', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    await newNote({ title: 'Budget', content: 'Rent is 40% of income' });
-    await newNote({ title: 'Other', content: 'nothing to see' });
-    const pct = await withEnv({ DB: ftsDown() }, `${LOCAL}/api/search?q=${encodeURIComponent('40%')}`);
-    expect(pct.body.results.map((r: { title: string }) => r.title)).toEqual(['Budget']);
-  });
-
-  it('the fallback matches %, _ and \\ as typed, not as wildcards or left out', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    await newNote({ title: 'Score', content: 'Passed with 100% on the test' });
-    await newNote({ title: 'Orchard', content: '1000 apples picked' });
-    await newNote({ title: 'Config', content: 'Set file_name in the header' });
-    await newNote({ title: 'Typo', content: 'the filename is wrong' });
-    await newNote({ title: 'Path', content: 'Saved under C:\\notes\\today' });
-    const titles = async (q: string) =>
-      (await withEnv({ DB: ftsDown() }, `${LOCAL}/api/search?q=${encodeURIComponent(q)}`)).body.results.map((r: { title: string }) => r.title).sort();
-    expect(await titles('100%')).toEqual(['Score']);
-    expect(await titles('file_name')).toEqual(['Config']);
-    expect(await titles('le_n')).toEqual(['Config']);
-    expect(await titles('C:\\notes')).toEqual(['Path']);
-  });
-
-  it('backlinks answer with none rather than an error', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const target = await newNote({ title: 'Target' });
-    await newNote({ title: 'Linker', content: 'See [[Target]]' });
-    const ok = await get(`/notes/${target.id}/backlinks`);
-    expect(ok.body.backlinks).toHaveLength(1);
-    const res = await withEnv({ DB: ftsDown() }, `${LOCAL}/api/notes/${target.id}/backlinks`);
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({ backlinks: [] });
-    expect(warn).toHaveBeenCalledWith('backlink search failed', expect.any(Error));
-  });
-});
-
-describe('turning on encryption', () => {
-  it('still works on an SQLite without secure-delete, saying so in the logs', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const db = divertedDb((sql) => sql.includes('secure-delete'), new Error('SQLITE_ERROR: unknown special query'));
-    const res = await callWith({ DB: db }, 'POST', '/keyring', { data: keyringData(), replaces: null });
-    expect(res.status).toBe(201);
-    expect(res.body.keyring.id).toEqual(expect.any(Number));
-    expect(warn).toHaveBeenCalledWith('FTS secure-delete unavailable', expect.any(Error));
-    expect((await get('/bootstrap')).body.encryption.on).toBe(true);
-  });
 });
 
 describe('an unexpected failure', () => {
@@ -125,7 +59,7 @@ describe('an unexpected failure', () => {
     expect(res.status).toBe(500);
     expect(res.body).toEqual({ error: 'server_error', message: expect.any(String) });
     expect(res.headers.get('x-frame-options')).toBe('DENY');
-    expect(res.headers.get('strict-transport-security')).toBe('max-age=31536000');
+    expect(res.headers.get('strict-transport-security')).toBe('max-age=63072000');
   });
 
   it('without the app’s files bound, pages answer 404 rather than failing', async () => {
@@ -176,12 +110,13 @@ describe('serving the app’s own files', () => {
 
 describe('creating a note with an id that’s taken', () => {
   it('is refused as a conflict, leaving the note that has it alone', async () => {
-    const first = await post('/notes', { id: 'takenid1', title: 'First', content: 'kept' });
+    const kept = cipher();
+    const first = await post('/notes', { id: 'takenid1', enc: true, content: kept, sealed: sealedFields() });
     expect(first.status).toBe(201);
-    const second = await post('/notes', { id: 'takenid1', title: 'Second', content: 'not kept' });
+    const second = await post('/notes', { id: 'takenid1', enc: true, content: cipher(), sealed: sealedFields() });
     expect(second.status).toBe(409);
     expect(second.body.error).toBe('exists');
-    expect((await get('/notes/takenid1')).body).toMatchObject({ title: 'First', content: 'kept', version: 1 });
+    expect((await get('/notes/takenid1')).body).toMatchObject({ content: kept, version: 1 });
     expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM notes WHERE id = 'takenid1'`).first()).toEqual({ n: 1 });
   });
 });

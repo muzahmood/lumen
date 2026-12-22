@@ -82,7 +82,7 @@ test('restore an earlier version from the note’s history', async ({ page }) =>
   await expect(history.locator('.history-item')).toHaveCount(1);
   await history.locator('.history-item').first().click();
   // What restoring it would change: the second paragraph goes.
-  await expect(history.getByRole('table', { name: 'Changes' }).locator('.is-add', { hasText: 'A second paragraph, later regretted' })).toBeVisible();
+  await expect(history.getByRole('group', { name: 'Changes' }).locator('.is-del', { hasText: 'A second paragraph, later regretted' })).toBeVisible();
   await history.getByRole('button', { name: 'Restore this version' }).click();
   const confirm = dialog(page, 'Restore this version?');
   await confirm.getByRole('button', { name: 'Restore version' }).click();

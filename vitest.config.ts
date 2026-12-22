@@ -12,6 +12,8 @@ import { defineConfig } from 'vitest/config';
  * Nothing touches the Cloudflare account: remote bindings are off and outbound fetches are stubbed.
  */
 const TEAM = 'https://lumen-test.cloudflareaccess.com';
+/** A stranger's own Zero Trust team, its sign-ins as valid as the owner's (setup.test.ts). */
+const STRANGER_TEAM = 'https://stranger-team.cloudflareaccess.com';
 const AUD = 'a'.repeat(64);
 const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const publicJwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-key', alg: 'RS256', use: 'sig' };
@@ -39,7 +41,7 @@ export default defineConfig({
               },
               outboundService(request: Request) {
                 const url = new URL(request.url);
-                if (url.origin === TEAM && url.pathname === '/cdn-cgi/access/certs') {
+                if ((url.origin === TEAM || url.origin === STRANGER_TEAM) && url.pathname === '/cdn-cgi/access/certs') {
                   return new Response(JSON.stringify({ keys: [publicJwk] }), { headers: { 'Content-Type': 'application/json' } });
                 }
                 return new Response(`Unexpected outbound request in tests: ${request.method} ${request.url}`, { status: 599 });

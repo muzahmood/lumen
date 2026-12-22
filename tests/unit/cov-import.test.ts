@@ -2,8 +2,8 @@
 /**
  * Bringing notes in (src/lib/backup.ts): Markdown files made by Lumen or any other app (front matter,
  * a first heading, or the file name for the title), into the folder being viewed and encrypted like any
- * other when the library is; restoring a backup whose .zip isn't quite as expected; and the header of
- * an encrypted backup file (src/lib/sealedBackup.ts).
+ * other; restoring a backup whose .zip isn't quite as expected; and the header of an encrypted backup
+ * file (src/lib/sealedBackup.ts). The app is unlocked with a key the stand-in reads with (cov-helpers.ts).
  */
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
@@ -23,7 +23,9 @@ let e2ee: typeof import('../../src/lib/e2ee');
 let server: StandIn;
 let key: CryptoKey;
 
-const md = (name: string, text: string) => new File([text], name, { type: 'text/markdown' });
+/** A file as the picker gives it: with its path, when it came with the folder it's in. */
+const md = (path: string, text: string) =>
+  Object.defineProperty(new File([text], path.split('/').at(-1)!, { type: 'text/markdown' }), 'webkitRelativePath', { value: path.includes('/') ? path : '' });
 const created = () => server.requests('POST', '/api/notes').map((r) => r.body);
 
 beforeAll(async () => {
@@ -44,6 +46,8 @@ beforeEach(async () => {
   e2ee = await import('../../src/lib/e2ee');
   backup = await import('../../src/lib/backup');
   sealedBackup = await import('../../src/lib/sealedBackup');
+  apiMod.setCodec(e2ee.createCodec(key));
+  server.key = key;
 });
 
 afterEach(() => {
@@ -54,11 +58,11 @@ afterEach(() => {
 
 describe('importing Markdown files', () => {
   it('takes the title and tags from front matter, as other apps write it', async () => {
-    const n = await backup.importMarkdownFiles(
+    const { count } = await backup.importMarkdownFiles(
       [md('ignored.md', '---\ntitle: \'Trip plan\'\ntags: [#travel, "2026", \'summer\']\naliases: [x]\n---\nPack light.\n')],
       () => undefined,
     );
-    expect(n).toBe(1);
+    expect(count).toBe(1);
     expect(created()[0]).toMatchObject({ title: 'Trip plan', content: 'Pack light.\n', tags: ['travel', '2026', 'summer'] });
   });
 
@@ -91,11 +95,79 @@ describe('importing Markdown files', () => {
     expect(server.requests('GET', '/api/bootstrap')).toHaveLength(1);
   });
 
-  it('encrypts what it imports when the library is encrypted', async () => {
-    apiMod.setCodec(e2ee.createCodec(key));
+  it('carries on past a file that’s refused, names it, and still refreshes the list', async () => {
+    server.on('POST', '/api/notes', (req) => (req.body.content === 'huge' ? json(413, { error: 'too_large', message: 'Note is too large.' }) : undefined));
+    const done = await backup.importMarkdownFiles([md('a.md', 'a'), md('b.md', 'huge'), md('c.md', 'c')], () => undefined);
+    expect(done).toEqual({ count: 2, failed: ['b.md'], reason: 'Note is too large.', others: 0 });
+    expect(created().map((b) => b.title)).toEqual(['a', 'b', 'c']);
+    expect(server.requests('GET', '/api/bootstrap')).toHaveLength(1);
+  });
+
+  it('stops when nothing more would get through, naming every file still to do', async () => {
+    server.on('POST', '/api/notes', (req) => (req.body.content === 'a' ? undefined : json(429, { error: 'quota_exceeded', message: 'Used up.' })));
+    const done = await backup.importMarkdownFiles([md('a.md', 'a'), md('b.md', 'b'), md('c.md', 'c')], () => undefined);
+    expect(done).toMatchObject({ count: 1, failed: ['b.md', 'c.md'] });
+    expect(created()).toHaveLength(2);
+  });
+
+  it('keeps a whole folder’s own folders, using those already there, and leaves out what isn’t a note', async () => {
+    const at = { sort: 0, created_at: NOW, updated_at: NOW };
+    store.useApp.setState({
+      filter: { kind: 'folder', id: 'top1' },
+      folders: [
+        { id: 'top1', name: 'Everything', parent_id: null, ...at },
+        { id: 'vault1', name: 'vault', parent_id: 'top1', ...at },
+        // Of that name, but elsewhere.
+        { id: 'other1', name: 'Trips', parent_id: null, ...at },
+      ],
+    });
+    server.on('POST', '/api/folders', (req) => json(201, { id: req.body.id, name: req.body.name, parent_id: req.body.parent_id, ...at }));
+    const done = await backup.importMarkdownFiles(
+      [md('Vault/Trips/2026/Rome.md', 'r'), md('Vault/Trips/Packing.txt', 'p'), md('Vault/Home.md', 'h'), md('Vault/Trips/2026/Oslo.md', 'o'), md('Vault/Trips/map.png', ''), md('Vault/.obsidian/notes.md', 'x')],
+      () => undefined,
+    );
+    expect(done).toEqual({ count: 4, failed: [], reason: '', others: 1 });
+    // Each under an id chosen here (its encrypted name is bound to it).
+    const [trips, y2026] = server.requests('POST', '/api/folders').map((r) => r.body.id);
+    expect(server.requests('POST', '/api/folders').map((r) => [r.body.name, r.body.parent_id])).toEqual([
+      ['Trips', 'vault1'],
+      ['2026', trips],
+    ]);
+    expect(created().map((b) => [b.title, b.folder_id])).toEqual([
+      ['Rome', y2026],
+      ['Packing', trips],
+      ['Home', 'vault1'],
+      ['Oslo', y2026],
+    ]);
+  });
+
+  it('brings the pictures a folder’s notes show by relative path, once each, and leaves out the rest', async () => {
+    const picture = (path: string) => Object.defineProperty(new File(['px'], path.split('/').at(-1)!, { type: 'image/png' }), 'webkitRelativePath', { value: path });
+    server.on('POST', '/api/files', (req) => json(201, { id: req.headers['x-file-id'], name: 'x.png', mime: 'image/png', size: 2, url: `/api/files/${req.headers['x-file-id']}/x.png` }));
+    const done = await backup.importMarkdownFiles(
+      [
+        md('Vault/Trips/Rome.md', '![The map](../img/map%20one.png "Rome") and ![](<../img/Cat.PNG>)\n![remote](https://example.com/a.png) ![gone](nothere.png)'),
+        md('Vault/Home.md', 'Again: ![map](img/map%20one.png)'),
+        picture('Vault/img/map one.png'),
+        picture('Vault/img/cat.png'),
+        picture('Vault/img/unused.png'),
+      ],
+      () => undefined,
+    );
+    expect(done).toEqual({ count: 2, failed: [], reason: '', others: 1 });
+    expect(server.requests('POST', '/api/files')).toHaveLength(2);
+    const [file1, file2] = server.requests('POST', '/api/files').map((r) => r.headers['x-file-id']);
+    expect(created().map((b) => b.content)).toEqual([
+      `![The map](/api/files/${file1}/x.png "Rome") and ![](/api/files/${file2}/x.png)\n![remote](https://example.com/a.png) ![gone](nothere.png)`,
+      `Again: ![map](/api/files/${file1}/x.png)`,
+    ]);
+  });
+
+  it('encrypts what it imports', async () => {
     await backup.importMarkdownFiles([md('secret.md', '---\ntitle: Diary\ntags: [private]\n---\nDear diary')], () => undefined);
-    const [body] = created();
-    expect(body).toMatchObject({ enc: true, kgen: 0 });
+    // As it went over the wire.
+    const body = server.requests('POST', '/api/notes')[0].sent;
+    expect(body).toMatchObject({ enc: true });
     expect(JSON.stringify(body)).not.toMatch(/Diary|diary|private/);
     expect(await decryptText(key, body.sealed.t, `lumen/1/note/${body.id}/title`)).toBe('Diary');
     expect(await decryptText(key, body.content, `lumen/1/note/${body.id}/content`)).toBe('Dear diary');
@@ -135,20 +207,58 @@ describe('restoring a backup that isn’t quite as expected', () => {
     expect(server.requests('POST', '/api/folders')).toEqual([]);
   });
 
+  it('leaves a folder as it is when it was renamed or moved since, or the backup has only a stand-in for its name', async () => {
+    const folder = (id: string, name: string, updated_at: number, extra: Record<string, unknown> = {}) => ({ id, name, parent_id: null, sort: 0, created_at: NOW - 9e6, updated_at, ...extra });
+    // As the library has them now: one renamed after the backup was made, one older.
+    store.useApp.setState({ folders: [folder('renamed1', 'Clients 2027', NOW + 60_000), folder('locked01', 'Diary', NOW - 9e6), folder('plain001', 'Old', NOW - 9e6)] });
+    server.on('POST', '/api/folders', (req) => json(201, { ...folder(String(req.body!.id), String(req.body!.name), NOW) }));
+    const file = zipOf({
+      'kb-backup.json': manifest({
+        folders: [
+          folder('renamed1', 'Clients', NOW - 9e6),
+          folder('locked01', 'Locked folder', NOW - 9e6, { nameUnreadable: true }),
+          folder('plain001', 'Old, as backed up', NOW - 9e6),
+          folder('gone0001', 'Gone since', NOW - 9e6),
+        ],
+      }),
+    });
+    await backup.restoreBackup(file, () => undefined);
+    // Only those it may: the one gone since comes back, the unchanged one gets the backup's name.
+    expect(server.requests('POST', '/api/folders').map((r) => r.body!.id)).toEqual(['plain001', 'gone0001']);
+  });
+
   it('makes parent folders before their subfolders, whatever order they’re listed in, and survives a loop', async () => {
     const folder = (id: string, parent: string | null) => ({ id, name: id, parent_id: parent, sort: 0, created_at: NOW, updated_at: NOW });
     const file = zipOf({
       'kb-backup.json': manifest({ folders: [folder('grandkid', 'kid'), folder('kid', 'top'), folder('top', null), folder('loopA', 'loopB'), folder('loopB', 'loopA')] }),
     });
     const result = await backup.restoreBackup(file, () => undefined);
-    expect(result).toEqual({ notes: 0, files: 0, drawings: 0, keptDrawings: 0, failed: [] });
+    expect(result).toEqual({ notes: 0, files: 0, drawings: 0, keptDrawings: 0, toTrash: 0, failed: [] });
     const order = server.requests('POST', '/api/folders').map((r) => r.body.id);
     expect(order.indexOf('top')).toBeLessThan(order.indexOf('kid'));
     expect(order.indexOf('kid')).toBeLessThan(order.indexOf('grandkid'));
     expect(order).toHaveLength(5);
   });
 
-  it('finds a file by its id when its name was made safe differently, and skips files and drawings that aren’t there', async () => {
+  it('puts a folder whose parent is neither in the backup nor here at the top level, rather than leaving it out', async () => {
+    const folder = (id: string, parent: string | null) => ({ id, name: id, parent_id: parent, sort: 0, created_at: NOW, updated_at: NOW });
+    // As the server answers a parent that isn't there.
+    server.on('POST', '/api/folders', (req) =>
+      req.body.parent_id === 'gone'
+        ? json(409, { error: 'folder_missing', message: 'That folder no longer exists. It may have been deleted on another device.' })
+        : json(201, { id: req.body.id, name: req.body.name, parent_id: req.body.parent_id ?? null, sort: 0, created_at: NOW, updated_at: NOW }),
+    );
+    const result = await backup.restoreBackup(zipOf({ 'kb-backup.json': manifest({ folders: [folder('orphan', 'gone'), folder('kid', 'orphan')] }) }), () => undefined);
+    expect(result.failed).toEqual([]);
+    expect(server.requests('POST', '/api/folders').map((r) => [r.body.id, r.body.parent_id])).toEqual([
+      ['orphan', 'gone'],
+      ['orphan', null],
+      // Its own subfolder still goes in it.
+      ['kid', 'orphan'],
+    ]);
+  });
+
+  it('finds a file by its id when its name was made safe differently, and lists files and drawings that aren’t there', async () => {
     server.on('POST', '/api/files', (req) => json(201, { id: req.headers['x-file-id'], name: 'x', mime: 'image/png', url: `/api/files/${req.headers['x-file-id']}` }));
     server.on('PUT', /^\/api\/drawings\//, () => json(200, { ok: true }));
     const file = zipOf({
@@ -170,7 +280,16 @@ describe('restoring a backup that isn’t quite as expected', () => {
       'drawings/drawB2.svg': '<svg/>', // its scene is missing
     });
     const result = await backup.restoreBackup(file, () => undefined);
-    expect(result).toEqual({ notes: 1, files: 1, drawings: 1, keptDrawings: 0, failed: [] });
+    // Listed in the backup but not in its file (they couldn't be downloaded when it was made): said, not skipped quietly.
+    expect(result).toEqual({
+      notes: 1,
+      files: 1,
+      drawings: 1,
+      keptDrawings: 0,
+      toTrash: 0,
+      failed: ['gone.png (It isn’t in the backup file.)', 'Drawing drawB2 (It isn’t in the backup file.)'],
+    });
+    expect(backup.restoreSummary(result!).kind).toBe('error');
     expect(server.requests('POST', '/api/files').map((r) => r.headers['x-file-id'])).toEqual(['fileA1']);
     expect(server.requests('PUT', /^\/api\/drawings\/[^/]+$/).map((r) => r.path)).toEqual(['/api/drawings/drawA1']);
     expect(created()[0]).toMatchObject({ restore: true, id: 'note1' });
@@ -265,7 +384,7 @@ describe('restoring over a library that has changed since the backup', () => {
         () => undefined,
       )
       .catch((e: Error) => e);
-    expect((err as Error).message).toMatch(/^The restore stopped after 1 notes, 0 files and 0 drawings: Lumen has used up today’s Cloudflare free allowance\..* Restore the same backup again to finish it\.$/);
+    expect((err as Error).message).toMatch(/^The restore stopped after 1 note, 0 files and 0 drawings: Lumen has used up today’s Cloudflare free allowance\..* Restore the same backup again to finish it\.$/);
     // It stopped at the first refusal rather than trying every file.
     expect(server.requests('POST', '/api/files')).toHaveLength(1);
   });

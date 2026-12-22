@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { isTicked, nextDate, parseTasks, repeatRule, tickLines, tickTaskLine, toggleTaskIn } from '../../src/lib/tasks';
+import { expectQuick } from './timing';
 
 const TODAY = '2026-11-20'; // a Friday
 
@@ -50,11 +51,6 @@ describe('ticking a task', () => {
     expect(tickTaskLine('- [ ] Pay rent due:2026-11-25', true, TODAY).line).toBe('- [x] Pay rent due:2026-11-25 ✅ 2026-11-20');
   });
 
-  it('dates every task, or none, when set to', () => {
-    expect(tickTaskLine('- [ ] Milk', true, TODAY, 'all').line).toBe('- [x] Milk ✅ 2026-11-20');
-    expect(tickTaskLine('- [ ] Pay rent 📅 2026-11-20', true, TODAY, 'off').line).toBe('- [x] Pay rent 📅 2026-11-20');
-  });
-
   it('takes the date off again when unticked, and replaces an old one when ticked again', () => {
     expect(tickTaskLine('- [x] Pay rent 📅 2026-11-20 ✅ 2026-11-19', false, TODAY)).toEqual({ line: '- [ ] Pay rent 📅 2026-11-20', next: null });
     expect(tickTaskLine('- [X] Plan done:2026-11-01', false, TODAY).line).toBe('- [ ] Plan');
@@ -73,8 +69,6 @@ describe('ticking a task', () => {
     expect(tickTaskLine('- [ ] Stretch 🔁 every day', true, TODAY).next).toBe('- [ ] Stretch 🔁 every day 📅 2026-11-21');
     // In words too, keeping how it was written.
     expect(tickTaskLine('* [ ] Report repeat:every month due:2026-11-30', true, TODAY).next).toBe('* [ ] Report repeat:every month due:2026-12-30');
-    // Even with dates off, it comes back (the date is how it knows when).
-    expect(tickTaskLine('- [ ] Stretch 🔁 every day', true, TODAY, 'off')).toEqual({ line: '- [x] Stretch 🔁 every day', next: '- [ ] Stretch 🔁 every day 📅 2026-11-21' });
   });
 
   it('keeps where the task is: indented, numbered, in a quote', () => {
@@ -118,6 +112,46 @@ describe('a note’s tasks', () => {
     expect(toggleTaskIn('nothing here', task, true, TODAY)).toBeNull();
   });
 
+  it('unticked again, take back the next one their tick added, but not one changed since', () => {
+    const md = ['# Chores', '- [ ] Water plants 🔁 every week 📅 2026-11-18', '- [ ] Milk'].join('\n');
+    const ticked = toggleTaskIn(md, parseTasks(md)[0], true, TODAY)!;
+    const done = parseTasks(ticked).find((t) => t.done)!;
+    expect(toggleTaskIn(ticked, done, false, TODAY)).toBe(md);
+    const edited = ticked.replace('📅 2026-11-25', '📅 2026-11-26');
+    expect(toggleTaskIn(edited, parseTasks(edited).find((t) => t.done)!, false, TODAY)?.split('\n')).toHaveLength(4);
+  });
+
+  it('read a repeat rule up to the task’s next field, a #tag or another of Obsidian’s, so it still comes back', () => {
+    const [a, b, c] = parseTasks(
+      ['- [ ] Water plants 🔁 every week #home 📅 2026-11-18', '- [ ] Review 🔁 every month ⏳ 2026-11-19 ⏫', '- [ ] Bins repeat:every tue and thu #chores ^bins'].join('\n'),
+    );
+    expect(a).toMatchObject({ text: 'Water plants #home', repeat: 'every week', due: '2026-11-18' });
+    expect(b).toMatchObject({ repeat: 'every month' });
+    expect(c).toMatchObject({ text: 'Bins #chores ^bins', repeat: 'every tue and thu' });
+    expect(tickTaskLine('- [ ] Water plants 🔁 every week #home 📅 2026-11-18', true, TODAY).next).toBe('- [ ] Water plants 🔁 every week #home 📅 2026-11-25');
+    expect(tickTaskLine('- [ ] Review 🔁 every month ⏳ 2026-11-19', true, TODAY).next).toBe('- [ ] Review 🔁 every month ⏳ 2026-11-19 📅 2026-12-20');
+  });
+
+  it('don’t take a date that isn’t a day on the calendar for another one: it shows as written', () => {
+    const [rent, done, leap] = parseTasks(['- [ ] Pay rent due:2026-02-30', '- [x] Filed ✅ 2026-13-01', '- [ ] Leap 📅 2028-02-29'].join('\n'));
+    expect(rent).toMatchObject({ text: 'Pay rent due:2026-02-30', due: null });
+    expect(done).toMatchObject({ text: 'Filed ✅ 2026-13-01', doneOn: null });
+    expect(leap).toMatchObject({ text: 'Leap', due: '2028-02-29' });
+    // A repeating one comes back counted from the day it's ticked, its date put right.
+    expect(tickTaskLine('- [ ] Rent 🔁 every month due:2026-02-30', true, TODAY)).toEqual({
+      line: '- [x] Rent 🔁 every month due:2026-02-30 ✅ 2026-11-20',
+      next: '- [ ] Rent 🔁 every month due:2026-12-20',
+    });
+  });
+
+  it('stay quick on a repeat rule followed by a long run of spaces', { retry: 2 }, () => {
+    const line = `- [ ] Swim 🔁 every week${' '.repeat(100_000)}x`;
+    const start = performance.now();
+    expect(parseTasks(line)[0].repeat).toBeNull();
+    tickTaskLine(line, true, TODAY);
+    expectQuick(performance.now() - start, 200);
+  });
+
   it('several at once (Ctrl/⌘ Enter on a selection), each new one above its own', () => {
     const md = ['- [ ] A 🔁 every day 📅 2026-11-20', '- [ ] B', '- [ ] C 🔁 every day 📅 2026-11-20'].join('\n');
     expect(tickLines(md, [{ line: 0, done: true }, { line: 2, done: true }], TODAY).split('\n')).toEqual([
@@ -127,5 +161,40 @@ describe('a note’s tasks', () => {
       '- [ ] C 🔁 every day 📅 2026-11-21',
       '- [x] C 🔁 every day 📅 2026-11-20 ✅ 2026-11-20',
     ]);
+  });
+});
+
+describe('a note with Windows line endings', () => {
+  it('keeps each line’s ending when a task is ticked, so it stays a task and its date stays on its line', () => {
+    const md = '- [ ] Pay rent 📅 2026-11-20\r\n- [ ] Water plants 🔁 every week 📅 2026-11-18\r\n- [ ] Milk\r\n';
+    const ticked = toggleTaskIn(md, parseTasks(md)[0], true, TODAY)!;
+    expect(ticked.split('\n')[0]).toBe('- [x] Pay rent 📅 2026-11-20 ✅ 2026-11-20\r');
+    expect(parseTasks(ticked).map((t) => [t.text, t.done, t.doneOn])).toEqual([
+      ['Pay rent', true, TODAY],
+      ['Water plants', false, null],
+      ['Milk', false, null],
+    ]);
+    // Unticked, it's as it was.
+    expect(toggleTaskIn(ticked, parseTasks(ticked)[0], false, TODAY)).toBe(md);
+    // A repeating one's next line ends as the others do.
+    const again = toggleTaskIn(ticked, parseTasks(ticked)[1], true, TODAY)!;
+    expect(again.split('\n').slice(1, 3)).toEqual(['- [ ] Water plants 🔁 every week 📅 2026-11-25\r', '- [x] Water plants 🔁 every week 📅 2026-11-18 ✅ 2026-11-20\r']);
+    expect(tickLines(md, [{ line: 2, done: true }], TODAY).split('\n')[2]).toBe('- [x] Milk\r');
+  });
+});
+
+describe('cost on hostile lines', () => {
+  it('reads a line of many quote markers that isn’t a task at once, rather than trying every split of its spaces', { retry: 2 }, () => {
+    const deep = `${'> '.repeat(5_000)}x`;
+    const start = performance.now();
+    expect(isTicked(deep)).toBeNull();
+    expect(tickTaskLine(deep, true, TODAY)).toEqual({ line: deep, next: null });
+    // A task looked for by its text past many such lines (moved, or ticked elsewhere since).
+    const md = Array.from({ length: 200 }, () => `${'> '.repeat(40)}x`).join('\n');
+    expect(toggleTaskIn(md, { line: 0, raw: '- [ ] gone' }, true, TODAY)).toBeNull();
+    expectQuick(performance.now() - start, 200);
+    // A real task that deep is still one.
+    expect(isTicked(`${'> '.repeat(40)}- [x] deep`)).toBe(true);
+    expect(tickTaskLine(`${'> '.repeat(3)}- [ ] deep 📅 2026-11-20`, true, TODAY).line).toBe(`${'> '.repeat(3)}- [x] deep 📅 2026-11-20 ✅ 2026-11-20`);
   });
 });

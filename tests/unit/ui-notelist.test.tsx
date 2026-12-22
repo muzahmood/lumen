@@ -2,7 +2,7 @@
 /**
  * The note list (src/components/NoteList.tsx): which notes each view lists and how they're grouped and
  * sorted, its rows, empty states, the search box (on the device, since the library is encrypted; its
- * filters and "Only in …"), the keyboard (arrows, Ctrl/⌘ A, Esc), choosing several notes (Ctrl/⌘ and
+ * filters), the keyboard (arrows, Ctrl/⌘ A, Esc), choosing several notes (Ctrl/⌘ and
  * Shift click, "Select notes") and what the bulk bar does with them, the row menu, dragging, and the trash.
  */
 import React, { act } from 'react';
@@ -48,8 +48,8 @@ import {
 let h: Booted;
 let NoteList: typeof import('../../src/components/NoteList').NoteList;
 
-async function start(opts: { encrypted?: boolean } = {}) {
-  h = await boot(opts);
+async function start() {
+  h = await boot();
   ({ NoteList } = await import('../../src/components/NoteList'));
 }
 
@@ -70,7 +70,7 @@ const row = (title: string) => {
   return r;
 };
 const groups = () =>
-  Array.from(pane().querySelectorAll('section.group')).map((g) => [textOf(g.querySelector('.group-label')), Array.from(g.querySelectorAll('.row-title')).map(textOf)]);
+  Array.from(pane().querySelectorAll('.group')).map((g) => [textOf(g.querySelector('.group-label')), Array.from(g.querySelectorAll('.row-title')).map(textOf)]);
 const searchBox = () => pane().querySelector<HTMLInputElement>('input[type="search"]')!;
 const bulkBar = () => queryByRole('toolbar', 'Chosen notes');
 const state = () => h.store.useApp.getState();
@@ -113,30 +113,36 @@ describe('what the list shows', () => {
     ]);
   });
 
-  it('sorts by title in one section after the pinned ones, ignoring case', async () => {
+  it('sorts by title after the pinned ones, ignoring case, under each first letter', async () => {
     await setSettings({ sort: 'title' });
     await seedNote('c', { title: 'cherry' });
     await seedNote('a', { title: 'Apple' });
+    await seedNote('a2', { title: 'avocado' });
     await seedNote('b', { title: 'banana' });
+    await seedNote('e', { title: 'Été plans' });
+    await seedNote('n', { title: '2027 goals' });
     await seedNote('p', { title: 'Zebra', pinned: true });
     await show();
     expect(groups()).toEqual([
       ['Pinned', ['Zebra']],
-      ['Notes', ['Apple', 'banana', 'cherry']],
+      ['0–9', ['2027 goals']],
+      ['A', ['Apple', 'avocado']],
+      ['B', ['banana']],
+      ['C', ['cherry']],
+      ['E', ['Été plans']],
     ]);
   });
 
-  it('sorts by date created when chosen in View options, showing that date', async () => {
-    await seedNote('old', { title: 'Made first', created_at: NOW - 30 * DAY, updated_at: NOW - 1000 });
-    await seedNote('new', { title: 'Made last', created_at: NOW - 2 * DAY, updated_at: NOW - 40 * DAY });
+  it('sorts by last edited or by title from View options', async () => {
+    await seedNote('old', { title: 'Apple', updated_at: NOW - 40 * DAY });
+    await seedNote('new', { title: 'Banana', updated_at: NOW - 3_600_000 });
     await show();
-    expect(titles()).toEqual(['Made first', 'Made last']);
+    expect(titles()).toEqual(['Banana', 'Apple']);
     await click(byRole('button', 'View options'));
-    expect(menuLabels()).toEqual(['Last edited', 'Date created', 'Title', 'Show previews', 'Select notes']);
-    await chooseMenuItem('Date created');
-    expect(h.settings.useSettings.getState().sort).toBe('created');
-    expect(titles()).toEqual(['Made last', 'Made first']);
-    expect(row('Made last').querySelector('time')!.getAttribute('datetime')).toBe(new Date(NOW - 2 * DAY).toISOString());
+    expect(menuLabels().slice(0, 2)).toEqual(['Last edited', 'Title']);
+    await chooseMenuItem('Title');
+    expect(h.settings.useSettings.getState().sort).toBe('title');
+    expect(titles()).toEqual(['Apple', 'Banana']);
   });
 
   // Not just a tick icon: the items say whether they're checked.
@@ -190,12 +196,83 @@ describe('what the list shows', () => {
     expect(textOf(rows()[0].querySelector('.row-title'))).toBe(long);
   });
 
-  it('lists a large library in full, grouped once', async () => {
+  it('keeps the row that has focus when a section appears above it: the first pin, the day’s first edit', async () => {
+    await seedNote('a1', { title: 'Morning', updated_at: NOW - 3_600_000 });
+    await seedNote('a2', { title: 'Noon', updated_at: NOW - 3_000_000 });
+    await seedNote('b', { title: 'Yesterday’s', updated_at: NOW - DAY });
+    await seedNote('c', { title: 'Older', updated_at: NOW - 3 * DAY });
+    await show();
+    const yesterday = row('Yesterday’s');
+    await focus(yesterday);
+    // Pinned on another device: a Pinned section above the rest.
+    await act(async () => h.store.upsertMeta({ ...state().notes.a1, pinned: true }));
+    expect(groups().map(([label]) => label)).toEqual(['Pinned', 'Today', 'Yesterday', 'Previous 7 days']);
+    expect(row('Yesterday’s')).toBe(yesterday);
+    expect(document.activeElement).toBe(yesterday);
+    // Nothing edited yet today; then the day's first edit makes a "Today" section above the rest.
+    await act(async () => h.store.upsertMeta({ ...state().notes.a1, pinned: false, updated_at: NOW - DAY + 2000 }));
+    await act(async () => h.store.upsertMeta({ ...state().notes.a2, updated_at: NOW - DAY + 1000 }));
+    expect(groups().map(([label]) => label)).toEqual(['Yesterday', 'Previous 7 days']);
+    const older = row('Older');
+    await focus(older);
+    await act(async () => h.store.upsertMeta({ ...state().notes.a1, updated_at: NOW }));
+    expect(groups().map(([label]) => label)).toEqual(['Today', 'Yesterday', 'Previous 7 days']);
+    expect(row('Older')).toBe(older);
+    expect(document.activeElement).toBe(older);
+  });
+
+  it('lists a large library a page at a time (all of it counted), grouped once, the rest on asking', async () => {
     await listNotes(Array.from({ length: 800 }, (_, i) => metaFor(`n${i}`, { title: `Note ${i}`, updated_at: NOW - (i % 4) * DAY - 1000 })));
     await show();
+    // The first 40 drawn, more than a screen holds, so the list shows sooner; the rest aren't built
+    // (and redrawn on every save) until they're scrolled to.
+    expect(rows()).toHaveLength(40);
+    expect(groups().map((g) => g[0])).toEqual(['Today']);
+    expect(textOf(pane().querySelector('.list-count'))).toBe('800');
+    await click(byRole('button', /^Show more \(760 more notes\)/));
+    expect(rows()).toHaveLength(240);
+    // End goes to the very last note, drawing the rest first.
+    rows()[0].focus();
+    await press('End', {}, rows()[0]);
+    await act(async () => new Promise((r) => requestAnimationFrame(() => r(undefined))));
     expect(rows()).toHaveLength(800);
     expect(groups().map((g) => g[0])).toEqual(['Today', 'Yesterday', 'Previous 7 days']);
-    expect(textOf(pane().querySelector('.list-count'))).toBe('800');
+    expect(document.activeElement).toBe(rows()[799]);
+  });
+
+  it('draws the rest of the first page straight after the first rows, once their end is in reach', async () => {
+    // jsdom has no IntersectionObserver: this one reports whatever it watches as in reach at once.
+    const watched: Array<() => void> = [];
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(private cb: IntersectionObserverCallback) {}
+        observe(target: Element) {
+          watched.push(() => this.cb([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver));
+        }
+        disconnect() {}
+        unobserve() {}
+        takeRecords() {
+          return [];
+        }
+      },
+    );
+    try {
+      await listNotes(Array.from({ length: 800 }, (_, i) => metaFor(`n${i}`, { title: `Note ${i}`, updated_at: NOW - 1000 - i })));
+      await show();
+      expect(rows()).toHaveLength(40);
+      await act(async () => watched.shift()?.());
+      expect(rows()).toHaveLength(240);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('always draws the open note, however far down the list it is', async () => {
+    await listNotes(Array.from({ length: 500 }, (_, i) => metaFor(`n${i}`, { title: `Note ${i}`, updated_at: NOW - i * 1000 })));
+    await setApp({ noteId: 'n450' });
+    await show();
+    expect(rows().some((r) => r.getAttribute('aria-current') === 'page')).toBe(true);
   });
 
   it('shows placeholders while the library loads', async () => {
@@ -304,7 +381,7 @@ describe('views', () => {
     expect(button.dataset.tipKbd).toBe('Alt N');
     await click(button);
     await settle();
-    expect(state().noteId).toBe(server.requests('POST', '/api/notes')[0].body!.id);
+    expect(h.saver.isLocalNote(state().noteId!)).toBe(true);
   });
 });
 
@@ -360,11 +437,60 @@ describe('the row menu', () => {
     await seedNote('a', { title: 'Plan', content: 'The whole plan' });
   });
 
-  it('offers pin, duplicate, every folder to move to, and trash', async () => {
+  it('offers pin, moving, duplicate, its link and trash, with every folder behind Move to folder', async () => {
     await show();
     expect(await contextMenu(row('Plan'))).toBe(true);
-    expect(menuLabels()).toEqual(['Pin to top', 'Duplicate', 'No folder', 'Projects', 'Clients', 'Move to trash']);
+    expect(menuLabels()).toEqual(['Pin to top', 'Move to folder…', 'Duplicate', 'Copy link', 'Move to trash']);
+    await chooseMenuItem('Move to folder…');
+    expect(menuLabels()).toEqual(['Move to folder', 'No folder', 'Projects', 'Clients', 'New folder…']);
     expect(openMenu().querySelector('.menu-item.is-checked .menu-label')!.textContent).toBe('No folder');
+  });
+
+  it('says where a note went, and Undo puts it back; a folder can be made on the way', async () => {
+    await show();
+    await contextMenu(row('Plan'));
+    await chooseMenuItem('Move to folder…');
+    await chooseMenuItem('Clients');
+    await settle();
+    expect(state().notes.a.folder_id).toBe('c');
+    expect(toasts(h.store).at(-1)).toBe('Moved 1 note to Clients');
+    await act(async () => state().toasts.at(-1)!.action!.run());
+    await settle();
+    expect([state().notes.a.folder_id, server.rows.get('a')!.folder_id]).toEqual([null, null]);
+    await contextMenu(row('Plan'));
+    await chooseMenuItem('Move to folder…');
+    await chooseMenuItem('New folder…');
+    await answerDialog(h.store, 'Ideas');
+    await settle();
+    expect(state().folders.find((f) => f.id === state().notes.a.folder_id)?.name).toBe('Ideas');
+    expect(toasts(h.store).at(-1)).toBe('Moved 1 note to Ideas');
+  });
+
+  it('offers opening in a new tab with a mouse, as the browser’s own menu for a link would', async () => {
+    const matchMedia = window.matchMedia;
+    window.matchMedia = ((q: string) => ({ matches: q === '(hover: hover)', media: q, addEventListener: () => undefined, removeEventListener: () => undefined })) as unknown as typeof window.matchMedia;
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    try {
+      await show();
+      await contextMenu(row('Plan'));
+      expect(menuLabels()).toEqual(['Pin to top', 'Move to folder…', 'Duplicate', 'Open in new tab', 'Copy link', 'Move to trash']);
+      await chooseMenuItem('Open in new tab');
+      expect(open).toHaveBeenCalledWith('/note/a', '_blank', 'noopener');
+    } finally {
+      open.mockRestore();
+      window.matchMedia = matchMedia;
+    }
+  });
+
+  it('copies the note’s link', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    await show();
+    await contextMenu(row('Plan'));
+    await chooseMenuItem('Copy link');
+    await settle();
+    expect(writeText).toHaveBeenCalledWith(`${location.origin}/note/a`);
+    expect(toasts(h.store).at(-1)).toBe('Link copied');
   });
 
   it('pins a note, moving it into the Pinned section', async () => {
@@ -379,6 +505,7 @@ describe('the row menu', () => {
   it('moves a note to a folder, which its row then names', async () => {
     await show();
     await contextMenu(row('Plan'));
+    await chooseMenuItem('Move to folder…');
     await chooseMenuItem('Clients');
     expect(textOf(row('Plan').querySelector('.row-chip'))).toBe('Clients');
   });
@@ -392,6 +519,7 @@ describe('the row menu', () => {
     expect(copy.title).toBe('Plan (copy)');
     expect(row('Plan (copy)')).toBeTruthy();
     // Sent encrypted, like the original.
+    await h.saver.flushAll();
     const post = server.requests('POST', '/api/notes').at(-1)!;
     expect(post.body!.enc).toBe(true);
     expect(JSON.stringify(post.body)).not.toContain('The whole plan');
@@ -406,6 +534,20 @@ describe('the row menu', () => {
     state().toasts.at(-1)!.action!.run();
     await settle();
     expect(titles()).toEqual(['Plan']);
+    // Back in the list, as it was: not opened, over whatever was being read.
+    expect(state().noteId).toBeNull();
+  });
+
+  it('puts a note trashed while open back, open, with Undo', async () => {
+    await setApp({ noteId: 'a' });
+    await show();
+    await contextMenu(row('Plan'));
+    await chooseMenuItem('Move to trash');
+    await settle();
+    expect(state().noteId).toBeNull();
+    state().toasts.at(-1)!.action!.run();
+    await settle();
+    expect(state().noteId).toBe('a');
   });
 
   it('offers only Restore and Delete forever in the trash', async () => {
@@ -426,6 +568,35 @@ describe('the row menu', () => {
     expect(queryByRole('menu')).toBeNull();
     expect(state().notes.a.pinned).toBe(false);
   });
+
+  it('opens from a long press on a touch screen (an iPhone never right-clicks), without opening the note', async () => {
+    const { LONG_PRESS_MS } = await import('../../src/components/ui');
+    await show();
+    const title = row('Plan').querySelector('.row-title')!;
+    const finger = (type: string) =>
+      title.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true, clientX: 50, clientY: 70 }));
+    await act(async () => void finger('pointerdown'));
+    await wait(LONG_PRESS_MS + 60);
+    expect(menuLabels()).toEqual(['Pin to top', 'Move to folder…', 'Duplicate', 'Copy link', 'Move to trash']);
+    // The finger lifted: no click through to the note under it.
+    await act(async () => {
+      finger('pointerup');
+      title.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(state().noteId).toBeNull();
+    await chooseMenuItem('Pin to top');
+    expect(groups()[0]).toEqual(['Pinned', ['Plan']]);
+  });
+
+  it('opens from a long press on a search result too', async () => {
+    const { LONG_PRESS_MS } = await import('../../src/components/ui');
+    await show();
+    await search('whole plan');
+    const title = row('Plan').querySelector('.row-title')!;
+    await act(async () => void title.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', isPrimary: true })));
+    await wait(LONG_PRESS_MS + 60);
+    expect(menuLabels()).toContain('Move to trash');
+  });
 });
 
 describe('searching', () => {
@@ -443,10 +614,50 @@ describe('searching', () => {
     await search('budget');
     expect(textOf(pane().querySelector('.group-label'))).toBe('2 results');
     expect(titles()).toEqual(['Budget', 'Groceries']);
-    expect(server.requests('GET', '/api/search')).toHaveLength(0);
     expect(textOf(row('Groceries').querySelector('.row-excerpt mark'))).toBe('budget');
     // The search went by the notes' text: its words went nowhere.
     expect(server.log.some((r) => JSON.stringify(r.body ?? '').includes('budget') || r.query.toString().includes('budget'))).toBe(false);
+  });
+
+  it('in the trash, searches the trash', async () => {
+    await library();
+    await setApp({ filter: { kind: 'trash' } });
+    await show();
+    expect(searchBox().getAttribute('placeholder')).toBe('Search trash');
+    await search('budget');
+    expect(titles()).toEqual(['Old budget']);
+  });
+
+  it('lists up to 500 matches, a page at a time, and says when there are more', async () => {
+    await listNotes(Array.from({ length: 501 }, (_, i) => metaFor(`m${i}`, { title: `Match ${i}`, pinned: i < 120 })));
+    await show();
+    await search('is:pinned');
+    expect(textOf(pane().querySelector('.group-label'))).toBe('120 results');
+    expect(rows()).toHaveLength(40);
+    await click(byRole('button', /^Show more \(80 more notes\)/));
+    expect(rows()).toHaveLength(120);
+    await search('-is:journal');
+    expect(textOf(pane().querySelector('.group-label'))).toBe('500+ results');
+  });
+
+  it('opens what it found at the match, keeping the words out of the address', async () => {
+    await library();
+    await show();
+    await search('beans');
+    await click(row('Groceries'));
+    expect(state()).toMatchObject({ noteId: 'b', anchor: '?beans' });
+    expect(location.href).not.toContain('beans');
+  });
+
+  it('a tag’s list has the notes of the tags under it, as searching for it does', async () => {
+    await seedNote('w', { title: 'Work', tags: ['work'] });
+    await seedNote('x', { title: 'Client', tags: ['Work/clients', 'work/calls'] });
+    await seedNote('y', { title: 'Shop', tags: ['workshop'] });
+    await setApp({ filter: { kind: 'tag', tag: 'work' } });
+    await show();
+    expect(titles().sort()).toEqual(['Client', 'Work']);
+    const { tagCounts } = await import('../../src/lib/titles');
+    expect(Object.fromEntries(tagCounts(state().notes).map((t) => [t.tag, t.count]))).toEqual({ work: 2, 'Work/clients': 1, 'work/calls': 1, workshop: 1 });
   });
 
   it('waits for two characters before searching', async () => {
@@ -466,6 +677,17 @@ describe('searching', () => {
     expect(titles()).toEqual(['Budget']);
     await search('budget -beans');
     expect(titles()).toEqual(['Budget']);
+  });
+
+  it('shows a search result like any row: its tags, tasks and pin', async () => {
+    await library();
+    await seedNote('d', { title: 'Budget chores', content: 'budget sweep', tags: ['home'], pinned: true, info: { t: [1, 2] } });
+    await show();
+    await search('budget');
+    const r = row('Budget chores');
+    expect(textOf(r.querySelector('.row-tag'))).toBe('#home');
+    expect(textOf(r.querySelector('.row-badge'))).toBe('1/2');
+    expect(r.querySelector('[aria-label="Pinned"]')).not.toBeNull();
   });
 
   it('says when nothing matches, with how to narrow a search', async () => {
@@ -520,194 +742,46 @@ describe('searching', () => {
     expect(textOf(pane().querySelector('.group-label'))).toBe('1 result');
   });
 
-  it('keeps a search inside the folder that’s open with Only in …, and remembers that', async () => {
+  it('searches every note while a folder is open', async () => {
     await library();
     await setApp({ filter: { kind: 'folder', id: 'p' } });
     await show();
     expect(searchBox().getAttribute('aria-label')).toBe('Search all notes');
-    expect(queryByRole('button', /^Only in/)).toBeNull();
     await search('budget');
     expect(titles()).toEqual(['Budget', 'Groceries']);
-    const only = byRole('button', 'Only in Projects');
-    expect(only.getAttribute('aria-pressed')).toBe('false');
-    await click(only);
-    await wait(260);
+  });
+
+  it('drops a search cleared while it was on its way: nothing found for words no longer in the box', async () => {
+    await seedNote('a', { title: 'Alpha' });
+    await seedNote('b', { title: 'Beta' });
+    let giveUp = () => undefined as void;
+    server.intercept = (req) =>
+      req.path === '/api/notes/batch'
+        ? new Promise<Response>((_, reject) => {
+            giveUp = () => reject(new TypeError('Failed to fetch'));
+          })
+        : undefined;
+    await show();
+    await type(searchBox(), 'al');
+    // Past the typing pause: the search is fetching the notes' text (with the library's own catching up, maybe).
+    await act(async () => new Promise((r) => setTimeout(r, 260)));
+    expect(server.requests('POST', '/api/notes/batch').length).toBeGreaterThan(0);
+    await type(searchBox(), '');
+    await act(async () => giveUp());
     await settle(30);
-    expect(titles()).toEqual(['Budget']);
-    expect(byRole('button', 'Only in Projects').getAttribute('aria-pressed')).toBe('true');
-    expect(searchBox().getAttribute('aria-label')).toBe('Search Projects');
-    expect(searchBox().placeholder).toBe('Search Projects');
-    expect(h.settings.useSettings.getState().searchHere).toBe(true);
-    await search('zebra');
-    expect(textOf(pane().querySelector('.empty-state-body'))).toContain('in Projects');
+    expect(textOf(pane())).not.toMatch(/result/);
+    expect(titles().sort()).toEqual(['Alpha', 'Beta']);
+    expect(pane().querySelector('[role="progressbar"]')).toBeNull();
   });
 
-  it('keeps a search inside a tag with Only in #tag', async () => {
-    await library();
-    await setApp({ filter: { kind: 'tag', tag: 'home' } });
-    await setSettings({ searchHere: true });
-    await show();
-    await search('budget');
-    expect(titles()).toEqual(['Groceries']);
-    expect(byRole('button', 'Only in #home').getAttribute('aria-pressed')).toBe('true');
-  });
-
-  it('in a library that isn’t encrypted, asks the server’s index', async () => {
-    await teardown();
-    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
-    await start({ encrypted: false });
-    await seedNote('a', { title: 'Budget' });
-    server.searchHits = [{ id: 'a', title: 'Budget', folder_id: null, updated_at: NOW, tags: [], snippet: 'the \u0001budget\u0002' }];
-    await show();
-    await search('budget');
-    expect(server.requests('GET', '/api/search')[0].query.get('q')).toBe('budget');
-    expect(titles()).toEqual(['Budget']);
-  });
-
-  it('falls back to matching titles and previews when the server can’t be searched', async () => {
-    await teardown();
-    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
-    await start({ encrypted: false });
+  it('falls back to matching titles and previews when the notes’ text can’t be fetched', async () => {
     await seedNote('a', { title: 'Budget plan' });
     await seedNote('b', { title: 'Other', excerpt: 'about the budget' });
     await seedNote('c', { title: 'Nothing' });
-    server.intercept = (req) => (req.path === '/api/search' ? Promise.reject(new TypeError('Failed to fetch')) : undefined);
+    server.intercept = (req) => (req.path === '/api/notes/batch' ? Promise.reject(new TypeError('Failed to fetch')) : undefined);
     await show();
     await search('budget');
     expect(titles().sort()).toEqual(['Budget plan', 'Other']);
-  });
-});
-
-describe('saved searches', () => {
-  async function library() {
-    await seedFolder('p', 'Projects');
-    await seedFolder('w', 'Work stuff');
-    await seedNote('a', { title: 'Budget', content: 'Plan the yearly budget', folder_id: 'p', tags: ['money'] });
-    await seedNote('b', { title: 'Groceries', content: 'milk and budget beans', tags: ['home'] });
-    await seedNote('c', { title: 'Trip', content: 'nothing about money', pinned: true });
-    await seedNote('d', { title: 'Report', content: 'quarterly budget report', folder_id: 'w' });
-  }
-  const saved = () => h.settings.useSettings.getState().savedSearches;
-  const found = async () => {
-    await wait(260);
-    await settle(30);
-  };
-
-  it('keeps a search by name, in the sidebar and on every device, and shows what it finds', async () => {
-    await library();
-    await show();
-    await search('budget -beans');
-    await click(byRole('button', 'Save this search'));
-    await settle();
-    expect(pendingDialog(h.store)).toMatchObject({ kind: 'prompt', title: 'Save this search', initial: 'budget -beans' });
-    await answerDialog(h.store, 'Money matters');
-    await found();
-    expect(saved()).toEqual([{ id: expect.stringMatching(/^[A-Za-z0-9_-]{10}$/), name: 'Money matters', query: 'budget -beans' }]);
-    expect(state().filter).toEqual({ kind: 'search', id: saved()[0].id });
-    expect(state().listQuery).toBe('');
-    expect(location.search).toBe(`?search=${saved()[0].id}`);
-    expect(textOf(pane().querySelector('h1'))).toBe('Money matters');
-    expect(titles().sort()).toEqual(['Budget', 'Report']);
-    expect(textOf(pane().querySelector('.list-count'))).toBe('2');
-    expect(searchBox().getAttribute('placeholder')).toBe('Search in Money matters');
-  });
-
-  it('narrows further with what’s typed, and has nothing to save (it’s saved already)', async () => {
-    await library();
-    await setSettings({ savedSearches: [{ id: 'ss1', name: 'Budgets', query: 'budget' }] });
-    await setApp({ filter: { kind: 'search', id: 'ss1' } });
-    await show();
-    await found();
-    expect(titles().sort()).toEqual(['Budget', 'Groceries', 'Report']);
-    await search('quarterly');
-    expect(titles()).toEqual(['Report']);
-    expect(queryByRole('button', 'Save this search')).toBeNull();
-  });
-
-  it('can be only filters: pinned notes, a folder by its name, a tag', async () => {
-    await library();
-    await setSettings({
-      savedSearches: [
-        { id: 'pin', name: 'Pinned trips', query: 'is:pinned' },
-        { id: 'work', name: 'Work', query: 'in:"Work stuff"' },
-        { id: 'tag', name: 'Money', query: 'tag:money' },
-      ],
-    });
-    await show();
-    for (const [id, expected] of [
-      ['pin', ['Trip']],
-      ['work', ['Report']],
-      ['tag', ['Budget']],
-    ] as const) {
-      await setApp({ filter: { kind: 'search', id } });
-      await found();
-      expect(titles(), id).toEqual(expected);
-    }
-  });
-
-  it('saves a search made "Only in" a folder or tag with that, so it finds the same', async () => {
-    await library();
-    await setSettings({ searchHere: true });
-    await setApp({ filter: { kind: 'folder', id: 'w' } });
-    await show();
-    await search('budget');
-    await click(byRole('button', 'Save this search'));
-    await settle();
-    expect(pendingDialog(h.store)).toMatchObject({ initial: 'budget in:"Work stuff"' });
-    await answerDialog(h.store, null);
-    await setApp({ filter: { kind: 'tag', tag: 'money' } });
-    await search('budget');
-    await click(byRole('button', 'Save this search'));
-    await settle();
-    expect(pendingDialog(h.store)).toMatchObject({ initial: 'budget tag:money' });
-    await answerDialog(h.store, null);
-    expect(saved()).toEqual([]);
-  });
-
-  it('says when nothing matches yet, and when it was deleted (on another device, say)', async () => {
-    await library();
-    await setSettings({ savedSearches: [{ id: 'none', name: 'Nothing', query: 'zebra' }] });
-    await setApp({ filter: { kind: 'search', id: 'none' } });
-    await show();
-    await found();
-    expect(textOf(pane())).toContain('Nothing matches this saved search yet');
-    expect(textOf(pane())).toContain('zebra');
-    await setSettings({ savedSearches: [] });
-    await found();
-    expect(textOf(pane())).toContain('This saved search was deleted');
-    await click(byRole('button', 'Show all notes'));
-    expect(state().filter).toEqual({ kind: 'all' });
-  });
-
-  it('is renamed, changed and deleted from its menu, with Undo', async () => {
-    await library();
-    await setSettings({
-      savedSearches: [
-        { id: 'ss1', name: 'Budgets', query: 'budget' },
-        { id: 'ss2', name: 'Other', query: 'trip' },
-      ],
-    });
-    await setApp({ filter: { kind: 'search', id: 'ss1' } });
-    await show();
-    await click(byRole('button', 'Saved search options'));
-    expect(menuLabels()).toEqual(['Rename…', 'Change what it finds…', 'Delete saved search']);
-    await chooseMenuItem('Rename…');
-    await answerDialog(h.store, 'All budgets');
-    await settle();
-    expect(saved()[0]).toMatchObject({ name: 'All budgets', query: 'budget' });
-    await click(byRole('button', 'Saved search options'));
-    await chooseMenuItem('Change what it finds…');
-    await answerDialog(h.store, 'budget -milk');
-    await settle();
-    expect(saved()[0]).toMatchObject({ name: 'All budgets', query: 'budget -milk' });
-    await click(byRole('button', 'Saved search options'));
-    await chooseMenuItem('Delete saved search');
-    await settle();
-    expect(saved().map((x) => x.id)).toEqual(['ss2']);
-    expect(state().filter).toEqual({ kind: 'all' });
-    expect(toasts(h.store).at(-1)).toBe('Deleted the saved search “All budgets”. Your notes are unchanged.');
-    await act(async () => state().toasts.at(-1)!.action!.run());
-    expect(saved().map((x) => x.id)).toEqual(['ss1', 'ss2']);
   });
 });
 
@@ -800,37 +874,11 @@ describe('choosing several notes', () => {
     await click(row('Note 1'), { ctrlKey: true });
     await click(row('Note 2'), { ctrlKey: true });
     await click(byRole('button', 'Move to folder'));
-    expect(menuLabels()).toEqual(['No folder', 'Projects']);
+    expect(menuLabels()).toEqual(['No folder', 'Projects', 'New folder…']);
     await chooseMenuItem('Projects');
     expect([state().notes.n1.folder_id, state().notes.n2.folder_id]).toEqual(['p', 'p']);
     expect(toasts(h.store).at(-1)).toBe('Moved 2 notes to Projects');
     expect(bulkBar()).toBeNull();
-  });
-
-  it('adds a tag to the chosen notes that lack it, and takes it off when they all have it', async () => {
-    await five();
-    await click(row('Note 1'), { ctrlKey: true });
-    await click(row('Note 2'), { ctrlKey: true });
-    await click(byRole('button', 'Tags'));
-    expect(textOf(openMenu().querySelector('.menu-heading'))).toBe('Tags on 2 notes');
-    expect(textOf(openMenu().querySelector('.menu-hint'))).toBe('1 of 2');
-    await chooseMenuItem('#work');
-    expect(state().notes.n2.tags).toEqual(['work']);
-    expect(toasts(h.store).at(-1)).toBe('Added #work to 1 note');
-    await click(byRole('button', 'Tags'));
-    await chooseMenuItem('#work');
-    expect([state().notes.n1.tags, state().notes.n2.tags]).toEqual([[], []]);
-    expect(toasts(h.store).at(-1)).toBe('Removed #work from 2 notes');
-  });
-
-  it('adds a new tag typed for the chosen notes, cleaned like any tag', async () => {
-    await five();
-    await click(row('Note 3'), { ctrlKey: true });
-    await click(byRole('button', 'Tags'));
-    await chooseMenuItem('New tag…');
-    expect(pendingDialog(h.store)).toMatchObject({ kind: 'prompt', title: 'Tag 1 note' });
-    await answerDialog(h.store, '#Road trip');
-    expect(state().notes.n3.tags).toEqual(['Road-trip']);
   });
 
   it('pins the chosen notes together, then unpins them', async () => {
@@ -872,7 +920,7 @@ describe('choosing several notes', () => {
     // A right-click on a note that isn't chosen is about that note alone.
     await contextMenu(row('Note 5'));
     expect(menuLabels()[0]).toBe('Pin to top');
-    expect(openMenu().querySelector('.menu-heading')!.textContent).toBe('Move to');
+    expect(openMenu().querySelector('.menu-heading')).toBeNull();
   });
 
   it('drags every chosen note together, or just the one dragged otherwise', async () => {
@@ -966,7 +1014,11 @@ describe('accessibility basics', () => {
     await seedNote('a', { title: 'Plan', pinned: true });
     await seedNote('b', { title: 'Other' });
     await show();
-    expect(Array.from(pane().querySelectorAll('section.group')).map((g) => g.getAttribute('aria-label'))).toEqual(['Pinned', 'Today']);
+    // Groups, not landmarks: Home has a Pinned region of its own.
+    expect(Array.from(pane().querySelectorAll('.group')).map((g) => [g.getAttribute('role'), g.getAttribute('aria-label')])).toEqual([
+      ['group', 'Pinned'],
+      ['group', 'Today'],
+    ]);
   });
 
   it('gives focus to the menu it opens from the keyboard', async () => {
@@ -976,5 +1028,173 @@ describe('accessibility basics', () => {
     await new Promise((r) => requestAnimationFrame(r));
     await settle(2);
     expect(focused()).toMatch(/Last edited/);
+  });
+});
+
+describe('opening a note sooner', () => {
+  const fetched = () => server.requests('GET', /^\/api\/notes\/[^/]+$/).map((r) => r.path);
+  const pointer = (el: Element, type: string, pointerType: string) =>
+    act(async () => void el.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType, isPrimary: true, relatedTarget: document.body })));
+
+  it('fetches a note the mouse rests on, so a click opens it at once', async () => {
+    await seedNote('a', { title: 'Alpha', content: 'alpha text' });
+    await show();
+    await pointer(row('Alpha'), 'pointerover', 'mouse');
+    await wait(150);
+    await settle(30);
+    expect(fetched()).toEqual(['/api/notes/a']);
+    expect(h.store.noteCache.get('a')?.content).toBe('alpha text');
+    // Pressed next: already here, not asked for again.
+    await pointer(row('Alpha'), 'pointerdown', 'mouse');
+    await settle(30);
+    expect(fetched()).toEqual(['/api/notes/a']);
+  });
+
+  it('asks the server nothing for a row a finger lands on: it may be the start of a scroll', async () => {
+    await seedNote('b', { title: 'Beta', content: 'beta text' });
+    await show();
+    await pointer(row('Beta'), 'pointerdown', 'touch');
+    await wait(150);
+    await settle(30);
+    expect(fetched()).toEqual([]);
+  });
+
+  it('leaves a row the mouse only passes over', async () => {
+    await seedNote('c', { title: 'Gamma' });
+    await show();
+    await pointer(row('Gamma'), 'pointerover', 'mouse');
+    await pointer(row('Gamma'), 'pointerout', 'mouse');
+    await wait(150);
+    await settle(30);
+    expect(fetched()).toEqual([]);
+  });
+});
+
+describe('in a folder', () => {
+  beforeEach(async () => {
+    await seedFolder('w', 'Work');
+    await seedFolder('c', 'Clients', 'w');
+    await seedFolder('p', 'Projects', 'w');
+    await seedFolder('a', 'Acme', 'c');
+    await seedNote('n', { title: 'Renewal', folder_id: 'c' });
+  });
+  const nearby = () => document.querySelector<HTMLElement>('nav[aria-label="Folders nearby"]');
+  const chips = () => Array.from(nearby()?.querySelectorAll('button') ?? []).map((b) => textOf(b));
+
+  it('shows the folder it’s in and those in it, to go on to without the sidebar', async () => {
+    await setApp({ filter: { kind: 'folder', id: 'c' } });
+    await show();
+    expect(chips()).toEqual(['Up to Work', 'Acme']);
+    await focus(byRole('button', 'Acme'));
+    await click(byRole('button', 'Acme'));
+    expect(state().filter).toEqual({ kind: 'folder', id: 'a' });
+    expect(chips()).toEqual(['Up to Clients']);
+    // The one pressed is gone from the row: the keyboard is still in it.
+    await vi.waitFor(() => expect(document.activeElement).toBe(byRole('button', 'Up to Clients')), { timeout: 10_000 });
+    await click(byRole('button', 'Up to Clients'));
+    await click(byRole('button', 'Up to Work'));
+    expect(chips()).toEqual(['Clients', 'Projects']);
+  });
+
+  it('shows none in a folder by itself, in other views, or while searching or choosing', async () => {
+    await seedFolder('r', 'Reading');
+    await setApp({ filter: { kind: 'folder', id: 'r' } });
+    await show();
+    expect(nearby()).toBeNull();
+    await setApp({ filter: { kind: 'all' } });
+    expect(nearby()).toBeNull();
+    await setApp({ filter: { kind: 'folder', id: 'w' } });
+    expect(nearby()).not.toBeNull();
+    await type(searchBox(), 'ren');
+    expect(nearby()).toBeNull();
+    await type(searchBox(), '');
+    await click(row('Renewal'), { ctrlKey: true });
+    expect(nearby()).toBeNull();
+  });
+
+  it('can move a note to any folder: however deep, and one whose own folder is missing', async () => {
+    let parent = 'a';
+    for (let i = 1; i <= 8; i++) {
+      await seedFolder(`d${i}`, `Deep ${i}`, parent);
+      parent = `d${i}`;
+    }
+    await seedFolder('o', 'Orphan', 'gone');
+    await show();
+    await contextMenu(row('Renewal'));
+    await chooseMenuItem('Move to folder…');
+    expect(menuLabels()).toContain('Deep 8');
+    expect(menuLabels()).toContain('Orphan');
+  });
+
+  it('has the folder’s own menu in its header, as a tag and a saved search have', async () => {
+    await setApp({ filter: { kind: 'folder', id: 'c' } });
+    await show();
+    await click(byRole('button', 'Folder options'));
+    expect(menuLabels()).toEqual(['New note here', 'New subfolder', 'Rename', 'Move folder to…', 'Delete folder']);
+    await chooseMenuItem('Move folder to…');
+    // Not into itself, or the folder in it.
+    expect(menuLabels()).toEqual(['Move folder to', 'Top level', 'Work', 'Projects']);
+    await chooseMenuItem('Top level');
+    expect(state().folders.find((f) => f.id === 'c')?.parent_id).toBeNull();
+  });
+});
+
+describe('Delete in the list', () => {
+  it('puts the note in the trash, with Undo, and the keyboard goes on to the next', async () => {
+    for (const n of [1, 2, 3]) await seedNote(`n${n}`, { title: `Note ${n}`, updated_at: NOW - n * 1000 });
+    await show();
+    await focus(row('Note 2'));
+    await press('Delete');
+    await settle();
+    expect(titles()).toEqual(['Note 1', 'Note 3']);
+    expect(document.activeElement).toBe(row('Note 3'));
+    expect(toasts(h.store).at(-1)).toBe('Moved to trash');
+    // From the last one, to the one before.
+    await press('Delete');
+    await settle();
+    expect(titles()).toEqual(['Note 1']);
+    expect(document.activeElement).toBe(row('Note 1'));
+  });
+
+  it('held down is the one note, not each the keyboard moves on to', async () => {
+    for (const n of [1, 2, 3]) await seedNote(`n${n}`, { title: `Note ${n}`, updated_at: NOW - n * 1000 });
+    await show();
+    await focus(row('Note 1'));
+    await press('Delete');
+    for (let i = 0; i < 5; i++) {
+      const held = new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true, repeat: true });
+      await act(async () => void document.activeElement!.dispatchEvent(held));
+      expect(held.defaultPrevented).toBe(true);
+    }
+    await settle();
+    expect(titles()).toEqual(['Note 2', 'Note 3']);
+  });
+
+  it('puts every chosen note there', async () => {
+    for (const n of [1, 2, 3]) await seedNote(`n${n}`, { title: `Note ${n}`, updated_at: NOW - n * 1000 });
+    await show();
+    await click(row('Note 1'), { ctrlKey: true });
+    await click(row('Note 3'), { ctrlKey: true });
+    await focus(row('Note 3'));
+    await press('Delete');
+    await settle();
+    expect(titles()).toEqual(['Note 2']);
+    expect(bulkBar()).toBeNull();
+  });
+
+  it('is left alone in the trash, with a modifier, and in the search box', async () => {
+    await seedNote('a', { title: 'Plan' });
+    await seedNote('t', { title: 'Gone', deleted_at: NOW });
+    await show();
+    await focus(row('Plan'));
+    await press('Delete', { ctrlKey: true });
+    await focus(searchBox());
+    await press('Delete');
+    expect(titles()).toEqual(['Plan']);
+    await setApp({ filter: { kind: 'trash' } });
+    await focus(row('Gone'));
+    await press('Delete');
+    expect(titles()).toEqual(['Gone']);
+    expect(pendingDialog(h.store)).toBeNull();
   });
 });

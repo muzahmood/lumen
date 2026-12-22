@@ -1,21 +1,16 @@
 /**
  * Sign out of this device: removes everything Lumen keeps in the browser for offline
- * use (cached notes, files, drawings and the app itself, unsent drafts and the encryption key), then ends
- * the Cloudflare Access session. Appearance settings are kept; they hold no note content.
+ * use (cached notes, files, drawings and the app itself, unsent drafts and the encryption key),
+ * then ends the Cloudflare Access session. Appearance settings are kept; they hold no note content.
  */
 import { api } from './api';
 import { deleteLocalNotes } from './localStore';
-import { discardAll, flushAll, hasUnsaved } from './saver';
+import { tellWorker } from './recovery';
+import { discardAll, flushAll, notesNotOnServer } from './saver';
 import { confirmDialog, noticeDialog } from './store';
 import { announceSignOut, forgetDeviceKey } from './vault';
 
 const KEEP = new Set(['kb.settings']);
-
-function unsentDraftCount(): number {
-  let n = 0;
-  for (let i = 0; i < localStorage.length; i++) if (localStorage.key(i)?.startsWith('kb.draft.')) n++;
-  return n;
-}
 
 /**
  * Everything this browser keeps for Lumen. Each step runs whatever happened to the ones before (a
@@ -29,6 +24,9 @@ async function clearDeviceData() {
     () => deleteLocalNotes(),
     async () => {
       if (!('caches' in window)) return;
+      // The service worker first lets go of what it was still to write there (a note saved a moment
+      // ago, say), so nothing is put back once they're gone (see signedOut in sw.js).
+      await tellWorker('signed-out');
       const keys = await caches.keys();
       await Promise.all(keys.map((k) => caches.delete(k)));
     },
@@ -60,7 +58,7 @@ export async function signOutOfDevice(local: boolean) {
   } catch {
     /* offline or signed out; counted below */
   }
-  const unsent = unsentDraftCount() + (hasUnsaved() ? 1 : 0);
+  const unsent = notesNotOnServer().length;
   const ok = await confirmDialog({
     title: 'Sign out of this device?',
     message:

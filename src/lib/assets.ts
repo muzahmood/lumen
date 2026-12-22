@@ -12,6 +12,7 @@
  *   else as a download (a decrypted HTML or SVG file must never open as a page of this site).
  */
 import { api, ApiError, currentCodec, NetworkError } from './api';
+import { OPENS_IN_TAB } from '../../shared/media';
 import { toast, useApp } from './store';
 
 const FILE = /^\/api\/files\/([A-Za-z0-9_-]{6,64})(?=[/?#]|$)/;
@@ -51,8 +52,11 @@ interface Entry {
   used: number;
 }
 
-/** Decrypted copies in memory, up to this much; the least recently used go first. */
-const MAX_BYTES = 160 * 1024 * 1024;
+/**
+ * Decrypted copies in memory, up to this much; the least recently used go first. Less on a touch
+ * screen: a phone or tablet that runs short of memory closes the tab (losing its place) rather than slowing down.
+ */
+const MAX_BYTES = (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches ? 48 : 160) * 1024 * 1024;
 const entries = new Map<string, Entry>();
 const loading = new Map<string, Promise<Entry>>();
 let total = 0;
@@ -185,7 +189,7 @@ function observer(): IntersectionObserver | null {
 const POSTER =
   'data:image/svg+xml,' +
   encodeURIComponent(
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#142030"/><circle cx="80" cy="45" r="17" fill="#fff" fill-opacity=".92"/><path d="M75 37v16l13-8z" fill="#142030"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#0f141a"/><circle cx="80" cy="45" r="17" fill="#fff" fill-opacity=".92"/><path d="M75 37v16l13-8z" fill="#0f141a"/></svg>',
   );
 
 /** Video and audio load on the first click (or key press) on them, then play. */
@@ -263,7 +267,6 @@ export function setAssetSrc(img: HTMLImageElement, src: string, onError: (messag
 
 /** Types a decrypted file may be opened as in a tab of this site: nothing that runs script. */
 export const SAFE_TO_OPEN = /^(image\/(png|jpeg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)|video\/[\w.+-]+|audio\/[\w.+-]+|application\/pdf|text\/plain)$/;
-const SAFE_EXTENSION = /\.(png|jpe?g|gif|webp|avif|bmp|ico|pdf|mp4|webm|mov|m4v|ogv|mp3|m4a|wav|ogg|oga|flac|aac|txt)$/i;
 
 function download(url: string, name: string) {
   const a = document.createElement('a');
@@ -289,7 +292,7 @@ export function openAsset(href: string) {
     /* keep it */
   }
   // The tab opens now, while the click still counts as one; it's pointed at the file once decrypted.
-  const tab = SAFE_EXTENSION.test(path) ? window.open('about:blank', '_blank') : null;
+  const tab = OPENS_IN_TAB.test(path) ? window.open('about:blank', '_blank') : null;
   if (tab) tab.opener = null;
   load(ref).then(
     (entry) => {

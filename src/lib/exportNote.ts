@@ -1,23 +1,24 @@
 /**
- * Exporting the open note.
+ * Exporting a note, from its ⋯ menu or Ctrl K.
  *
- * - Markdown: the note as a .md file. When it has images, files or drawings, they go into a .zip
- *   beside it and the links point at those copies, so the note reads the same outside Lumen.
- * - PDF: the note laid out for paper in a print-only copy of the page, then the browser's print
- *   window, where "Save as PDF" makes the file. Text stays selectable and math, diagrams and
- *   drawings stay sharp, because the browser itself draws them.
+ * - Markdown: the note as a .md file, its title as a heading. When it has images, files or drawings,
+ *   they go into a .zip beside it and the links point at those copies, so the note reads the same
+ *   outside Lumen.
+ * - PDF: the note, its title on top, laid out for paper in a print-only copy of the page, then the
+ *   browser's print window, where "Save as PDF" makes the file (and the paper size is chosen). Text
+ *   stays selectable and math, diagrams and drawings stay sharp, because the browser itself draws them.
  */
 import { zipSync, strToU8, type Zippable } from 'fflate';
-import { api } from './api';
+import { api, errorMessage } from './api';
 import { decryptingAssets, hydrateAssetsNow } from './assets';
-import { frontMatter } from './backup';
+import { knownText } from './liveEdit';
 import { renderMarkdown } from './markdown';
 import { hydrateMermaid } from './mermaid';
 import { loadExtras } from './renderExtras';
-import { useSettings } from './settings';
-import { useApp } from './store';
+import { remoteImagesNow } from './imagePolicy';
+import { toast, useApp } from './store';
 import type { Note } from './types';
-import { escapeHtml, fullDate, noteTitle, safeName, uploadSafeName } from './utils';
+import { downloadBlob, escapeHtml, noteTitle, safeName, uploadSafeName } from './utils';
 
 export type ExportNote = Pick<Note, 'id' | 'title' | 'content' | 'tags' | 'created_at' | 'updated_at'>;
 
@@ -65,22 +66,11 @@ function absoluteLinks(md: string): string {
   return md.replace(/(\]\(|<|src=")\/(api|note)\//g, (_m, lead: string, kind: string) => `${lead}${location.origin}/${kind}/`);
 }
 
-/** An attachment's bytes, decrypted when the library is encrypted (the copy in the .zip is readable). */
-const fetchBytes = (url: string): Promise<Uint8Array> => api.assetBytes(url);
-
-export interface MarkdownOptions {
-  /** Put images, files and drawings in a .zip with the note (when it has any). */
-  attachments: boolean;
-  /** YAML front matter with the title, tags and dates. */
-  frontMatter: boolean;
-}
-
 /** The note as Markdown: a .md file, or a .zip with its attachments. `missing` counts files that couldn't be fetched. */
-export async function exportMarkdown(note: ExportNote, opts: MarkdownOptions): Promise<{ blob: Blob; filename: string; missing: number }> {
+export async function exportMarkdown(note: ExportNote): Promise<{ blob: Blob; filename: string; missing: number }> {
   const name = safeName(noteTitle(note.title));
-  const heading = note.title.trim() && !/^#\s/.test(note.content.trimStart()) ? `# ${note.title.trim()}\n\n` : '';
-  const head = (opts.frontMatter ? frontMatter(note) : '') + heading;
-  const attachments = opts.attachments ? noteAttachments(note.content) : [];
+  const head = note.title.trim() && !/^#\s/.test(note.content.trimStart()) ? `# ${note.title.trim()}\n\n` : '';
+  const attachments = noteAttachments(note.content);
 
   if (!attachments.length) {
     const text = head + absoluteLinks(note.content);
@@ -92,10 +82,11 @@ export async function exportMarkdown(note: ExportNote, opts: MarkdownOptions): P
   let missing = 0;
   for (const a of attachments) {
     try {
-      zip[a.path] = [await fetchBytes(a.fetch), { level: /\.(png|jpe?g|gif|webp|avif|mp4|webm|mov|mp3|m4a|zip|pdf)$/i.test(a.path) ? 0 : 6 }];
+      // Decrypted when the library is encrypted: the copy in the .zip is readable.
+      zip[a.path] = [await api.assetBytes(a.fetch), { level: /\.(png|jpe?g|gif|webp|avif|mp4|webm|mov|mp3|m4a|zip|pdf)$/i.test(a.path) ? 0 : 6 }];
       if (a.scene) {
         // The editable scene is a bonus (open it at excalidraw.com); the picture is what matters.
-        const scene = await fetchBytes(a.scene.fetch).catch(() => null);
+        const scene = await api.assetBytes(a.scene.fetch).catch(() => null);
         if (scene) zip[a.scene.path] = scene;
       }
       included.set(`${a.kind}:${a.id}`, a.path);
@@ -112,36 +103,6 @@ export async function exportMarkdown(note: ExportNote, opts: MarkdownOptions): P
   return { blob: new Blob([data as BlobPart], { type: 'application/zip' }), filename: `${name}.zip`, missing };
 }
 
-export type Paper = 'a4' | 'letter';
-
-/**
- * Letter where it's the norm (the US, Canada, Mexico and parts of Latin America), A4 everywhere
- * else. Browsers say "en-US" in much of the world, so the time zone decides first.
- */
-export function defaultPaper(): Paper {
-  let zone = '';
-  try {
-    zone = Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';
-  } catch {
-    /* unknown: A4 */
-  }
-  if (!zone.startsWith('America/')) return 'a4';
-  const region = (navigator.language.split('-')[1] ?? '').toUpperCase();
-  return !region || ['US', 'CA', 'MX', 'PR', 'GT', 'SV', 'HN', 'NI', 'CR', 'PA', 'DO', 'CO', 'VE', 'CL'].includes(region) ? 'letter' : 'a4';
-}
-
-export interface PdfOptions {
-  paper: Paper;
-  /** The note's title at the top. */
-  title: boolean;
-  /** Its last-edited date and tags under the title. */
-  details: boolean;
-  /** Single line breaks, as in reading view. */
-  breaks: boolean;
-  /** The accent color's light-theme value, for links. */
-  accent: string;
-}
-
 function waitForImage(img: HTMLImageElement): Promise<void> {
   if (img.complete) return Promise.resolve();
   return new Promise((resolve) => {
@@ -153,10 +114,10 @@ function waitForImage(img: HTMLImageElement): Promise<void> {
 }
 
 /**
- * Lays the note out in a print-only copy of the page and opens the print window. The file name the
- * browser suggests is the note's title. Resolves once the print window has been opened.
+ * Lays the note out in a print-only copy of the page and opens the print window. Resolves once the print
+ * window has been opened.
  */
-export async function printNote(note: ExportNote, opts: PdfOptions, beforePrint?: () => void): Promise<void> {
+export async function printNote(note: ExportNote): Promise<void> {
   // A copy left behind by an earlier export whose print window never reported closing.
   document.querySelectorAll('.export-print, style[data-export-page]').forEach((el) => el.remove());
 
@@ -171,20 +132,14 @@ export async function printNote(note: ExportNote, opts: PdfOptions, beforePrint?
   const html = renderMarkdown(
     note.content,
     { resolveTitle: (t) => titles.get(t.toLowerCase()) ?? null, drawingRevs, headings: [] },
-    // Images from other websites as reading view shows them: under "Ask first", only those already
-    // clicked to load are fetched; the rest print as their placeholder (each fetch tells that site).
-    { breaks: opts.breaks, assets: decryptingAssets() ? 'decrypt' : 'load', remoteImages: useSettings.getState().remoteImages },
+    // Images from other websites as reading view shows them: under "Ask first" they print as their
+    // placeholder (each fetch would tell that site).
+    { assets: decryptingAssets() ? 'decrypt' : 'load', remoteImages: remoteImagesNow() },
   );
 
   const root = document.createElement('div');
   root.className = 'export-print';
-  root.style.setProperty('--accent', opts.accent);
-  const tags = note.tags.length ? ` · ${note.tags.map((t) => `#${escapeHtml(t)}`).join(' ')}` : '';
-  root.innerHTML = [
-    opts.title ? `<h1 class="export-title">${escapeHtml(noteTitle(note.title))}</h1>` : '',
-    opts.details ? `<p class="export-details">Last edited ${escapeHtml(fullDate(note.updated_at))}${tags}</p>` : '',
-    `<article class="kb-prose">${html}</article>`,
-  ].join('');
+  root.innerHTML = `<h1 class="export-title">${escapeHtml(noteTitle(note.title))}</h1><article class="kb-prose">${html}</article>`;
 
   // Paper has no app around it: links to other notes open them in Lumen, a link to a note that
   // doesn't exist yet is plain text, and buttons for editing are left out.
@@ -206,12 +161,13 @@ export async function printNote(note: ExportNote, opts: PdfOptions, beforePrint?
 
   const page = document.createElement('style');
   page.dataset.exportPage = '';
-  page.textContent = `@page { size: ${opts.paper === 'letter' ? 'letter' : 'A4'}; margin: 18mm 16mm 20mm; }`;
+  page.textContent = '@page { margin: 18mm 16mm 20mm; }';
   document.head.appendChild(page);
   document.body.classList.add('is-exporting');
   const previousTitle = document.title;
-  // Browsers name the PDF after the page title.
-  document.title = safeName(noteTitle(note.title));
+  // The PDF's name: browsers take it from the page title, which only says what kind of page it is (as pageTitle
+  // in store.ts has it): browsers keep titles in their history, and may sync it.
+  document.title = 'Note';
 
   const cleanup = () => {
     root.remove();
@@ -220,6 +176,26 @@ export async function printNote(note: ExportNote, opts: PdfOptions, beforePrint?
     document.title = previousTitle;
   };
   window.addEventListener('afterprint', cleanup, { once: true });
-  beforePrint?.();
   window.print();
+}
+
+/** Exports note `id` as this device has it (from the server when it doesn't have the text). */
+export async function exportNote(id: string, format: 'pdf' | 'md'): Promise<void> {
+  try {
+    const meta = useApp.getState().notes[id];
+    const known = knownText(id);
+    const note: ExportNote = meta && known ? { ...meta, content: known.content } : await api.getNote(id);
+    if (format === 'pdf') return await printNote(note);
+    const { blob, filename, missing } = await exportMarkdown(note);
+    downloadBlob(blob, filename);
+    if (missing) {
+      toast(`Downloaded ${filename}, but ${missing} ${missing === 1 ? 'attachment' : 'attachments'} couldn’t be fetched; ${missing === 1 ? 'its link points' : 'their links point'} to Lumen instead.`, {
+        kind: 'error',
+      });
+    } else {
+      toast(`Downloaded ${filename}`, { kind: 'success' });
+    }
+  } catch (err) {
+    toast(`Couldn’t export the note: ${errorMessage(err)}`, { kind: 'error' });
+  }
 }

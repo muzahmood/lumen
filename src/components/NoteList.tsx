@@ -1,14 +1,17 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import {
-  BookmarkPlus,
   Check,
   CheckSquare,
   Copy,
+  CornerLeftUp,
+  ExternalLink,
+  FileDown,
   FileText,
   Folder as FolderIcon,
   FolderInput,
   Hash,
-  ListFilter,
+  Link as LinkIcon,
+  ArrowDownWideNarrow,
   Menu as MenuIcon,
   MoreHorizontal,
   PanelLeftOpen,
@@ -16,6 +19,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  Printer,
   RotateCcw,
   Search,
   SearchX,
@@ -24,24 +28,27 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
+import { warmNote } from '../lib/library';
 import { searchNotes } from '../lib/search';
+import { hasTag } from '../lib/titles';
 import { useSettings } from '../lib/settings';
 import {
+  copyNoteLink,
   deleteNoteForever,
   deleteNotesForever,
   duplicateNote,
   emptyTrash,
   folderDescendants,
   folderPath,
+  moveNotes,
   newNote,
   openNote,
-  promptDialog,
+  prefetchNote,
   restoreNote,
   restoreNotes,
-  saveSearch,
   setFilter,
   setListQuery,
-  toast,
+  toastError,
   trashNote,
   trashNotes,
   updateNoteMeta,
@@ -49,33 +56,20 @@ import {
   useApp,
 } from '../lib/store';
 import type { Folder, NoteMeta, SearchHit, SortKey } from '../lib/types';
-import { dateGroup, modKey, noteTitle, shortTime, snippetToHtml, titleCollator } from '../lib/utils';
-import { NOTE_DRAG, savedSearchMenuItems, tagMenuItems } from './Sidebar';
+import { dateGrouper, modKey, noteTitle, previewOf, shortTime, snippetToHtml, titleCollator } from '../lib/utils';
+import { NOTE_DRAG, tagMenuItems } from './Sidebar';
 import { AssetImg } from './AssetImg';
-import { EmptyState, IconButton, MenuButton, MenuPopover, Skeleton, Spinner, type MenuItem } from './ui';
+import { folderChildren, folderOptions, moveToItems, moveToMenu } from './folderMenus';
+import { EmptyState, IconButton, MenuButton, MenuPopover, modalOpen, Skeleton, Spinner, usePressMenu, type MenuItem } from './ui';
 
-function folderMenuItems(folders: Folder[], current: string | null, onPick: (id: string | null) => void): MenuItem[] {
-  const children = new Map<string | null, Folder[]>();
-  for (const f of folders) {
-    const list = children.get(f.parent_id) ?? [];
-    list.push(f);
-    children.set(f.parent_id, list);
-  }
-  const items: MenuItem[] = [
-    { heading: 'Move to' },
-    { label: 'No folder', icon: <FileText size={15} />, checked: !current, onSelect: () => onPick(null) },
-  ];
-  const walk = (parent: string | null, depth: number) => {
-    for (const f of (children.get(parent) ?? []).slice().sort((a, b) => a.name.localeCompare(b.name))) {
-      items.push({ label: f.name, icon: <FolderIcon size={15} />, indent: depth, checked: current === f.id, onSelect: () => onPick(f.id) });
-      if (depth < 6) walk(f.id, depth + 1);
-    }
-  };
-  walk(null, 0);
-  return items;
-}
+const hasMouse = () => typeof window.matchMedia === 'function' && window.matchMedia('(hover: hover)').matches;
 
-export function noteMenuItems(note: NoteMeta, folders: Folder[]): MenuItem[] {
+/**
+ * What can be done with a note, the same wherever it's offered: its menu in a list or on Home, the open
+ * note's ⋯ and Ctrl K. `extras`, the view's own, go just before Move to trash. `inNote`: the open
+ * note's own ⋯, whose header already has Pin and whose folder chip moves it.
+ */
+export function noteMenuItems(note: NoteMeta, folders: Folder[], extras: MenuItem[] = [], inNote = false): MenuItem[] {
   if (note.deleted_at) {
     return [
       { label: 'Restore', icon: <RotateCcw size={15} />, onSelect: () => void restoreNote(note.id) },
@@ -83,24 +77,64 @@ export function noteMenuItems(note: NoteMeta, folders: Folder[]): MenuItem[] {
     ];
   }
   return [
-    {
-      label: note.pinned ? 'Unpin' : 'Pin to top',
-      icon: note.pinned ? <PinOff size={15} /> : <Pin size={15} />,
-      onSelect: () => void updateNoteMeta(note.id, { pinned: !note.pinned }),
-    },
+    ...(inNote
+      ? []
+      : [
+          {
+            label: note.pinned ? 'Unpin' : 'Pin to top',
+            icon: note.pinned ? <PinOff size={15} /> : <Pin size={15} />,
+            onSelect: () => void updateNoteMeta(note.id, { pinned: !note.pinned }),
+          },
+          moveToMenu(folders, note.folder_id, (id) => void moveNotes([note.id], id)),
+        ]),
     { label: 'Duplicate', icon: <Copy size={15} />, onSelect: () => void duplicateNote(note.id) },
     { separator: true },
-    ...folderMenuItems(folders, note.folder_id, (id) => void updateNoteMeta(note.id, { folder_id: id })),
+    // With a mouse, this menu is there instead of the browser's own for a link, which offers it.
+    ...(hasMouse()
+      ? [{ label: 'Open in new tab', icon: <ExternalLink size={15} />, onSelect: () => void window.open(`/note/${note.id}`, '_blank', 'noopener') } as MenuItem]
+      : []),
+    { label: 'Copy link', icon: <LinkIcon size={15} />, onSelect: () => copyNoteLink(note.id) },
     { separator: true },
+    ...extras,
     { label: 'Move to trash', icon: <Trash2 size={15} />, danger: true, onSelect: () => void trashNote(note.id) },
   ];
 }
 
+/** For the open note's ⋯ and Ctrl K. The export code (with the zip code) loads when one is chosen. */
+export function exportItems(noteId: string): MenuItem[] {
+  const run = (format: 'pdf' | 'md') => void import('../lib/exportNote').then((m) => m.exportNote(noteId, format), toastError);
+  return [
+    { label: 'Export as PDF', icon: <Printer size={15} />, onSelect: () => run('pdf') },
+    { label: 'Export as Markdown', icon: <FileDown size={15} />, onSelect: () => run('md') },
+  ];
+}
+
+/** A note's menu, from a right-click or long press on its link (an `a` with its `data-id`) inside what `press` is on. */
+export function useNotePress() {
+  const [menu, setMenu] = useState<{ x: number; y: number; note: NoteMeta } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const press = usePressMenu((target, at) => {
+    const id = target.closest<HTMLElement>('a[data-id]')?.dataset.id;
+    const note = id ? useApp.getState().notes[id] : undefined;
+    if (!note) return false;
+    setMenu({ ...at, note });
+    return true;
+  });
+  return { menu, closeMenu, press };
+}
+
 const SORT_LABEL: Record<SortKey, string> = {
   updated: 'Last edited',
-  created: 'Date created',
   title: 'Title',
 };
+
+/** CJK goes under #, as a section per character would be a list of sections. */
+export function titleSection(title: string): string {
+  const first = noteTitle(title).trim().normalize('NFD').charAt(0);
+  if (/\d/.test(first)) return '0–9';
+  if (!/\p{L}/u.test(first) || /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(first)) return '#';
+  return first.toLocaleUpperCase();
+}
 
 /* ---------------------------------------------------------------- row --- */
 
@@ -134,45 +168,60 @@ interface RowProps {
   active: boolean;
   folderName?: string;
   showPreview: boolean;
-  timeOf: 'updated' | 'created' | 'deleted';
-  onContext: (e: MouseEvent, note: NoteMeta) => void;
+  timeOf: 'updated' | 'deleted';
   selected: boolean;
-  /** The list is choosing notes: rows show a tick box, and a click picks rather than opens. */
   selecting: boolean;
-  /** A click that picks the note (Ctrl/⌘, Shift, or while choosing) rather than opens it: true if it did. */
+  /** True if the click picked the note rather than opening it. */
   onPick: (e: MouseEvent, id: string) => boolean;
   onDrag: (e: DragEvent, id: string) => void;
-  /** Today's date: a row's time ("2:14 PM", "Yesterday") is drawn again when it moves on. */
+  /** Only so the memoised row redraws its time when the day moves on. */
   day: string;
+  /** Shown in place of the preview. */
+  snippet?: string;
+  /** The search that found it, to open it at the match. */
+  find?: string;
 }
 
-/**
- * Dragging a note onto a folder in the sidebar moves it there; dropped elsewhere it's a link. Dragging
- * one of several selected notes takes them all (their ids, comma-separated).
- */
 function startNoteDrag(e: DragEvent, ids: string[]) {
   e.dataTransfer.setData(NOTE_DRAG, ids.join(','));
   e.dataTransfer.setData('text/uri-list', ids.map((id) => `${location.origin}/note/${id}`).join('\r\n'));
   e.dataTransfer.effectAllowed = 'move';
 }
 
-const NoteRow = memo(function NoteRow({ note: n, active, folderName, showPreview, timeOf, onContext, selected, selecting, onPick, onDrag }: RowProps) {
-  const ts = timeOf === 'deleted' ? n.deleted_at ?? n.updated_at : timeOf === 'created' ? n.created_at : n.updated_at;
+/** Warms a row about to be opened; a touch may be a scroll, so it only reads the device copy, never fetches. */
+let pointedAt: ReturnType<typeof setTimeout> | undefined;
+const warmSoon = (id: string) => {
+  clearTimeout(pointedAt);
+  pointedAt = setTimeout(() => warmNote(id, prefetchNote), 90);
+};
+const warmNow = (id: string, mouse: boolean) => {
+  clearTimeout(pointedAt);
+  warmNote(id, mouse ? prefetchNote : undefined);
+};
+const stopWarming = () => clearTimeout(pointedAt);
+
+// Its menu belongs to the list (`press` in NoteList finds the row by data-id).
+const NoteRow = memo(function NoteRow({ note: n, active, folderName, showPreview, timeOf, selected, selecting, onPick, onDrag, snippet, find }: RowProps) {
+  const ts = timeOf === 'deleted' ? n.deleted_at ?? n.updated_at : n.updated_at;
   const thumb = showPreview ? n.info?.th : undefined;
+  const preview = showPreview && snippet === undefined ? previewOf(n.title, n.excerpt) : '';
   return (
     <a
       href={`/note/${n.id}`}
+      data-id={n.id}
       className={`row${active ? ' is-active' : ''}${selected ? ' is-selected' : ''}${selecting ? ' is-selecting' : ''}`}
       aria-current={active ? 'page' : undefined}
+      onPointerEnter={(e) => e.pointerType === 'mouse' && !active && warmSoon(n.id)}
+      onPointerLeave={stopWarming}
+      onPointerDown={(e) => !active && warmNow(n.id, e.pointerType === 'mouse')}
       onClick={(e) => {
         if (onPick(e, n.id)) {
           e.preventDefault();
           return;
         }
         e.preventDefault();
-        openNote(n.id);
+        openNote(n.id, { find });
       }}
-      onContextMenu={(e) => onContext(e, n)}
       draggable={!n.deleted_at}
       onDragStart={(e) => onDrag(e, n.id)}
     >
@@ -191,12 +240,17 @@ const NoteRow = memo(function NoteRow({ note: n, active, folderName, showPreview
             {shortTime(ts)}
           </time>
         </span>
-        {showPreview && <span className="row-excerpt">{n.excerpt || 'No additional text'}</span>}
+        {snippet !== undefined ? (
+          snippet && <span className="row-excerpt" dangerouslySetInnerHTML={{ __html: snippetToHtml(snippet) }} />
+        ) : (
+          showPreview && <span className={`row-excerpt${preview ? '' : ' is-empty'}`}>{preview || 'No additional text'}</span>
+        )}
         {(folderName || n.tags.length > 0 || n.info?.t || n.info?.d || n.info?.dr) && (
           <span className="row-meta">
             {folderName && (
               <span className="row-chip">
-                <FolderIcon size={11} /> {folderName}
+                <FolderIcon size={11} aria-hidden="true" />
+                <span className="row-chip-name">{folderName}</span>
               </span>
             )}
             {n.info?.t && <TaskRing done={n.info.t[0]} total={n.info.t[1]} />}
@@ -228,6 +282,13 @@ const NoteRow = memo(function NoteRow({ note: n, active, folderName, showPreview
   );
 });
 
+/** So thousands of notes don't build (and redraw on every save) rows nobody scrolled to. */
+const LIST_PAGE = 200;
+/** More than any screen holds; the rest of the first page follows straight after. */
+const FIRST_ROWS = 40;
+/** The most a search lists. */
+const MAX_HITS = 500;
+
 export function ListSkeleton() {
   return (
     <div className="list-skeleton" aria-hidden="true">
@@ -244,7 +305,8 @@ export function ListSkeleton() {
 
 /* --------------------------------------------------------------- list --- */
 
-export function NoteList() {
+// No props, so memo keeps app redraws around it from redrawing the list.
+export const NoteList = memo(function NoteList() {
   const status = useApp((s) => s.status);
   const ready = status === 'ready';
   const filter = useApp((s) => s.filter);
@@ -256,24 +318,33 @@ export function NoteList() {
   const listPreviews = useSettings((s) => s.listPreviews);
   const sidebarCollapsed = useSettings((s) => s.sidebarCollapsed);
   const updateSettings = useSettings((s) => s.update);
-  const searchHere = useSettings((s) => s.searchHere);
-  const savedSearches = useSettings((s) => s.savedSearches);
-  // A saved search shows what it finds (the search box narrows that further).
-  const saved = filter.kind === 'search' ? savedSearches.find((s) => s.id === filter.id) : undefined;
 
-  // In the store, so it's in the address and Back brings it back (picking another view clears it).
+  // In the store, so it's in the address and Back brings it back.
   const query = useApp((s) => s.listQuery);
   const setQuery = setListQuery;
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
-  const [menu, setMenu] = useState<{ x: number; y: number; note: NoteMeta } | null>(null);
-  const closeMenu = useCallback(() => setMenu(null), []);
-  const onContext = useCallback((e: MouseEvent, note: NoteMeta) => {
-    e.preventDefault();
-    setMenu({ x: e.clientX, y: e.clientY, note });
-  }, []);
+  const { menu, closeMenu, press } = useNotePress();
 
   const folderName = useMemo(() => new Map(folders.map((f) => [f.id, f.name])), [folders]);
+
+  // Parent and subfolders, to move on without the sidebar (a drawer on phones and tablets).
+  const folder = filter.kind === 'folder' ? folders.find((f) => f.id === filter.id) : undefined;
+  const nearby = useMemo(() => {
+    if (!folder) return null;
+    const up = folder.parent_id ? folders.find((f) => f.id === folder.parent_id) : undefined;
+    const inside = folderChildren(folders).get(folder.id) ?? [];
+    return up || inside.length ? { up, inside } : null;
+  }, [folder, folders]);
+
+  /** The pressed button may vanish as the list changes, so focus is kept in the row. */
+  const goToFolder = (id: string) => {
+    setFilter({ kind: 'folder', id });
+    requestAnimationFrame(() => {
+      const at = document.activeElement;
+      if (!at || at === document.body) scrollRef.current?.parentElement?.querySelector<HTMLElement>('.list-folders button')?.focus();
+    });
+  };
 
   const heading = useMemo(() => {
     switch (filter.kind) {
@@ -287,10 +358,8 @@ export function NoteList() {
         return `#${filter.tag}`;
       case 'folder':
         return folderPath(folders, filter.id).at(-1)?.name ?? 'Folder';
-      case 'search':
-        return saved?.name ?? 'Saved search';
     }
-  }, [filter, folders, saved]);
+  }, [filter, folders]);
 
   const list = useMemo(() => {
     const all = Object.values(notes);
@@ -303,19 +372,13 @@ export function NoteList() {
         out = all.filter((n) => !n.deleted_at && n.pinned);
         break;
       case 'folder': {
-        // A folder lists its subfolders' notes too; those rows name their subfolder.
+        // Subfolders' notes too.
         const ids = folderDescendants(folders, filter.id);
         out = all.filter((n) => !n.deleted_at && n.folder_id !== null && ids.has(n.folder_id));
         break;
       }
-      case 'tag': {
-        const t = filter.tag.toLowerCase();
-        out = all.filter((n) => !n.deleted_at && n.tags.some((x) => x.toLowerCase() === t));
-        break;
-      }
-      case 'search':
-        // What it finds comes from the search (below), not from here.
-        out = [];
+      case 'tag':
+        out = all.filter((n) => !n.deleted_at && hasTag(n, filter.tag));
         break;
       default:
         out = all.filter((n) => !n.deleted_at);
@@ -324,106 +387,126 @@ export function NoteList() {
     const cmp =
       sort === 'title'
         ? (a: NoteMeta, b: NoteMeta) => titleCollator.compare(noteTitle(a.title), noteTitle(b.title))
-        : sort === 'created'
-          ? (a: NoteMeta, b: NoteMeta) => b.created_at - a.created_at
-          : (a: NoteMeta, b: NoteMeta) => b.updated_at - a.updated_at;
+        : (a: NoteMeta, b: NoteMeta) => b.updated_at - a.updated_at;
     return out.sort(cmp);
   }, [notes, filter, sort, folders]);
 
-  // Pinned first, then date sections (or a single section when sorting by title).
+  // Keyed by label, so a new section appearing above ("Today") leaves the other rows (and focus) alone.
   const groups = useMemo(() => {
-    const out: Array<{ label: string; items: NoteMeta[] }> = [];
+    const out: Array<{ key: string; label: string; items: NoteMeta[] }> = [];
+    const seen = new Map<string, number>();
     const push = (label: string, n: NoteMeta) => {
       const last = out[out.length - 1];
-      if (last && last.label === label) last.items.push(n);
-      else out.push({ label, items: [n] });
+      if (last && last.label === label) {
+        last.items.push(n);
+        return;
+      }
+      // A repeated label (not expected) still gets a unique key.
+      const times = (seen.get(label) ?? 0) + 1;
+      seen.set(label, times);
+      out.push({ key: times > 1 ? `${label}\u0000${times}` : label, label, items: [n] });
     };
     const showPinned = filter.kind !== 'pinned' && filter.kind !== 'trash';
     if (showPinned) for (const n of list) if (n.pinned) push('Pinned', n);
+    const groupOf = dateGrouper();
     for (const n of list) {
       if (showPinned && n.pinned) continue;
       if (filter.kind === 'trash') push('Deleted', n);
-      else if (sort === 'title') push(showPinned && out.length ? 'Notes' : '', n);
-      else push(dateGroup(sort === 'created' ? n.created_at : n.updated_at), n);
+      else if (sort === 'title') push(titleSection(n.title), n);
+      else push(groupOf(n.updated_at), n);
     }
     return out;
-    // Again when the date moves on: yesterday's "Today" is now "Yesterday".
+    // `day`: yesterday's "Today" is now "Yesterday".
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [list, filter.kind, sort, day]);
 
-  // In a folder or tag, the search can stay inside it (with its subfolders, or the tags under it).
-  const here = filter.kind === 'folder' ? folderName.get(filter.id) : filter.kind === 'tag' ? `#${filter.tag}` : undefined;
-  const scoped = !!here && searchHere;
-  const scope = useMemo(() => {
-    if (!scoped) return undefined;
-    if (filter.kind === 'folder') {
-      const ids = folderDescendants(folders, filter.id);
-      return (n: NoteMeta) => !!n.folder_id && ids.has(n.folder_id);
-    }
-    if (filter.kind === 'tag') {
-      const tag = filter.tag.toLowerCase();
-      return (n: NoteMeta) => n.tags.some((t) => t.toLowerCase() === tag || t.toLowerCase().startsWith(`${tag}/`));
-    }
-    return undefined;
-  }, [scoped, filter, folders]);
-
-  /** What's typed, with where it's searched ("Only in" a folder or tag), so a saved search finds the same. */
-  const withScope = (q: string) => {
-    if (scoped && filter.kind === 'folder') {
-      const path = folderPath(folders, filter.id)
-        .map((f) => f.name)
-        .join('/');
-      return `${q.trim()} in:${/\s/.test(path) ? `"${path.replace(/"/g, '')}"` : path}`;
-    }
-    if (scoped && filter.kind === 'tag') return `${q.trim()} tag:${filter.tag}`;
-    return q.trim();
-  };
-
-  // What's searched for: what's typed, within a saved search's own query.
-  const searchFor = saved ? `${saved.query} ${query}`.trim() : query;
+  const inTrash = filter.kind === 'trash';
+  const searched = useRef('');
   useEffect(() => {
-    const q = searchFor.trim();
+    const q = query.trim();
+    const again = searched.current === q;
+    searched.current = q;
     if (q.length < 2) {
       setHits(null);
       setSearching(false);
       return;
     }
-    setSearching(true);
+    // No spinner when the same search runs again because notes changed.
+    if (!again) setSearching(true);
     const ctrl = new AbortController();
+    // An abandoned search (aborting makes it fail) must report nothing.
+    const given = () => ctrl.signal.aborted;
     const t = setTimeout(() => {
-      searchNotes(q, { signal: ctrl.signal, scope, limit: saved ? 200 : undefined })
-        .then(setHits)
-        .catch(() => {
-          const lq = q.toLowerCase();
-          setHits(
-            Object.values(useApp.getState().notes)
-              .filter((n) => !n.deleted_at && (n.title.toLowerCase().includes(lq) || n.excerpt.toLowerCase().includes(lq)))
-              .slice(0, 40)
-              .map((n) => ({ id: n.id, title: n.title, folder_id: n.folder_id, updated_at: n.updated_at, tags: n.tags, snippet: n.excerpt })),
-          );
+      searchNotes(q, { signal: ctrl.signal, limit: MAX_HITS, trash: inTrash })
+        .then((found) => {
+          if (!given()) setHits(found);
         })
-        .finally(() => setSearching(false));
+        .catch(() => {
+          if (!given()) setHits([]);
+        })
+        .finally(() => {
+          if (!given()) setSearching(false);
+        });
     }, 200);
     return () => {
       clearTimeout(t);
       ctrl.abort();
     };
-    // Again once the notes have loaded: a search typed while they were (an encrypted library opening
-    // on a slow connection) found nothing, and would go on saying so.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchFor, scope, ready]);
+    // `ready`: a search typed while notes were loading found nothing, and would go on saying so.
+  }, [query, inTrash, ready]);
 
-  // Search results drop notes trashed or deleted since the search ran (from their menu, say).
-  const shownHits = useMemo(() => hits?.filter((h) => notes[h.id] && !notes[h.id].deleted_at) ?? null, [hits, notes]);
+  // Drop notes trashed, restored or deleted since the search ran.
+  const shownHits = useMemo(() => hits?.filter((h) => notes[h.id] && !!notes[h.id].deleted_at === inTrash) ?? null, [hits, notes, inTrash]);
+  const hitCount = shownHits && `${shownHits.length}${hits!.length >= MAX_HITS ? '+' : ''}`;
 
-  // Rows name their folder, except in a folder's own view, where only subfolder notes need it.
+  // In a folder's own view, only subfolder notes name their folder.
   const rowFolder = (folderId: string | null) =>
     folderId && !(filter.kind === 'folder' && folderId === filter.id) ? folderName.get(folderId) : undefined;
-  const timeOf = filter.kind === 'trash' ? 'deleted' : sort === 'created' ? 'created' : 'updated';
+  const timeOf = filter.kind === 'trash' ? 'deleted' : 'updated';
 
   const filterKey = JSON.stringify(filter);
 
-  // Arrow keys move between notes (Enter opens one); ArrowDown from the search box enters the list.
+  // Drawn a page at a time; the open note is always among those drawn.
+  const [shown, setShown] = useState(FIRST_ROWS);
+  useEffect(() => setShown(FIRST_ROWS), [filterKey, sort, query]);
+  const listed = useMemo(() => groups.reduce((n, g) => n + g.items.length, 0), [groups]);
+  const total = shownHits ? shownHits.length : listed;
+  const activeAt = useMemo(() => {
+    if (!activeId) return -1;
+    let at = 0;
+    for (const g of groups) {
+      const i = g.items.findIndex((n) => n.id === activeId);
+      if (i >= 0) return at + i;
+      at += g.items.length;
+    }
+    return -1;
+  }, [groups, activeId]);
+  const limit = shownHits ? shown : Math.max(shown, activeAt + 1);
+  const drawnGroups = useMemo(() => {
+    if (total <= limit) return groups;
+    const out: typeof groups = [];
+    let left = limit;
+    for (const g of groups) {
+      if (left <= 0) break;
+      out.push(g.items.length <= left ? g : { ...g, items: g.items.slice(0, left) });
+      left -= g.items.length;
+    }
+    return out;
+  }, [groups, limit, total]);
+  const moreRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const more = moreRef.current;
+    const root = scrollRef.current;
+    if (!more || !root || typeof IntersectionObserver !== 'function') return;
+    const watch = new IntersectionObserver((seen) => {
+      // A transition, so a tap or key meanwhile isn't kept waiting.
+      if (seen.some((s) => s.isIntersecting)) startTransition(() => setShown((n) => Math.max(n, limit) + LIST_PAGE));
+    }, { root, rootMargin: '0px 0px 800px 0px' });
+    watch.observe(more);
+    return () => watch.disconnect();
+    // `shownHits`: search results take the row's place, and a new one comes back after them.
+  }, [limit, total, shownHits === null]);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const moveFocus = (e: KeyboardEvent, from: Element | null) => {
@@ -433,6 +516,19 @@ export function NoteList() {
     if (!rows.length) return;
     const i = rows.indexOf(from as HTMLAnchorElement);
     if (i < 0 && e.key !== 'ArrowDown') return;
+    // Past the drawn rows: draw more first, then move.
+    const beyond = (e.key === 'End' || (e.key === 'ArrowDown' && i === rows.length - 1)) && limit < total;
+    if (beyond) {
+      e.preventDefault();
+      setShown(e.key === 'End' ? total : limit + LIST_PAGE);
+      requestAnimationFrame(() => {
+        const all = Array.from(scrollRef.current?.querySelectorAll<HTMLAnchorElement>('a.row') ?? []);
+        const target = e.key === 'End' ? all[all.length - 1] : all[i + 1];
+        target?.focus();
+        target?.scrollIntoView({ block: 'nearest' });
+      });
+      return;
+    }
     const next =
       e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : e.key === 'ArrowDown' ? Math.min(rows.length - 1, i + 1) : i - 1;
     e.preventDefault();
@@ -446,14 +542,13 @@ export function NoteList() {
 
   /* ---------------------------------------------- choosing several --- */
 
-  // Ctrl/⌘-click picks a note, Shift-click a run of them; "Select notes" (for touch) picks with taps.
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [selecting, setSelecting] = useState(false);
   const anchorRef = useRef<string | null>(null);
   const visibleIds = useMemo(() => (shownHits ? shownHits.map((h) => h.id) : groups.flatMap((g) => g.items.map((n) => n.id))), [shownHits, groups]);
-  // Only chosen notes still in this list: one restored from the trash (by Undo, or on another device)
-  // leaves the trash's list, so "Delete forever" can never reach it; likewise a note moved elsewhere.
+  // Only notes still in this list, so "Delete forever" can never reach one restored from the trash meanwhile.
   const picked = useMemo(() => {
+    if (!selected.size) return [];
     const shown = new Set(visibleIds);
     return [...selected].filter((id) => notes[id] && shown.has(id));
   }, [selected, notes, visibleIds]);
@@ -466,7 +561,6 @@ export function NoteList() {
     setSelecting(false);
     anchorRef.current = null;
   }, []);
-  // Another view, or another search, starts again.
   useEffect(clearSelection, [filterKey, query, clearSelection]);
 
   const onPick = useCallback((e: MouseEvent, id: string): boolean => {
@@ -496,12 +590,11 @@ export function NoteList() {
     startNoteDrag(e, sel.has(id) && sel.size > 1 ? [...sel] : [id]);
   }, []);
 
-  // Esc lets the choice go; Ctrl/⌘ A in the list picks every note shown.
   useEffect(() => {
     if (!selectMode) return;
     const onKey = (e: globalThis.KeyboardEvent) => {
       const s = useApp.getState();
-      if (e.key === 'Escape' && !e.defaultPrevented && !s.dialog && !s.paletteOpen && !s.settingsOpen) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !s.settingsOpen && !modalOpen()) {
         e.preventDefault();
         clearSelection();
       }
@@ -510,15 +603,13 @@ export function NoteList() {
     return () => window.removeEventListener('keydown', onKey);
   }, [selectMode, clearSelection]);
 
-  const inTrash = filter.kind === 'trash';
   const chosen = picked.map((id) => notes[id]);
   const chosenLive = chosen.filter((n) => !n.deleted_at);
   const allPinned = chosenLive.length > 0 && chosenLive.every((n) => n.pinned);
   const count = (n: number) => `${n} ${n === 1 ? 'note' : 'notes'}`;
 
   const moveChosen = async (folderId: string | null) => {
-    const saved = await updateNotesMeta(chosenLive.map((n) => ({ id: n.id, patch: { folder_id: folderId } })));
-    if (saved.length) toast(`Moved ${count(saved.length)} to ${folderId ? folderName.get(folderId) ?? 'the folder' : 'No folder'}`, { kind: 'success' });
+    await moveNotes(chosenLive.map((n) => n.id), folderId);
     clearSelection();
   };
 
@@ -526,63 +617,8 @@ export function NoteList() {
     await updateNotesMeta(chosenLive.filter((n) => n.pinned === allPinned).map((n) => ({ id: n.id, patch: { pinned: !allPinned } })));
   };
 
-  const cleanTag = (raw: string) => raw.replace(/^#+/, '').trim().replace(/\s+/g, '-').slice(0, 60);
-  const sameTag = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-
-  /** Adds `tag` to the chosen notes that lack it, or (when they all have it) takes it off them all. */
-  const toggleTag = async (raw: string) => {
-    const tag = cleanTag(raw);
-    if (!tag) return;
-    const editable = chosenLive.filter((n) => !n.tagsUnreadable);
-    const allHave = editable.every((n) => n.tags.some((t) => sameTag(t, tag)));
-    const changes = editable
-      .filter((n) => allHave || !n.tags.some((t) => sameTag(t, tag)))
-      .map((n) => ({ id: n.id, patch: { tags: allHave ? n.tags.filter((t) => !sameTag(t, tag)) : [...n.tags, tag] } }));
-    const saved = await updateNotesMeta(changes);
-    if (saved.length) toast(`${allHave ? 'Removed' : 'Added'} #${tag} ${allHave ? 'from' : 'to'} ${count(saved.length)}`, { kind: 'success' });
-  };
-
-  const tagItems = (): MenuItem[] => {
-    // The tags already on the chosen notes, then the library's most used.
-    const usage = new Map<string, { tag: string; count: number }>();
-    for (const n of Object.values(notes)) {
-      if (n.deleted_at) continue;
-      for (const t of n.tags) {
-        const key = t.toLowerCase();
-        const cur = usage.get(key);
-        if (cur) cur.count++;
-        else usage.set(key, { tag: t, count: 1 });
-      }
-    }
-    const onChosen = new Set(chosenLive.flatMap((n) => n.tags.map((t) => t.toLowerCase())));
-    const tags = [...usage.values()]
-      .sort((a, b) => Number(onChosen.has(b.tag.toLowerCase())) - Number(onChosen.has(a.tag.toLowerCase())) || b.count - a.count)
-      .slice(0, 14);
-    return [
-      { heading: `Tags on ${count(chosenLive.length)}` },
-      ...tags.map(({ tag }) => {
-        const has = chosenLive.filter((n) => n.tags.some((t) => sameTag(t, tag))).length;
-        return {
-          label: `#${tag}`,
-          checked: has === chosenLive.length,
-          hint: has > 0 && has < chosenLive.length ? `${has} of ${chosenLive.length}` : undefined,
-          onSelect: () => void toggleTag(tag),
-        } as MenuItem;
-      }),
-      ...(tags.length ? [{ separator: true } as MenuItem] : []),
-      {
-        label: 'New tag…',
-        icon: <Plus size={15} />,
-        onSelect: async () => {
-          const name = await promptDialog({ title: `Tag ${count(chosenLive.length)}`, placeholder: 'Tag name', confirmLabel: 'Add tag' });
-          if (name?.trim()) await toggleTag(name);
-        },
-      },
-    ];
-  };
-
   const commonFolder = chosenLive.length && chosenLive.every((n) => n.folder_id === chosenLive[0].folder_id) ? chosenLive[0].folder_id : '\u0000mixed';
-  const bulkMoveItems = (): MenuItem[] => folderMenuItems(folders, commonFolder, (id) => void moveChosen(id));
+  const bulkMoveItems = (): MenuItem[] => [{ heading: 'Move to' }, ...moveToItems(folders, commonFolder, (id) => void moveChosen(id))];
 
   const bulkMenuItems = (): MenuItem[] =>
     inTrash
@@ -599,15 +635,14 @@ export function NoteList() {
       : [
           { heading: count(chosenLive.length) },
           { label: allPinned ? 'Unpin' : 'Pin to top', icon: allPinned ? <PinOff size={15} /> : <Pin size={15} />, onSelect: () => void pinChosen() },
-          { separator: true },
-          ...bulkMoveItems(),
+          moveToMenu(folders, commonFolder, (id) => void moveChosen(id)),
           { separator: true },
           { label: 'Move to trash', icon: <Trash2 size={15} />, danger: true, onSelect: () => void trashNotes(chosenLive.map((n) => n.id)).then(clearSelection) },
         ];
 
   const viewItems = (): MenuItem[] => [
     { heading: 'Sort by' },
-    ...(['updated', 'created', 'title'] as SortKey[]).map((k) => ({
+    ...(['updated', 'title'] as SortKey[]).map((k) => ({
       label: SORT_LABEL[k],
       checked: sort === k,
       onSelect: () => updateSettings({ sort: k }),
@@ -615,8 +650,17 @@ export function NoteList() {
     { separator: true },
     { label: 'Show previews', checked: listPreviews, onSelect: () => updateSettings({ listPreviews: !listPreviews }) },
     { separator: true },
-    { label: 'Select notes', icon: <CheckSquare size={15} />, hint: `${modKey()} click`, onSelect: () => setSelecting(true) },
+    { label: 'Select notes', icon: <CheckSquare size={15} />, keys: `${modKey()} click`, onSelect: () => setSelecting(true) },
   ];
+
+  const more = total > limit && (
+    <div className="list-more" ref={moreRef}>
+      <button type="button" className="btn btn-sm" onClick={() => setShown(limit + LIST_PAGE)}>
+        Show more ({(total - limit).toLocaleString()} more {total - limit === 1 ? 'note' : 'notes'})
+      </button>
+    </div>
+  );
+  const searchLabel = inTrash ? 'Search trash' : 'Search all notes';
 
   return (
     <section className="list-pane" aria-label={heading}>
@@ -636,9 +680,8 @@ export function NoteList() {
         )}
         <div className="list-title">
           {filter.kind === 'tag' && <Hash size={16} className="list-title-icon" />}
-          {filter.kind === 'search' && <Search size={16} className="list-title-icon" />}
           <h1>{filter.kind === 'tag' ? filter.tag : heading}</h1>
-          <span className="list-count">{filter.kind === 'search' ? (shownHits?.length ?? '') : list.length}</span>
+          <span className="list-count">{list.length}</span>
         </div>
         {filter.kind === 'trash' ? (
           list.length > 0 && (
@@ -653,9 +696,9 @@ export function NoteList() {
           )
         ) : (
           <>
+            {filter.kind === 'folder' && folder && <MenuButton label="Folder options" icon={<MoreHorizontal size={17} />} items={() => folderOptions(folder)} />}
             {filter.kind === 'tag' && <MenuButton label="Tag options" icon={<MoreHorizontal size={17} />} items={() => tagMenuItems(filter.tag)} />}
-            {saved && <MenuButton label="Saved search options" icon={<MoreHorizontal size={17} />} items={() => savedSearchMenuItems(saved)} />}
-            <MenuButton label="View options" icon={<ListFilter size={17} />} items={viewItems} />
+            <MenuButton label="View options" icon={<ArrowDownWideNarrow size={17} />} items={viewItems} />
             <IconButton label="New note" shortcut="Alt N" className="list-new" onClick={() => void newNote()}>
               <SquarePen size={17} />
             </IconButton>
@@ -693,7 +736,6 @@ export function NoteList() {
           ) : (
             <>
               <MenuButton label="Move to folder" icon={<FolderInput size={16} />} items={bulkMoveItems} disabled={!chosenLive.length} />
-              <MenuButton label="Tags" icon={<Hash size={16} />} items={tagItems} disabled={!chosenLive.length} />
               <IconButton label={allPinned ? 'Unpin' : 'Pin to top'} active={allPinned} disabled={!chosenLive.length} onClick={() => void pinChosen()}>
                 <Pin size={16} fill={allPinned ? 'currentColor' : 'none'} />
               </IconButton>
@@ -721,8 +763,8 @@ export function NoteList() {
               if (e.key === 'Escape') setQuery('');
               else if (e.key === 'ArrowDown') moveFocus(e, null);
             }}
-            placeholder={saved ? `Search in ${saved.name}` : scoped ? `Search ${here}` : 'Search all notes'}
-            aria-label={saved ? `Search in ${saved.name}` : scoped ? `Search ${here}` : 'Search all notes'}
+            placeholder={searchLabel}
+            aria-label={searchLabel}
             enterKeyHint="search"
           />
           {searching ? (
@@ -735,32 +777,54 @@ export function NoteList() {
             )
           )}
         </label>
-        {filter.kind !== 'search' && filter.kind !== 'trash' && query.trim().length >= 2 && (
-          <IconButton label="Save this search" size="sm" className="save-search" onClick={() => void saveSearch(withScope(query))}>
-            <BookmarkPlus size={15} />
-          </IconButton>
-        )}
-        {here && query.trim() && (
-          <button
-            type="button"
-            className={`search-scope${scoped ? ' is-on' : ''}`}
-            aria-pressed={scoped}
-            onClick={() => updateSettings({ searchHere: !searchHere })}
-          >
-            {scoped ? <Check size={12} strokeWidth={3} /> : null}
-            Only in {here}
-          </button>
-        )}
       </div>
+      )}
+
+      {nearby && !selectMode && !query.trim() && (
+        <nav className="list-folders" aria-label="Folders nearby">
+          {nearby.up && (
+            <button type="button" className="chip-btn" onClick={() => goToFolder(nearby.up!.id)}>
+              <CornerLeftUp size={13} aria-hidden="true" />
+              <span className="sr-only">Up to </span>
+              <span className="chip-name">{nearby.up.name}</span>
+            </button>
+          )}
+          {nearby.inside.map((f) => (
+            <button key={f.id} type="button" className="chip-btn" onClick={() => goToFolder(f.id)}>
+              <FolderIcon size={13} aria-hidden="true" />
+              <span className="chip-name">{f.name}</span>
+            </button>
+          ))}
+        </nav>
       )}
 
       <div
         className="list-scroll"
         ref={scrollRef}
+        {...press}
         onKeyDown={(e) => {
+          press.onKeyDown(e);
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !e.shiftKey && !e.altKey) {
             e.preventDefault();
             setSelected(new Set(visibleIds));
+            return;
+          }
+          if (e.key === 'Delete' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !inTrash) {
+            const at = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('a.row[data-id]');
+            if (!at) return;
+            e.preventDefault();
+            // Held down, it mustn't trash each next note as focus moves on.
+            if (e.repeat) return;
+            if (chosenLive.length) {
+              void trashNotes(chosenLive.map((n) => n.id)).then(clearSelection);
+              return;
+            }
+            // Keep focus in the list.
+            const rows = Array.from(scrollRef.current?.querySelectorAll<HTMLAnchorElement>('a.row') ?? []);
+            const i = rows.indexOf(at as HTMLAnchorElement);
+            const next = rows[i + 1] ?? rows[i - 1];
+            next?.focus();
+            void trashNote(at.dataset.id!);
             return;
           }
           moveFocus(e, document.activeElement);
@@ -771,95 +835,67 @@ export function NoteList() {
         ) : shownHits ? (
           <>
             <div className="group-label">
-              {shownHits.length ? `${shownHits.length} ${shownHits.length === 1 ? 'result' : 'results'}` : 'Search results'}
+              {shownHits.length ? `${hitCount} ${shownHits.length === 1 ? 'result' : 'results'}` : 'Search results'}
             </div>
-            {shownHits.length === 0 && saved && !query.trim() && (
-              <EmptyState icon={<SearchX size={20} />} title="Nothing matches this saved search yet">
-                It finds notes as they come to match <code>{saved.query}</code>.
-              </EmptyState>
-            )}
-            {shownHits.length === 0 && !(saved && !query.trim()) && (
+            {shownHits.length === 0 && (
               <EmptyState icon={<SearchX size={20} />} title={`Nothing matches “${query.trim()}”`}>
-                Words match the start of words{scoped ? ` in ${here}` : ', across every note'}. Narrow it down with <code>tag:</code>,{' '}
+                Words match the start of words{inTrash ? ' in the titles, tags and previews of notes in the trash' : ', across every note'}. Narrow it down with <code>tag:</code>,{' '}
                 <code>in:</code>, <code>is:pinned</code>, <code>has:task</code>, <code>"exact words"</code>, or <code>-word</code> to leave
                 one out.
               </EmptyState>
             )}
-            {shownHits.map((h) => {
-              // Search results get the same menu and dragging as ordinary rows, and follow what's
+            {shownHits.slice(0, limit).map((h) => (
+              // Search results are rows like any other (menu, dragging, tags, tasks), and follow what's
               // done to them there: trashed or deleted notes drop out, a moved note shows its new folder.
-              const meta = notes[h.id];
-              const folderId = meta.folder_id;
-              const isPicked = selected.has(h.id);
-              return (
-                <a
-                  key={h.id}
-                  href={`/note/${h.id}`}
-                  className={`row${h.id === activeId ? ' is-active' : ''}${isPicked ? ' is-selected' : ''}${selectMode ? ' is-selecting' : ''}`}
-                  aria-current={h.id === activeId ? 'page' : undefined}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    if (!onPick(e, h.id)) openNote(h.id);
-                  }}
-                  onContextMenu={(e) => onContext(e, meta)}
-                  draggable
-                  onDragStart={(e) => onDrag(e, h.id)}
-                >
-                  {selectMode && (
-                    <span className="row-check" aria-hidden="true">
-                      {isPicked && <Check size={12} strokeWidth={3} />}
-                    </span>
-                  )}
-                  <span className="row-body">
-                    <span className="row-top">
-                      <span className="row-title">{noteTitle(meta.title)}</span>
-                      {selectMode && <span className="sr-only">{isPicked ? ', chosen' : ', not chosen'}</span>}
-                      <time className="row-time">{shortTime(meta.updated_at)}</time>
-                    </span>
-                    <span className="row-excerpt" dangerouslySetInnerHTML={{ __html: snippetToHtml(h.snippet || '') }} />
-                    {folderId && folderName.get(folderId) && (
-                      <span className="row-meta">
-                        <span className="row-chip">
-                          <FolderIcon size={11} /> {folderName.get(folderId)}
-                        </span>
-                      </span>
-                    )}
-                  </span>
-                </a>
-              );
-            })}
+              <NoteRow
+                key={h.id}
+                note={notes[h.id]}
+                active={h.id === activeId}
+                folderName={notes[h.id].folder_id ? folderName.get(notes[h.id].folder_id!) : undefined}
+                showPreview
+                timeOf={inTrash ? 'deleted' : 'updated'}
+                selected={selected.has(h.id)}
+                selecting={selectMode}
+                onPick={onPick}
+                onDrag={onDrag}
+                day={day}
+                snippet={previewOf(notes[h.id].title, h.snippet) || previewOf(notes[h.id].title, notes[h.id].excerpt)}
+                find={query}
+              />
+            ))}
+            {more}
           </>
-        ) : saved ? (
-          <ListSkeleton />
         ) : list.length === 0 ? (
           <EmptyList kind={filter.kind} />
         ) : (
-          groups.map((g, gi) => (
-            <section key={`${g.label}-${gi}`} className="group" aria-label={g.label || 'Notes'}>
-              {g.label && <div className="group-label">{g.label}</div>}
-              {g.items.map((n) => (
-                <NoteRow
-                  key={n.id}
-                  note={n}
-                  active={n.id === activeId}
-                  folderName={rowFolder(n.folder_id)}
-                  showPreview={listPreviews}
-                  timeOf={timeOf}
-                  onContext={onContext}
-                  selected={selected.has(n.id)}
-                  selecting={selectMode}
-                  onPick={onPick}
-                  onDrag={onDrag}
-                  day={day}
-                />
-              ))}
-            </section>
-          ))
+          <>
+            {drawnGroups.map((g) => (
+              <div key={g.key} className="group" role="group" aria-label={g.label || 'Notes'}>
+                {g.label && <div className="group-label">{g.label}</div>}
+                {g.items.map((n) => (
+                  <NoteRow
+                    key={n.id}
+                    note={n}
+                    active={n.id === activeId}
+                    folderName={rowFolder(n.folder_id)}
+                    showPreview={listPreviews}
+                    timeOf={timeOf}
+                    selected={selected.has(n.id)}
+                    selecting={selectMode}
+                    onPick={onPick}
+                    onDrag={onDrag}
+                    day={day}
+                  />
+                ))}
+              </div>
+            ))}
+            {more}
+          </>
         )}
       </div>
       {menu && (
         <MenuPopover
-          anchor={{ x: menu.x, y: menu.y }}
+          anchor={menu}
           // A right-click on one of several chosen notes acts on them all.
           items={selected.has(menu.note.id) && picked.length > 1 ? bulkMenuItems() : noteMenuItems(menu.note, folders)}
           onClose={closeMenu}
@@ -867,19 +903,9 @@ export function NoteList() {
       )}
     </section>
   );
-}
+});
 
 function EmptyList({ kind }: { kind: string }) {
-  if (kind === 'search') {
-    return (
-      <EmptyState icon={<SearchX size={20} />} title="This saved search was deleted">
-        It may have been deleted on another device.
-        <button type="button" className="btn btn-sm" onClick={() => setFilter({ kind: 'all' }, { replace: true })}>
-          Show all notes
-        </button>
-      </EmptyState>
-    );
-  }
   if (kind === 'trash') {
     return (
       <EmptyState icon={<Trash2 size={20} />} title="Trash is empty">

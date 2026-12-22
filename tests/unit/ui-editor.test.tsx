@@ -16,7 +16,7 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-const host = { current: { noteTitles: () => [], templates: () => [] } } as unknown as HostRef;
+const host = { current: { noteTitles: () => [], templates: () => [], noteExists: () => false } } as unknown as HostRef;
 
 async function open(props: { docKey?: string; value: string; spellcheck?: boolean; autoFocus?: boolean; livePreview?: boolean }) {
   const ref = createRef<EditorHandle>();
@@ -29,7 +29,6 @@ async function open(props: { docKey?: string; value: string; spellcheck?: boolea
       onChange={(t: string) => changes.push(t)}
       host={host}
       spellcheck={p.spellcheck ?? true}
-      showImages={false}
       livePreview={p.livePreview ?? false}
       autoFocus={p.autoFocus}
     />

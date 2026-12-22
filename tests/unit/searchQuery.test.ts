@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { foldersNamed, noteFilter, parseQuery, serverText } from '../../src/lib/searchQuery';
+import { foldersNamed, noteFilter, parseQuery } from '../../src/lib/searchQuery';
 import type { Folder, NoteMeta } from '../../src/lib/types';
 
 describe('reading a search', () => {
@@ -30,7 +30,6 @@ describe('reading a search', () => {
   it('matches a quoted word as a whole word, and ignores what names nothing', () => {
     // in:/ and tag:# name no folder or tag, so they're read as text rather than matching everything.
     expect(parseQuery('"plan" "-foo" "!!!" in:/ tag:#')).toEqual({ words: ['in:/', 'tag:#'], phrases: ['plan', '-foo'], without: [], filters: [] });
-    expect(serverText(parseQuery('"-foo"'))).toBe('"-foo"');
   });
 
   it('copes with a quote still being typed', () => {
@@ -38,8 +37,12 @@ describe('reading a search', () => {
     expect(parseQuery('in:"Home st').filters).toEqual([{ kind: 'in', value: 'Home st', not: false }]);
   });
 
-  it('gives the server only the text, quoted as it reads it', () => {
-    expect(serverText(parseQuery('budget "next quarter" -draft -"old plan" tag:x'))).toBe('budget "next quarter" -draft -"old plan"');
+  it('reads the curly quotes a phone types as quotes', () => {
+    expect(parseQuery('“exact words”').phrases).toEqual(['exact words']);
+    expect(parseQuery('in:“Home stuff” -„old plan”')).toMatchObject({
+      filters: [{ kind: 'in', value: 'Home stuff', not: false }],
+      without: ['old plan'],
+    });
   });
 });
 

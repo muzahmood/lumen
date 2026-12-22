@@ -11,7 +11,7 @@
  * again the next time the app opens. Runs once the notes have loaded, so after unlocking.
  */
 import { cutAt } from '../../shared/noteText';
-import { errorMessage } from './api';
+import { errorMessage, NetworkError } from './api';
 import { chooseDialog, createNote, newNote, openDailyNote, toast, useApp } from './store';
 import { uploadForNote } from './upload';
 import { idFor } from './utils';
@@ -31,12 +31,19 @@ interface Pending {
 
 let taken = false;
 
+/**
+ * What the address asked for as the app opened. An encrypted library's address is rewritten once its notes
+ * load (store.ts keeps tag names and searches out of it), before this is looked at.
+ */
+const opened = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
+
 /** The parameters this handles, gone from the address so a reload doesn't do it again. */
 function takeParams(): { action: string | null; share: string | null } {
   const params = new URLSearchParams(window.location.search);
-  const action = params.get('do');
-  const share = params.get('share');
+  const action = params.get('do') ?? opened.get('do');
+  const share = params.get('share') ?? opened.get('share');
   if (action === null && share === null) return { action, share };
+  if (!params.has('do') && !params.has('share')) return { action, share };
   params.delete('do');
   params.delete('share');
   const rest = params.toString();
@@ -44,22 +51,34 @@ function takeParams(): { action: string | null; share: string | null } {
   return { action, share };
 }
 
-/** Where shares wait: the service worker's cache (named "kb-share"; earlier versions added their own version). */
+/** Where shares wait: the service worker's cache named "kb-share". */
 async function shareCaches(): Promise<Cache[]> {
   if (!('caches' in window)) return [];
-  const names = (await caches.keys()).filter((k) => k === 'kb-share' || k.endsWith('-share'));
+  const names = (await caches.keys()).filter((k) => k === 'kb-share');
   return Promise.all(names.map((n) => caches.open(n)));
 }
 
 const SHARE_PATH = /^\/__kb\/share\/([^/]+)\/meta$/;
+/** One of a share's files. */
+const SHARE_FILE = /^\/__kb\/share\/([^/]+)\/\d+$/;
 
 /** When a share arrived, from its id (base-36 time, then six random characters). */
 const arrivedAt = (id: string) => parseInt(id.slice(0, -6), 36) || 0;
 
 async function pendingShares(): Promise<Pending[]> {
   const out: Pending[] = [];
+  const dayAgo = Date.now() - 86_400_000;
   for (const cache of await shareCaches()) {
-    for (const req of await cache.keys()) {
+    const keys = await cache.keys();
+    // Files of a share whose details never came (they're written last: the worker was stopped, or
+    // storage filled, as it arrived): never offered, so cleared away once a day old.
+    const detailed = new Set(keys.map((k) => SHARE_PATH.exec(new URL(k.url).pathname)?.[1]).filter(Boolean));
+    const unfinished = new Set(keys.map((k) => SHARE_FILE.exec(new URL(k.url).pathname)?.[1]).filter((id) => id && !detailed.has(id)));
+    for (const raw of unfinished) {
+      const id = decodeURIComponent(raw!);
+      if (arrivedAt(id) < dayAgo) await dropShare(cache, id);
+    }
+    for (const req of keys) {
       const m = SHARE_PATH.exec(new URL(req.url).pathname);
       if (!m) continue;
       const id = decodeURIComponent(m[1]);
@@ -148,8 +167,11 @@ async function saveShare({ cache, id, shared }: Pending) {
       const file = new File([await res.blob()], f.name, { type: f.type });
       // Under ids made from the share's: saving it again (after a reply that never came, or a page
       // closed before the share was cleared away) finds these rather than storing each file twice.
-      links.push((await uploadForNote(file, null, true, idFor(id, `file${i}`))).markdown);
+      links.push((await uploadForNote(file, true, idFor(id, `file${i}`))).markdown);
     } catch (err) {
+      // No connection: the whole share waits for next time, files and all, rather than being saved as a
+      // note without them (offline, a note can be kept on the device, but its files can't).
+      if (err instanceof NetworkError) throw err;
       failed.push(f.name);
       reason = errorMessage(err);
     }
@@ -188,7 +210,7 @@ function offerShares(): Promise<void> {
       try {
         await saveShare(share);
       } catch (err) {
-        toast(`Couldn’t save what was shared: ${errorMessage(err)}. It’s kept on this device for next time.`, { kind: 'error' });
+        toast(`Couldn’t save what was shared: ${errorMessage(err).replace(/\.$/, '')}. It’s kept on this device for next time.`, { kind: 'error' });
         return;
       }
       await dropShare(share.cache, share.id);

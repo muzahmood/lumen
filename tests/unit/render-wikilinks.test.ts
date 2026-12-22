@@ -108,3 +108,16 @@ describe('wiki links', () => {
     expect(div.querySelector('a')!.classList.contains('is-missing')).toBe(true);
   });
 });
+
+describe('which note a [[link]] opens when two have its title', () => {
+  it('the one edited last, wherever it’s followed from', async () => {
+    const { titleIndex } = await import('../../src/lib/titles');
+    const meta = (id: string, title: string, updated_at: number, deleted_at: number | null = null) =>
+      ({ id, title, updated_at, deleted_at, folder_id: null, excerpt: '', info: {}, tags: [], pinned: false, version: 1, created_at: 0 }) as never;
+    const notes = { a: meta('a', 'Plans', 10), b: meta('b', ' plans ', 30), c: meta('c', 'Plans', 20), d: meta('d', 'Plans', 99, 5) };
+    const index = titleIndex(notes);
+    expect(index.get('plans')).toBe('b');
+    // Worked out once per note list.
+    expect(titleIndex(notes)).toBe(index);
+  });
+});

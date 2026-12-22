@@ -79,7 +79,7 @@ beforeEach(async () => {
   saver = await import('../../src/lib/saver');
   signout = await import('../../src/lib/signout');
   localStorage.setItem('kb.settings', '{"theme":"dark"}');
-  localStorage.setItem('kb.vault.sealed', '1');
+  localStorage.setItem('kb.keyring', '{}');
   localStorage.setItem('kb.filter-something', 'x');
   localStorage.setItem('not-lumen', 'kept');
   sessionStorage.setItem('kb.filter', '{}');
@@ -97,7 +97,7 @@ describe('signing out of the device', () => {
     const done = signout.signOutOfDevice(false);
     await answer(false);
     await done;
-    expect(kbKeys()).toEqual(['kb.filter-something', 'kb.settings', 'kb.tab.signouttab', 'kb.vault.sealed']);
+    expect(kbKeys()).toEqual(['kb.filter-something', 'kb.keyring', 'kb.settings', 'kb.tab.signouttab']);
     expect(sessionStorage.getItem('kb.filter')).toBe('{}');
     expect(deleted).toEqual([]);
     expect(posted.filter((m) => !!m && typeof m === 'object' && 'signout' in m)).toEqual([]);
@@ -107,6 +107,9 @@ describe('signing out of the device', () => {
 
   it('first tries to send what’s unsent, then warns about what still couldn’t go', async () => {
     fakeCaches([]);
+    // Unlocked: unsent text may go, encrypted.
+    const [apiMod, e2ee, crypto] = await Promise.all([import('../../src/lib/api'), import('../../src/lib/e2ee'), import('../../src/lib/crypto')]);
+    apiMod.setCodec(e2ee.createCodec(await crypto.newMasterKey()));
     server.on('PATCH', /^\/api\/notes\//, () => Promise.reject(new TypeError('Failed to fetch')));
     localStorage.setItem('kb.draft.n1~closedtab', JSON.stringify({ content: 'offline words', baseVersion: 1, at: 1 }));
     saver.recoverDrafts();
@@ -116,6 +119,17 @@ describe('signing out of the device', () => {
     expect(server.requests('PATCH', '/api/notes/n1').length).toBeGreaterThan(0);
     expect(d).toMatchObject({ confirmLabel: 'Sign out and discard', danger: true });
     expect(d.message).toMatch(/haven’t reached the server yet and will be lost/);
+  });
+
+  it('sends nothing unsent readable when the library is encrypted and this device hasn’t the key', async () => {
+    fakeCaches([]);
+    localStorage.setItem('kb.draft.n1~closedtab', JSON.stringify({ content: 'offline words', baseVersion: 1, at: 1 }));
+    saver.recoverDrafts();
+    const done = signout.signOutOfDevice(false);
+    const d = await answer(true);
+    await done;
+    expect(d).toMatchObject({ confirmLabel: 'Sign out and discard', danger: true });
+    expect(server.log.some((r) => JSON.stringify(r.body ?? '').includes('offline words'))).toBe(false);
   });
 
   it('discards for good: leaving the page, or a retry, never writes the discarded edits back', async () => {
@@ -201,6 +215,19 @@ describe('signing out of the device', () => {
     await settle();
     expect(kbKeys()).toEqual(['kb.settings']);
     expect(sessionStorage.length).toBe(0);
+    expect(nav.href).toBe('/');
+  });
+
+  it('in a browser that blocks its storage, still asks, then leaves', async () => {
+    fakeCaches([]);
+    const blocked = (): never => {
+      throw new DOMException('The operation is insecure.', 'SecurityError');
+    };
+    vi.stubGlobal('localStorage', { get length() { return blocked(); }, key: blocked, getItem: blocked, setItem: blocked, removeItem: blocked, clear: blocked });
+    const done = signout.signOutOfDevice(true);
+    expect(await answer(true)).toMatchObject({ confirmLabel: 'Sign out', danger: false });
+    expect(await answer(true)).toMatchObject({ notice: true, title: 'Not everything here could be cleared' });
+    await done;
     expect(nav.href).toBe('/');
   });
 });

@@ -78,6 +78,21 @@ describe('rendering a note before KaTeX and highlight.js have loaded', () => {
     expect(env.pendingMath).toBe(false);
   });
 
+  it('colours each code block once, however often the note is rendered again (each pause in typing in split view)', async () => {
+    await extras.loadExtras();
+    const highlight = vi.spyOn(extras.loadedHljs()!, 'highlight');
+    const note = (more: string) => `Intro ${more}\n\n\`\`\`js\nconst a = 1;\n\`\`\`\n\n\`\`\`css\n.a { color: red }\n\`\`\``;
+    const first = render(note('one')).querySelector('pre')!.innerHTML;
+    render(note('two'));
+    render(note('three'));
+    expect(highlight).toHaveBeenCalledTimes(2);
+    expect(render(note('four')).querySelector('pre')!.innerHTML).toBe(first);
+    expect(first).toContain('hljs-keyword');
+    // Changed code, or the same code in another language, is coloured afresh.
+    render('```js\nconst b = 2;\n```\n\n```ts\nconst a = 1;\n```');
+    expect(highlight).toHaveBeenCalledTimes(4);
+  });
+
   it('fills a formula in the editor once KaTeX is in, and has its size measured again', async () => {
     const el = document.createElement('span');
     const measured = vi.fn();

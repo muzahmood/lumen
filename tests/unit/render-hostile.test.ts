@@ -5,9 +5,23 @@
  * the page or imitate the app's own markers, images from other websites when Settings say ask first,
  * attachments in an encrypted library, and input built to make the renderer slow.
  */
+import { readFileSync } from 'node:fs';
+import katex from 'katex';
 import { afterEach, describe, expect, it } from 'vitest';
 import { renderMarkdown } from '../../src/lib/markdown';
+import { loadExtras } from '../../src/lib/renderExtras';
 import { expectQuick } from './timing';
+
+/** A file of the project, by its path from here (passed in, so the bundler leaves it as a file address). */
+const source = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+
+/** The class names a stylesheet styles. */
+function classesIn(path: string): string[] {
+  const css = source(path)
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/url\([^)]*\)|"[^"]*"|'[^']*'/g, '');
+  return [...new Set([...css.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)].map((m) => m[1]))];
+}
 
 function render(src: string, opts: Parameters<typeof renderMarkdown>[2] = {}) {
   const html = renderMarkdown(src, {}, opts);
@@ -88,6 +102,15 @@ describe('SVG and MathML', () => {
       expectInert(render(p).div, p);
     });
   }
+
+  it('leaves no maths element a link (Firefox and Safari follow one in this tab, so a cover over the note took the app away)', () => {
+    const { div } = render(
+      'Words\n\n<math href="https://evil.example/unlock" style="position:absolute;inset:0"><mi xlink:href="/cdn-cgi/access/logout">.</mi><mrow href="/?do=new"><mi>y</mi></mrow></math>',
+    );
+    // Not one of the tags note HTML keeps; KaTeX's own maths, with trust off, has no links.
+    expect(div.querySelector('math')).toBeNull();
+    expect(div.querySelectorAll('[href], [xlink\\:href]')).toHaveLength(0);
+  });
 });
 
 describe('style', () => {
@@ -95,10 +118,9 @@ describe('style', () => {
     const { div } = render(
       '<p style="position: fixed !important; color: red">a</p>\n\n<p style="inset:0;position :  fixed ;z-index:9">b</p>\n\n<svg style="position:fixed;inset:0"><rect/></svg>\n\n<span style="position:sticky;top:0">c</span>',
     );
-    for (const el of div.querySelectorAll<HTMLElement | SVGElement>('[style]')) {
-      expect(el.style.position, el.outerHTML).not.toMatch(/fixed|sticky/);
-    }
-    expect([...div.querySelectorAll<HTMLElement>('p')].find((p) => p.textContent === 'a')!.style.color).toBe('red');
+    // It keeps no styles at all.
+    expect(div.querySelector('[style]')).toBeNull();
+    expect(div.textContent).toContain('a');
   });
 
   it('keeps only positioning that stays in the note: not a variable that turns into fixed, nor anything unknown', () => {
@@ -111,11 +133,8 @@ describe('style', () => {
         '<div style="position:absolute;top:0">e</div>',
       ].join('\n\n'),
     );
-    const byText = (t: string) => [...div.querySelectorAll<HTMLElement>('div')].find((d) => d.textContent === t);
-    for (const t of ['Session expired', 'b', 'c']) expect(byText(t)!.style.position, t).toBe('');
-    expect(byText('b')!.style.color).toBe('red');
-    expect(byText('d')!.style.position).toBe('relative');
-    expect(byText('e')!.style.position).toBe('absolute');
+    expect(div.querySelector('[style]')).toBeNull();
+    expect(div.textContent).toContain('Session expired');
   });
 
   it('opens nothing in the browser’s top layer (over the whole app): no popover, dialog or command buttons', () => {
@@ -130,6 +149,120 @@ describe('style', () => {
     for (const name of ['popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor']) {
       expect(div.querySelector(`[${name}]`), name).toBeNull();
     }
+  });
+});
+
+describe('the app’s own classes', () => {
+  it('can’t dress note HTML as Lumen’s dialogs, toasts, menus or buttons, which app.css lays over the app', () => {
+    const { div } = render(
+      [
+        '<div class="overlay"><div class="modal">Session ended. <a class="btn btn-primary" href="https://evil.example">Sign in again</a></div></div>',
+        '<div class="toasts"><div class="toast is-error">Couldn’t save</div></div>',
+        '<div class="menu app sidebar-slot banner">Menu</div>',
+        '<svg class="overlay"><rect class="btn" width="9" height="9"/></svg>',
+      ].join('\n\n'),
+    );
+    for (const name of ['overlay', 'modal', 'btn', 'btn-primary', 'toasts', 'toast', 'is-error', 'menu', 'app', 'sidebar-slot', 'banner']) {
+      expect(div.querySelector(`.${name}`), name).toBeNull();
+    }
+    // What it says stays, as plain content.
+    expect(div.textContent).toContain('Session ended. Sign in again');
+    expect(div.querySelector('[class=""]')).toBeNull();
+  });
+
+  it('can’t imitate Lumen’s Edit and Copy buttons or its links to notes either', () => {
+    const { div } = render('<button class="kb-block-edit">Edit drawing</button> <button class="kb-code-copy">Copy</button> <a class="kb-wikilink" href="https://evil.example">Plans</a>');
+    expect(div.querySelector('.kb-block-edit, .kb-code-copy, .kb-wikilink')).toBeNull();
+    // The renderer's own keep theirs, [[#Heading]] links included.
+    const own = render('![d](/api/drawings/abcdef12.svg)\n\n```\ncode\n```\n\n[[#Plans]] [[Nowhere]]').div;
+    expect(own.querySelectorAll('.kb-block-edit, .kb-code-copy, .kb-wikilink')).toHaveLength(4);
+  });
+
+  it('allows none that app.css styles, but the renderer’s own', () => {
+    const app = classesIn('../../src/styles/app.css');
+    expect(app.length).toBeGreaterThan(100);
+    const span = render(`<span class="${app.join(' ')}">x</span>`).div.querySelector('span')!;
+    // kb-… is the renderer's (prose.css); a task's and a link's state; KaTeX's own.
+    const allowed = (name: string) => /^kb-/.test(name) || ['is-done', 'is-missing', 'katex', 'katex-display'].includes(name);
+    expect([...span.classList].filter((name) => !allowed(name))).toEqual([]);
+  });
+
+  it('keeps every class of the renderer’s own: code colours, maths, footnotes, tasks, callouts', async () => {
+    await loadExtras();
+    const tex = String.raw`\frac{a}{b} + \sqrt{x^2} \text{ and } \overbrace{y}^{n} \cancel{z} \tag{1}`;
+    const classesOf = (html: string) => {
+      const box = document.createElement('div');
+      box.innerHTML = html;
+      return new Set([...box.querySelectorAll('[class]')].flatMap((el) => [...el.classList]));
+    };
+    const drawn = classesOf(render(`$$${tex}$$`).html);
+    for (const name of classesOf(katex.renderToString(tex, { displayMode: true, throwOnError: false }))) expect(drawn.has(name), name).toBe(true);
+
+    const { div } = render('```js\nfunction hello() {\n  return `x${y}`;\n}\n```\n\nA note.[^1]\n\n[^1]: The note.\n\n- [x] Done\n\n> [!tip] Tip\n> Text\n\n[[Nowhere]]');
+    for (const selector of ['code.hljs.language-js', '.hljs-keyword', '.hljs-title.function_', '.footnote-ref', '.footnotes', '.footnote-item', '.footnote-backref', 'li.kb-task.is-done', 'ul.kb-task-list', 'blockquote.kb-callout', '.kb-callout-title', 'a.kb-wikilink.is-missing']) {
+      expect(div.querySelector(selector), selector).not.toBeNull();
+    }
+  });
+
+  it('and whatever is left of note HTML is positioned and painted within the note’s box (prose.css)', () => {
+    const prose = source('../../src/styles/prose.css');
+    const rule = prose.slice(prose.indexOf('.kb-prose {'), prose.indexOf('}', prose.indexOf('.kb-prose {')));
+    for (const declaration of ['position: relative', 'contain: layout', 'isolation: isolate', 'clip-path: inset(']) expect(rule, declaration).toContain(declaration);
+  });
+});
+
+describe('addresses on this site', () => {
+  /** Every address on this site that `div` would load, other than an upload's or a drawing's. */
+  function ownLoads(div: HTMLElement): string[] {
+    const own = (value: string) => {
+      try {
+        const u = new URL(value.trim(), location.href);
+        return u.origin === location.origin && !value.trim().startsWith('#') && !/^\/api\/(files|drawings)\//.test(u.pathname);
+      } catch {
+        return false;
+      }
+    };
+    return [...div.querySelectorAll('*')].flatMap((el) => {
+      const tag = el.tagName.toLowerCase();
+      const values = ['src', 'poster', 'background', 'data-remote-src', ...(['a', 'area'].includes(tag) ? [] : ['href', 'xlink:href'])]
+        .map((name) => el.getAttribute(name))
+        .filter((v): v is string => !!v);
+      values.push(...(el.getAttribute('srcset') ?? '').split(',').map((c) => c.trim().split(/\s+/)[0]).filter(Boolean));
+      for (const name of ['style', 'fill', 'mask', 'filter']) for (const m of (el.getAttribute(name) ?? '').matchAll(/url\(\s*['"]?([^'")]*)/g)) values.push(m[1]);
+      return values.filter(own).map((v) => `${tag}: ${v}`);
+    });
+  }
+
+  it('load nothing but uploads and drawings (Cloudflare’s sign-out address would sign out on every showing), whatever the settings', () => {
+    const src = [
+      '<img src="/cdn-cgi/access/logout">',
+      `<img src="${location.origin}/cdn-cgi/access/logout" alt="absolute">`,
+      '![markdown](/cdn-cgi/access/logout)',
+      '<img src="/api/files/abcdef12/../../../cdn-cgi/access/logout">',
+      '<img srcset="/api/files/abcdef12/a.png 1x, /cdn-cgi/access/logout 2x">',
+      '<video poster="/settings"><source src="/cdn-cgi/access/logout"></video>',
+      '<div style="background:url(/cdn-cgi/access/logout); color: red">bg</div>',
+      '<svg><image href="/cdn-cgi/access/logout"/><rect fill="url(/sprite.svg#p)"/></svg>',
+      // Firefox fetches these as the note is shown.
+      '<svg><text><textPath href="/cdn-cgi/access/logout#a">x</textPath></text><defs><linearGradient id="g" xlink:href="/cdn-cgi/access/logout#b"/><pattern href="/?do=new#c"/></defs></svg>',
+      '<table background="/logout"><tr><td>t</td></tr></table>',
+      '![relative](picture.png)',
+    ].join('\n\n');
+    for (const remoteImages of ['load', 'ask'] as const) {
+      for (const assets of ['load', 'decrypt'] as const) {
+        const { div } = render(src, { remoteImages, assets });
+        expect(ownLoads(div), `${remoteImages}, ${assets}`).toEqual([]);
+      }
+    }
+  });
+
+  it('still show uploads, drawings and data: pictures', () => {
+    const { div } = render('![a](/api/files/abcdef12/a.png) ![d](/api/drawings/abcdef12.svg) ![p](data:image/png;base64,iVBORw0KGgo=)');
+    expect([...div.querySelectorAll('img')].map((img) => img.getAttribute('src'))).toEqual([
+      '/api/files/abcdef12/a.png',
+      '/api/drawings/abcdef12.svg',
+      'data:image/png;base64,iVBORw0KGgo=',
+    ]);
   });
 });
 
@@ -164,12 +297,11 @@ describe('the app’s own markers', () => {
       const { div } = render(forged, { assets });
       expect(div.querySelector('[data-note-id], [data-rendered], [data-line-end], [data-src], [data-action], [data-task-line]')).toBeNull();
       expect(div.querySelector('.kb-mermaid, .kb-drawing, .kb-task-box')).toBeNull();
-      // The forged decrypt address is gone; only the image's real address is used.
-      const pending = [...div.querySelectorAll('[data-kb-asset]')].map((el) => el.getAttribute('data-kb-asset'));
-      expect(pending).toEqual(assets === 'decrypt' ? ['/api/files/abcdef12/p.png'] : []);
+      // Nor a forged decrypt address (an <img> isn't kept at all).
+      expect(div.querySelector('[data-kb-asset]')).toBeNull();
     }
-    // Ordinary classes stay.
-    expect(render(forged).div.querySelector('.kb-other')).not.toBeNull();
+    // Nor any other class.
+    expect(render(forged).div.querySelector('[class]')).toBeNull();
   });
 
   it('can’t fake the click-to-load box for an image from another website', () => {
@@ -197,7 +329,8 @@ describe('the app’s own markers', () => {
   it('keeps every link that opens another window from reaching back into this one', () => {
     const { div } = render('<a href="https://evil.example" target="w">a</a>\n\n<map name="m"><area href="https://evil.example" target="w" shape="rect" coords="0,0,9,9"></map>');
     const openers = [...div.querySelectorAll('[target]')];
-    expect(openers.map((el) => el.tagName)).toEqual(['A', 'AREA']);
+    // An <area> isn't kept at all.
+    expect(openers.map((el) => el.tagName)).toEqual(['A']);
     for (const el of openers) expect(el.getAttribute('rel') ?? '', el.tagName).toMatch(/noopener/);
   });
 });
@@ -227,51 +360,11 @@ describe('images from other websites, with Settings set to ask first', () => {
     ].join('\n\n');
     const { div } = render(src, { remoteImages: 'ask' });
     expect(remote(div)).toEqual([]);
-    // Each image is a box to click, named after its site; links and local files are untouched.
+    // Each image is a box to click, named after its site; links are untouched.
     const boxes = [...div.querySelectorAll<HTMLImageElement>('img.kb-remote')];
-    expect(boxes.map((b) => b.dataset.remoteSrc)).toEqual(['https://evil.example/q.png', 'https://evil.example/in.png', '//evil.example/pr.png']);
-    for (const b of boxes) expect(b.alt).toMatch(/evil\.example: click to load$/);
+    expect(boxes.map((b) => b.dataset.remoteSrc)).toEqual(['https://evil.example/in.png', '//evil.example/pr.png']);
+    for (const b of boxes) expect(b.alt).toMatch(/evil\.example: click to open$/);
     expect(div.querySelector('a[href="https://example.com"]')).not.toBeNull();
-    expect(div.querySelector('img[src="/api/files/abcdef12/local.png"]')).not.toBeNull();
-    expect(div.querySelector<HTMLElement>('div[style]')?.style.color).toBe('red');
-  });
-
-  it('read every address as the browser does: /\\host and \\\\host are other sites, in srcset and CSS alike', () => {
-    const src = [
-      '<img srcset="/\\evil.example/a.png">',
-      '<img srcset="\\\\evil.example/b.png 2x">',
-      '<img srcset="//,evil.example/c.png">',
-      '<picture><source srcset="/api/files/abcdef12/ok.png 1x, /\\evil.example/d.png 2x"><img src="/api/files/abcdef12/ok.png"></picture>',
-      `<div style="background:url('/\\\\evil.example/e.png')">e</div>`,
-      `<div style="background-image:url('\\2f\\2f evil.example/f.png')">f</div>`,
-      '<div style="cursor:url(https://evil.example/g.cur), auto">g</div>',
-      // In CSS a lone \ starts an escape (\e is U+000E), so /\host is written /\\host there.
-      '<svg><rect fill="url(https://evil.example/p.svg#g)" mask="url(//evil.example/m.svg#m)" filter="url(/\\\\evil.example/f.svg#f)" stroke="red"/></svg>',
-    ].join('\n\n');
-    const { div } = render(src, { remoteImages: 'ask' });
-    const isRemote = (v: string) => {
-      try {
-        const u = new URL(v, location.href);
-        return u.origin !== location.origin;
-      } catch {
-        return false;
-      }
-    };
-    for (const el of div.querySelectorAll('[srcset]')) {
-      for (const token of el.getAttribute('srcset')!.split(/[\s,]+/)) expect(isRemote(token), el.outerHTML).toBe(false);
-    }
-    expect(div.querySelector('source[srcset="/api/files/abcdef12/ok.png 1x, /\\evil.example/d.png 2x"]')).toBeNull();
-    expect(div.querySelector('img[src="/api/files/abcdef12/ok.png"]')).not.toBeNull();
-    for (const el of div.querySelectorAll<HTMLElement>('[style]')) expect(el.getAttribute('style'), el.outerHTML).not.toMatch(/url\(|evil/i);
-    const rect = div.querySelector('rect')!;
-    for (const name of ['fill', 'mask', 'filter']) expect(rect.getAttribute(name), name).toBeNull();
-    expect(rect.getAttribute('stroke')).toBe('red');
-  });
-
-  it('keep local backgrounds and in-page SVG paints', () => {
-    const { div } = render('<div style="background:url(data:image/png;base64,iVBORw0KGgo=)">a</div>\n\n<svg><rect fill="url(#grad)"/></svg>', { remoteImages: 'ask' });
-    expect(div.querySelector<HTMLElement>('div[style]')?.style.background).toMatch(/data:image\/png/);
-    expect(div.querySelector('rect')?.getAttribute('fill')).toBe('url(#grad)');
   });
 
   it('still show images from this site and inline data', () => {
@@ -338,6 +431,13 @@ describe('cost on hostile input', () => {
     ['highlight openers inside a highlight', `==x ${'==a '.repeat(30_000)}y==`, 600],
     ['80 KB of wiki-link openers before one closer', `${'[['.repeat(40_000)}]]`, 300],
     ['wiki-link openers each with text, never closed', '[[a b '.repeat(20_000), 300],
+    // Each repeat of a heading tried every number from 1 for its id.
+    ['10,000 headings all alike', '# a\n'.repeat(10_000), 600],
+    ['a long run of spaces inside url( in a style', `<span style="background:url(${' '.repeat(40_000)}&quot;a&quot; b)">x</span>`, 300],
+    // HTML written in a note is read tag by tag (markdown.ts, noteHtml): none of these may be read again from every "<".
+    ['80 KB of tags never closed, in an HTML block', `<div>\n${'<a b c="d" e '.repeat(7_000)}`, 300],
+    ['quotes never closed, in an HTML block', `<div>\n${'<a b=\'x <a b="y '.repeat(5_000)}`, 300],
+    ['comments and scripts never closed, in an HTML block', `<div>\n${'<!-- <script <style '.repeat(5_000)}`, 300],
   ];
   for (const [name, md, limit] of large) {
     it(`stays quick on ${name}`, { retry: 2 }, () => {

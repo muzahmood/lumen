@@ -5,7 +5,8 @@
  * notes from templates (src/lib/journal.ts) with the app's store and API stubbed.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_JOURNAL, fillTemplate, isoDate, parseIsoDate } from '../../src/lib/templateText';
+import { DEFAULT_JOURNAL, fillTemplate, parseIsoDate } from '../../src/lib/templateText';
+import { todayIso } from '../../src/lib/utils';
 
 type Meta = { id: string; title: string; folder_id: string | null; tags: string[]; pinned: boolean; updated_at: number; deleted_at: number | null };
 type Folder = { id: string; name: string; parent_id: string | null };
@@ -136,7 +137,7 @@ describe('filling in placeholders', () => {
     it('reads a date as that local day even where its midnight is skipped (Chile)', () => {
       process.env.TZ = 'America/Santiago';
       const d = parseIsoDate('2026-09-06', at(2026, 1, 1, 0, 30))!;
-      expect(isoDate(d)).toBe('2026-09-06');
+      expect(todayIso(d)).toBe('2026-09-06');
       expect(fillTemplate('{{date}} {{weekday}}', { date: d })).toBe(`2026-09-06 ${weekday(new Date(2026, 8, 6, 12))}`);
     });
   });
@@ -151,13 +152,13 @@ describe('reading dates', () => {
 
   it('ignores spaces around a date and uses noon unless told the time', () => {
     const d = parseIsoDate(' 2026-11-17 ')!;
-    expect([isoDate(d), d.getHours(), d.getMinutes()]).toEqual(['2026-11-17', 12, 0]);
+    expect([todayIso(d), d.getHours(), d.getMinutes()]).toEqual(['2026-11-17', 12, 0]);
     expect(parseIsoDate('2026-11-17', at(2000, 1, 1, 23, 45))!.getHours()).toBe(23);
   });
 
   it('writes local dates with padded months and days', () => {
-    expect(isoDate(at(2026, 1, 5, 0, 0))).toBe('2026-01-05');
-    expect(isoDate(at(2026, 12, 31, 23, 59))).toBe('2026-12-31');
+    expect(todayIso(at(2026, 1, 5, 0, 0))).toBe('2026-01-05');
+    expect(todayIso(at(2026, 12, 31, 23, 59))).toBe('2026-12-31');
   });
 });
 
@@ -230,7 +231,7 @@ describe('a new note from a template', () => {
     library(folders, [note('tpl', 'Meeting {{date}} ', 't', ['work', 'Template', 'meeting'])], { tpl: '# {{title}}\n\n{{weekday}} at {{time}}' }, { kind: 'folder', id: 'p' });
     await journal.newFromTemplate('tpl');
     expect(h.createNote).toHaveBeenCalledWith(
-      { title: 'Meeting 2026-11-17', content: `# Meeting 2026-11-17\n\n${weekday(at(2026, 11, 17))} at 09:05`, folder_id: 'p', tags: ['work', 'meeting'], pinned: false },
+      { title: 'Meeting 2026-11-17', content: `# Meeting 2026-11-17\n\n${weekday(at(2026, 11, 17))} at 09:05`, folder_id: undefined, tags: ['work', 'meeting'], pinned: false },
       { mode: 'edit' },
     );
   });
@@ -241,10 +242,10 @@ describe('a new note from a template', () => {
     expect(h.createNote.mock.calls[0][0]).toMatchObject({ folder_id: null });
   });
 
-  it('goes to the top level when no folder is being viewed', async () => {
-    library(folders, [note('tpl', 'T', 't')], { tpl: 'x' }, { kind: 'tag', id: 'work' });
+  it('otherwise goes where any new note would: createNote decides (on a phone, not the last folder viewed from Home)', async () => {
+    library(folders, [note('tpl', 'T', 't')], { tpl: 'x' }, { kind: 'folder', id: 'p' });
     await journal.newFromTemplate('tpl');
-    expect(h.createNote.mock.calls[0][0]).toMatchObject({ folder_id: null });
+    expect(h.createNote.mock.calls[0][0].folder_id).toBeUndefined();
   });
 
   it('reads the template from the server when this device doesn’t have its text', async () => {

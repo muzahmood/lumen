@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { fillTemplate, isoDate, parseIsoDate } from '../../src/lib/templateText';
+import { fillTemplate, parseIsoDate } from '../../src/lib/templateText';
+import { todayIso } from '../../src/lib/utils';
 
 const when = new Date(2026, 10, 17, 9, 5);
 
@@ -23,7 +24,7 @@ describe('fillTemplate', () => {
 
 describe('dates', () => {
   it('reads and writes YYYY-MM-DD as local dates', () => {
-    expect(isoDate(when)).toBe('2026-11-17');
+    expect(todayIso(when)).toBe('2026-11-17');
     expect(parseIsoDate('2026-11-17', when)?.getHours()).toBe(9);
     expect(parseIsoDate('2026-02-30')).toBeNull();
     expect(parseIsoDate('Meeting')).toBeNull();

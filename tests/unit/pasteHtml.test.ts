@@ -23,6 +23,17 @@ describe('pasting awkward HTML', () => {
     expect(md).toContain('deep');
   });
 
+  it('leaves out comments wherever they are, one before a <pre>’s code too, and one left open at the end', () => {
+    const html =
+      '<!--StartFragment--><p>A<!-- note --> b</p><table><tr><!-- row --><td>x<!--c--></td><td>y</td></tr><!-- --><tr><td>1</td><td>2</td></tr></table>' +
+      '<ul><li>one</li><!-- gap --><li>two</li></ul><pre><!-- lead --><code class="language-js">let a<!-- in code --> = 1</code></pre><p>end</p><!-- open <p>gone</p>';
+    const md = 'A b\n\n| x | y |\n| --- | --- |\n| 1 | 2 |\n\n- one\n- two\n\n```js\nlet a = 1\n```\n\nend';
+    expect(htmlToMarkdown(html)).toBe(md);
+    expect(markdownForPaste(clipboard({ 'text/html': html, 'text/plain': 'A b' }))).toBe(md);
+    // "<!--" inside an attribute isn't a comment, and nothing after it goes missing.
+    expect(markdownForPaste(clipboard({ 'text/html': '<p title="a<!--b">x</p><p>y--></p><p><b>z</b></p>', 'text/plain': '' }))).toBe('x\n\ny-->\n\n**z**');
+  });
+
   it('ignores comments without slowing down on unclosed ones', { retry: 2 }, () => {
     const html = `<p>Hi</p>${'<!--'.repeat(50_000)}`;
     const start = performance.now();
@@ -32,12 +43,8 @@ describe('pasting awkward HTML', () => {
 });
 
 describe('htmlToMarkdown', () => {
-  it('reads Google Docs formatting from its inline styles', () => {
-    const html =
-      '<meta charset="utf-8"><b style="font-weight:normal;" id="docs-internal-guid-1a2b"><h1 dir="ltr"><span style="font-size:20pt;font-weight:400">Plan</span></h1>' +
-      '<p dir="ltr"><span style="font-weight:700">Bold</span><span> and </span><span style="font-style:italic">italic</span><span> and </span><span style="text-decoration:line-through">gone</span></p>' +
-      '<ul><li dir="ltr"><p dir="ltr"><span>One</span></p></li><li dir="ltr"><p dir="ltr"><span>Two</span></p></li></ul></b>';
-    expect(htmlToMarkdown(html)).toBe('# Plan\n\n**Bold** and *italic* and ~~gone~~\n\n- One\n- Two');
+  it('drops the bold Google Docs wraps a whole paste in, which would show as stray **', () => {
+    expect(htmlToMarkdown('<b style="font-weight:normal;" id="docs-internal-guid-1a2b"><p>Hello world</p></b>')).toBe('Hello world');
   });
 
   it('writes lists the way Lumen does, nested and numbered', () => {
@@ -55,28 +62,11 @@ describe('htmlToMarkdown', () => {
     expect(htmlToMarkdown('<div class="highlight-python"><pre>print("hi")</pre></div>')).toBe('```python\nprint("hi")\n```');
   });
 
-  it('brings Lumen’s own reading view back to its Markdown', () => {
-    const html =
-      '<ul><li class="kb-task"><input type="checkbox" class="kb-task-box" checked> Done</li><li class="kb-task"><input type="checkbox" class="kb-task-box"> Open</li></ul>' +
-      '<p>See <a class="kb-wikilink" href="/note/abc123def">Roadmap</a></p>' +
-      '<blockquote class="kb-callout" data-callout="tip"><div class="kb-callout-title"><span>Heads up</span></div><p>Body text</p></blockquote>' +
-      '<div class="kb-code"><div class="kb-code-bar"><span>js</span><button>Copy</button></div><pre><code class="hljs language-js">x()</code></pre></div>' +
-      '<p>Euler: <span class="katex"><span class="katex-mathml"><math><semantics><mrow></mrow><annotation encoding="application/x-tex">e^{i\\pi}</annotation></semantics></math></span><span class="katex-html">e</span></span></p>';
-    expect(htmlToMarkdown(html)).toBe(
-      '- [x] Done\n- [ ] Open\n\nSee [[Roadmap]]\n\n> [!tip] Heads up\n> Body text\n\n```js\nx()\n```\n\nEuler: $e^{i\\pi}$',
-    );
-  });
-
   it('drops links and images that only work on the page they came from', () => {
     const html =
       '<p><a href="/relative/page">Relative</a> <a href="javascript:alert(1)">Bad</a> <a href="https://example.com/x">Good</a></p>' +
       '<p><img src="data:image/png;base64,AAAA" alt="inline"><img src="https://example.com/a.png" alt="remote"></p>';
     expect(htmlToMarkdown(html)).toBe('Relative Bad [Good](https://example.com/x)\n\n![remote](https://example.com/a.png)');
-  });
-
-  it('turns absolute links to this site back into Lumen paths', () => {
-    const html = `<p><a href="${location.origin}/note/abc123def">Note</a> <img src="${location.origin}/api/files/f1234567/pic.png" alt="pic"></p>`;
-    expect(htmlToMarkdown(html)).toBe('[Note](/note/abc123def) ![pic](/api/files/f1234567/pic.png)');
   });
 
   it('escapes Markdown characters but leaves words with underscores alone', () => {

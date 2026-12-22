@@ -24,6 +24,7 @@ beforeAll(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   // Missing from jsdom.
   (globalThis as { CSS?: { escape(s: string): string } }).CSS ??= { escape: (s: string) => s.replace(/[^\w-]/g, (c) => `\\${c}`) };
+  URL.createObjectURL ??= () => 'blob:http://localhost/diagram';
   Element.prototype.scrollIntoView = function (this: Element) {
     scrolled.push(this);
   };
@@ -54,7 +55,6 @@ async function show(source: string, props: Record<string, unknown> = {}) {
         ref,
         source,
         onToggleTask: (line: number) => calls.push(['toggle', line]),
-        onEditMermaid: (start: number, end: number, code: string) => calls.push(['mermaid', start, end, code]),
         onEditDrawing: (id: string) => calls.push(['drawing', id]),
         ...props,
       }),
@@ -86,22 +86,16 @@ describe('reading view', () => {
     expect(p.calls).toEqual([]);
   });
 
-  it('ignores tick boxes and buttons written in the note’s own HTML', async () => {
+  it('shows no tick boxes or buttons written in the note’s own HTML', async () => {
     const p = await show('<input type="checkbox" class="kb-task-box" data-task-line="0">\n\n<button data-action="edit-mermaid">x</button>');
-    await p.click(p.root.querySelector('input'));
-    await p.click(p.root.querySelector('button'));
-    expect(p.calls).toEqual([]);
+    expect(p.root.querySelector('input, button')).toBeNull();
   });
 
-  it('edits a diagram by the lines of its fence, and a drawing by its id', async () => {
+  it('draws a diagram, and edits a drawing by its id', async () => {
     const p = await show('Intro\n\n```mermaid\ngraph TD\n  A --> B\n```\n\n![d](/api/drawings/draw_123.svg)');
-    expect(p.root.querySelector('.kb-mermaid svg')).not.toBeNull();
-    await p.click(p.root.querySelector('.kb-mermaid button[data-action="edit-mermaid"]'));
+    expect(p.root.querySelector('.kb-mermaid img')).not.toBeNull();
     await p.click(p.root.querySelector('button[data-action="edit-drawing"]'));
-    expect(p.calls).toEqual([
-      ['mermaid', 2, 6, 'graph TD\n  A --> B\n'],
-      ['drawing', 'draw_123'],
-    ]);
+    expect(p.calls).toEqual([['drawing', 'draw_123']]);
   });
 
   it('scrolls to a footnote and to a heading linked in the same note', async () => {
@@ -131,15 +125,18 @@ describe('reading view', () => {
     useApp.setState({ notes: {} });
   });
 
-  it('loads an image held back by Settings when it is clicked, and remembers it', async () => {
+  it('opens an image held back by Settings in a tab of its own when it is clicked', async () => {
     useSettings.setState({ remoteImages: 'ask' });
     const p = await show('![chart](https://img.example/clicked.png)');
     const held = p.root.querySelector<HTMLImageElement>('img.kb-remote')!;
     expect(held.getAttribute('src')).toBeNull();
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
     await p.click(held);
-    expect(held.getAttribute('src')).toBe('https://img.example/clicked.png');
-    expect(held.classList.contains('kb-remote')).toBe(false);
-    const again = await show('![chart](https://img.example/clicked.png)');
-    expect(again.root.querySelector('img')!.getAttribute('src')).toBe('https://img.example/clicked.png');
+    expect(open).toHaveBeenCalledWith('https://img.example/clicked.png', '_blank', 'noopener,noreferrer');
+    // Not in the note, where it would tell that site the note was opened.
+    expect(held.getAttribute('src')).toBeNull();
+    expect(held.classList.contains('kb-remote')).toBe(true);
+    open.mockRestore();
+    document.head.querySelector('meta[data-kb-image-rule]')?.remove();
   });
 });

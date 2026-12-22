@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 /**
  * The note view (src/components/NoteView.tsx) with the app's real store, autosave and API client,
- * against a stand-in server: loading, the title, folder path and chips, Edit / Split / Read, word
+ * against a stand-in server: loading, the title, folder path and chips, Edit / Read, word
  * counts, saving (Ctrl/⌘ S and the save indicator), a conflict with another device and its four ways
- * out, a note in the trash, the ⋯ menu, links and mentions, the outline, and the clean-up of a new note
+ * out, a note in the trash, the ⋯ menu, links, and the clean-up of a new note
  * left empty. What's checked is what README's "What's in it" promises.
  */
 import {
@@ -22,7 +22,6 @@ import {
   press,
   queryByName,
   resetMedia,
-  setMedia,
   settle,
   text,
   typeInto,
@@ -30,23 +29,27 @@ import {
   useServer,
   type FakeServer,
   type ServerNote,
+  sealedNote,
   settleUntil,
 } from './ui-note-helpers';
 import { act } from 'react';
 import { EditorSelection } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
+import { undo } from '@codemirror/commands';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('mermaid', () => ({ default: { initialize: () => {}, render: async (id: string) => ({ svg: `<svg id="${id}"></svg>` }) } }));
+const exported = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock('../../src/lib/exportNote', () => ({ exportNote: exported }));
 
 import { NoteView } from '../../src/components/NoteView';
 import { DialogHost, Toasts } from '../../src/components/ui';
-import { setCodec, setKeyGen } from '../../src/lib/api';
+import { api, setCodec } from '../../src/lib/api';
 import { decryptText, encryptText, newMasterKey } from '../../src/lib/crypto';
 import { createCodec } from '../../src/lib/e2ee';
-import { forget, statusOf } from '../../src/lib/saver';
+import { flushAll, forget, statusOf } from '../../src/lib/saver';
 import { useSettings } from '../../src/lib/settings';
-import { noteCache, upsertMeta, useApp } from '../../src/lib/store';
+import { createNote, leftIn, noteCache, openNote as goToNote, upsertMeta, useApp } from '../../src/lib/store';
 import type { Folder } from '../../src/lib/types';
 
 const NOW = 1_763_400_000_000;
@@ -61,8 +64,8 @@ const nextId = (prefix = 'note') => {
   return id;
 };
 
-/** A note on the server, in the note list, open in a NoteView (with the dialogs and toasts beside it). */
-async function openNote(init: Partial<ServerNote> = {}, opts: { cached?: boolean; others?: Array<Partial<ServerNote> & { id: string }> } = {}) {
+/** A note on the server, in the note list, open in a NoteView (with the dialogs and toasts beside it); `read`: as if left in Read. */
+async function openNote(init: Partial<ServerNote> = {}, opts: { cached?: boolean; read?: boolean; others?: Array<Partial<ServerNote> & { id: string }> } = {}) {
   const id = init.id ?? nextId();
   if (!used.includes(id)) used.push(id);
   const row = server.add({ title: 'Plans', content: 'Some words here', version: 2, created_at: NOW - 60 * MINUTE, updated_at: NOW - 5 * MINUTE, ...init, id });
@@ -72,6 +75,7 @@ async function openNote(init: Partial<ServerNote> = {}, opts: { cached?: boolean
   }
   upsertMeta(metaOf(row));
   if (opts.cached) noteCache.set(id, { ...row });
+  if (opts.read) leftIn.set(id, 'read');
   useApp.setState({ noteId: id });
   const view = await mount(
     <>
@@ -99,7 +103,6 @@ const mode = () => document.querySelector('[role="radiogroup"][aria-label="View"
 const meta = () => pane().querySelector('.props-meta')?.textContent ?? '';
 const toastMessages = () => useApp.getState().toasts.map((t) => t.message);
 const patches = (id?: string) => server.requests('PATCH', id ? `/api/notes/${id}` : undefined).map((r) => r.body!);
-const banner = () => pane().querySelector<HTMLElement>('.alert-danger');
 const saveState = () => pane().querySelector<HTMLElement>('.save-state')!;
 
 async function openMenu(label: string) {
@@ -132,23 +135,16 @@ beforeEach(() => {
     toasts: [],
     dialog: null,
     historyFor: null,
-    exportFor: null,
-    focusMode: false,
     drawing: null,
-    mermaid: null,
     anchor: null,
     lightbox: null,
     filter: { kind: 'all' },
-    me: { email: 'owner@example.com', verified: true, via: 'access', accessConfigured: true, storage: 'kv', maxUploadBytes: 25 * 1024 * 1024 },
+    me: { email: 'owner@example.com', verified: true, via: 'access', storage: 'kv', maxUploadBytes: 25 * 1024 * 1024 },
   });
   useSettings.setState({
-    defaultMode: 'edit',
     livePreview: true,
-    showOutline: true,
     sidebarCollapsed: false,
     spellcheck: false,
-    editorImages: true,
-    lineBreaks: true,
   });
 });
 
@@ -200,6 +196,63 @@ describe('opening a note', () => {
     expect(id).toBeTruthy();
   });
 
+  it('opens at once on the copy kept from an earlier visit, then takes the server’s newer version', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    server.intercept = async (req) => {
+      if (req.method === 'GET' && /^\/api\/notes\/[^/]+$/.test(req.path)) await gate;
+      return undefined;
+    };
+    const id = nextId();
+    // The service worker's copy from when the note was last read: the version the list shows.
+    vi.stubGlobal('caches', {
+      match: async (url: string) =>
+        new URL(url).pathname === `/api/notes/${id}`
+          ? new Response(JSON.stringify(await sealedNote(id, { title: 'Plans', content: 'Kept words', version: 2 })), { headers: { 'content-type': 'application/json' } })
+          : undefined,
+    });
+    await openNote({ id, title: 'Plans', content: 'Kept words', version: 2 });
+    expect(editorText()).toBe('Kept words');
+    expect(pane().querySelector('.skeleton')).toBeNull();
+    // Saved on another device meanwhile: the server's answer, when it comes, is newer and replaces it.
+    server.savedElsewhere(id, { content: 'Newer words' });
+    release();
+    await settle();
+    expect(editorText()).toBe('Newer words');
+    expect(server.requests('GET', `/api/notes/${id}`)).toHaveLength(1);
+  });
+
+  it('keeps an older copy from an earlier visit out of sight, waiting for the server instead', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    server.intercept = async (req) => {
+      if (req.method === 'GET' && /^\/api\/notes\/[^/]+$/.test(req.path)) await gate;
+      return undefined;
+    };
+    const id = nextId();
+    vi.stubGlobal('caches', {
+      match: async () => new Response(JSON.stringify({ id, title: 'Plans', content: 'Two versions ago', version: 1 }), { headers: { 'content-type': 'application/json' } }),
+    });
+    await openNote({ id, title: 'Plans', content: 'Current words', version: 3 });
+    expect(pane().querySelector('.skeleton')).not.toBeNull();
+    release();
+    await settle();
+    expect(editorText()).toBe('Current words');
+  });
+
+  it('says a note isn’t here when it isn’t, with a way on rather than trying again', async () => {
+    server.intercept = async (req) =>
+      req.method === 'GET' && /^\/api\/notes\/[^/]+$/.test(req.path)
+        ? new Response(JSON.stringify({ error: 'not_found', message: 'Note not found.' }), { status: 404, headers: { 'content-type': 'application/json' } })
+        : undefined;
+    await openNote({ content: 'gone' });
+    expect(pane().querySelector('.note-message')?.textContent).toContain('This note isn’t here.');
+    expect(allByName('Reload', 'button')).toHaveLength(0);
+    await click(byName('Search', '.note-message button'));
+    expect(useApp.getState().paletteOpen).toBe(true);
+    useApp.setState({ paletteOpen: false });
+  });
+
   it('says why a note can’t be opened, with a way to reload', async () => {
     server.offline = true;
     await openNote({ content: 'unreachable' });
@@ -208,12 +261,8 @@ describe('opening a note', () => {
     expect(document.querySelector('textarea')).toBeNull();
   });
 
-  it('opens a note with text in the mode chosen in Settings, and an empty one in Edit', async () => {
-    useSettings.setState({ defaultMode: 'read' });
+  it('opens a note in Edit', async () => {
     await openNote({ content: 'Has text' });
-    expect(mode()).toBe('read');
-    await unmountAll();
-    await openNote({ content: '   ' });
     expect(mode()).toBe('edit');
   });
 
@@ -237,14 +286,23 @@ describe('opening a note', () => {
 });
 
 describe('the title', () => {
-  it('is a labelled box whose changes show in the note list at once and are saved after a pause', async () => {
+  it('is a labelled box whose changes show in the note list after a moment’s pause, and are saved after a pause', async () => {
     const { id } = await openNote({ title: 'Plans' });
     await typeInto(titleBox(), 'Better plans');
+    // Not with every keystroke (each redraws the whole list): after a pause in typing.
+    await advance(300);
     expect(useApp.getState().notes[id].title).toBe('Better plans');
     expect(patches()).toEqual([]);
-    await advance(1000);
+    await advance(700);
     expect(patches(id)).toEqual([expect.objectContaining({ title: 'Better plans', baseVersion: 2 })]);
     expect(server.notes.get(id)!.title).toBe('Better plans');
+  });
+
+  it('shows in the note list at once when the title is left', async () => {
+    const { id } = await openNote({ title: 'Plans' });
+    await typeInto(titleBox(), 'Left at once');
+    await act(async () => titleBox().blur());
+    expect(useApp.getState().notes[id].title).toBe('Left at once');
   });
 
   it('keeps a title on one line', async () => {
@@ -256,8 +314,7 @@ describe('the title', () => {
   });
 
   it('moves to the text on Enter, switching to editing from reading', async () => {
-    useSettings.setState({ defaultMode: 'read' });
-    await openNote({ content: 'Body' });
+    await openNote({ content: 'Body' }, { read: true });
     expect(mode()).toBe('read');
     await press('Enter', {}, titleBox());
     await advance(20);
@@ -336,6 +393,13 @@ describe('tags', () => {
     expect(server.notes.get(id)!.tags).toEqual(['work', 'ideas']);
   });
 
+  it('open their list from the note', async () => {
+    const { id } = await openNote({ tags: ['work'] });
+    await click(byName('work: show notes with this tag', 'button'));
+    expect(useApp.getState()).toMatchObject({ noteId: id, filter: { kind: 'tag', tag: 'work' } });
+    useApp.setState({ filter: { kind: 'all' } });
+  });
+
   it('can’t be changed when this device couldn’t decrypt them', async () => {
     const id = nextId();
     server.add({ id, title: 'Sealed', content: 'x', version: 2 });
@@ -351,23 +415,18 @@ describe('tags', () => {
   });
 });
 
-describe('Edit, Split and Read', () => {
-  it('switches with the View buttons, offering Split only on a wide screen', async () => {
+describe('Edit and Read', () => {
+  it('switches with the View buttons', async () => {
     await openNote({ content: '# One\n\nText' });
     const group = byName('View', '[role="radiogroup"]');
-    expect(allByName(/./, '[role="radio"]', group).map((b) => b.getAttribute('data-value'))).toEqual(['edit', 'split', 'read']);
+    expect(allByName(/./, '[role="radio"]', group).map((b) => b.getAttribute('data-value'))).toEqual(['edit', 'read']);
     await click(byName('Read', '[role="radio"]', group));
     expect(mode()).toBe('read');
     expect(pane().querySelector('.kb-prose, .preview')).not.toBeNull();
     expect(editorView()).toBeNull();
-    await click(byName('Split', '[role="radio"]', group));
-    expect(mode()).toBe('split');
-    expect(editorView()).not.toBeNull();
-    await setMedia('(min-width: 1100px)', false);
-    await setMedia('(min-width: 1360px)', false);
-    expect(queryByName('Split', '[role="radio"]')).toBeNull();
-    // Split on a narrow screen is editing.
+    await click(byName('Edit', '[role="radio"]', group));
     expect(mode()).toBe('edit');
+    expect(editorView()).not.toBeNull();
   });
 
   it('switches between reading and editing with Ctrl/⌘ E, wherever the focus is', async () => {
@@ -376,18 +435,48 @@ describe('Edit, Split and Read', () => {
     const ctrl = await press('e', { ctrl: true }, document.body);
     expect(ctrl.defaultPrevented).toBe(true);
     expect(mode()).toBe('read');
-    await press('e', { meta: true }, titleBox());
+    await press('e', { ctrl: true }, titleBox());
     expect(mode()).toBe('edit');
     await press('E', { ctrl: true }, editorView()!.contentDOM);
     expect(mode()).toBe('read');
   });
 
-  it('leaves Ctrl/⌘ E alone while the drawing or diagram editor is open, and Ctrl/⌘ Shift E always', async () => {
+  it('keeps the undo history and the cursor through Read and back', async () => {
     await openNote({ content: 'Text' });
-    useApp.setState({ mermaid: { code: '', isNew: true, resolve: () => undefined } });
+    await typeInEditor(' more');
+    await act(async () => editorView()!.dispatch({ selection: { anchor: 2 } }));
+    await press('e', { ctrl: true }, document.body);
+    expect(mode()).toBe('read');
     await press('e', { ctrl: true }, document.body);
     expect(mode()).toBe('edit');
-    useApp.setState({ mermaid: null, drawing: { drawingId: null, noteId: null, resolve: () => undefined } });
+    expect(editorView()!.state.selection.main.head).toBe(2);
+    await act(async () => void undo(editorView()!));
+    expect(editorText()).toBe('Text');
+  });
+
+  it('leaves AltGr E to type (€ on many keyboards), and finds E by its place on non-Latin layouts', async () => {
+    await openNote({ content: 'Text' });
+    // Windows reports AltGr as Ctrl Alt.
+    const altGr = await press('€', { ctrl: true, alt: true }, editorView()!.contentDOM);
+    expect(altGr.defaultPrevented).toBe(false);
+    expect(mode()).toBe('edit');
+    // A Greek layout: the E key types ε.
+    const greek = new KeyboardEvent('keydown', { key: 'ε', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => void document.body.dispatchEvent(greek));
+    expect(greek.defaultPrevented).toBe(true);
+    expect(mode()).toBe('read');
+  });
+
+  it('never lets Ctrl/⌘ S fall through to the browser’s “Save page”, even with something open over the note', async () => {
+    await openNote({ content: 'Text' });
+    useApp.setState({ drawing: { drawingId: null, noteId: null, resolve: () => undefined } });
+    expect((await press('s', { ctrl: true }, document.body)).defaultPrevented).toBe(true);
+    useApp.setState({ drawing: null });
+  });
+
+  it('leaves Ctrl/⌘ E alone while the drawing editor is open, and Ctrl/⌘ Shift E always', async () => {
+    await openNote({ content: 'Text' });
+    useApp.setState({ drawing: { drawingId: null, noteId: null, resolve: () => undefined } });
     await press('e', { ctrl: true }, document.body);
     expect(mode()).toBe('edit');
     useApp.setState({ drawing: null });
@@ -395,7 +484,15 @@ describe('Edit, Split and Read', () => {
     expect(mode()).toBe('edit');
   });
 
-  it('on a phone, offers one Edit or Read button and no Split', async () => {
+  it('leaves Ctrl/⌘ E to the switcher (Ctrl/⌘ K) while it’s open over the note', async () => {
+    await openNote({ content: 'Text' });
+    useApp.setState({ paletteOpen: true });
+    await press('e', { ctrl: true }, document.body);
+    expect(mode()).toBe('edit');
+    useApp.setState({ paletteOpen: false });
+  });
+
+  it('on a phone, offers one Edit or Read button', async () => {
     await phone();
     await openNote({ content: 'Text' });
     expect(queryByName('View', '[role="radiogroup"]')).toBeNull();
@@ -407,8 +504,7 @@ describe('Edit, Split and Read', () => {
   });
 
   it('ticks a task from reading view, and saves it', async () => {
-    useSettings.setState({ defaultMode: 'read' });
-    const { id } = await openNote({ content: '- [ ] call Sam\n- [ ] buy milk' });
+    const { id } = await openNote({ content: '- [ ] call Sam\n- [ ] buy milk' }, { read: true });
     const boxes = pane().querySelectorAll<HTMLInputElement>('input.kb-task-box');
     await click(boxes[1]);
     await advance(1000);
@@ -416,15 +512,13 @@ describe('Edit, Split and Read', () => {
   });
 
   it('ticks a repeating task from reading view: dated, and back above it for its next day', async () => {
-    useSettings.setState({ defaultMode: 'read' });
-    const { id } = await openNote({ content: '- [ ] stretch 🔁 every day 📅 2025-11-17' });
+    const { id } = await openNote({ content: '- [ ] stretch 🔁 every day 📅 2025-11-17' }, { read: true });
     await click(pane().querySelector<HTMLInputElement>('input.kb-task-box')!);
     await advance(1000);
     expect(server.notes.get(id)!.content).toBe('- [ ] stretch 🔁 every day 📅 2025-11-18\n- [x] stretch 🔁 every day 📅 2025-11-17 ✅ 2025-11-17');
   });
 
   it('offers to start writing in an empty note shown for reading', async () => {
-    useSettings.setState({ defaultMode: 'read' });
     await openNote({ content: '' });
     await click(byName('Read', '[role="radio"]'));
     const start = byName('This note is empty. Click to start writing.');
@@ -464,8 +558,18 @@ describe('saving', () => {
     await advance(1000);
     expect(server.notes.get(id)!.content).toBe('Start more');
     expect(saveState().className).toContain('is-saved');
-    expect(saveState().getAttribute('role')).toBe('status');
     expect(saveState().textContent).toContain('All changes saved');
+    // Not read out on every save, which would talk over the writing: only when something's wrong.
+    expect(saveState().querySelector('[role="status"]')!.textContent).toBe('');
+  });
+
+  it('reads out a save that needs attention, such as being offline', async () => {
+    const { id } = await openNote({ content: 'Start' });
+    server.offline = true;
+    await typeInEditor(' more');
+    await advance(10_000);
+    expect(statusOf(id)).toBe('offline');
+    expect(saveState().querySelector('[role="status"]')!.textContent).toContain('Saved on this device');
   });
 
   it('saves at once on Ctrl/⌘ S and says so', async () => {
@@ -527,94 +631,28 @@ describe('a conflict with another device', () => {
           : undefined;
     }
     await advance(1000);
+    await advance(100);
     return note;
   }
 
-  it('stops saving and shows a banner, read out as an alert, with four ways out', async () => {
+  it('asks nothing: the later edit, made here, stays and is saved over theirs, which goes into the note’s history', async () => {
     const { id } = await conflicted();
-    expect(statusOf(id)).toBe('conflict');
-    expect(banner()?.getAttribute('role')).toBe('alert');
-    expect(text(banner()!)).toContain('Changed on another device 2 minutes ago. Choose which version to keep.');
-    expect(allByName(/./, 'button', banner()!).map((b) => b.textContent)).toEqual(['Compare', 'Keep mine', 'Keep both', 'Use theirs']);
-    expect(saveState().textContent).toContain('Conflict');
-    // Nothing more is sent while it waits for a choice.
-    await typeInEditor(' more');
-    await advance(5000);
-    expect(server.notes.get(id)!.content).toBe('their text');
-    expect(editorText()).toBe('base text mine more');
-  });
-
-  it('compares the two versions side by side in a dialog', async () => {
-    await conflicted();
-    await click(byName('Compare', 'button', banner()!));
-    const d = dialog()!;
-    expect(d.getAttribute('aria-label')).toBe('Compare the two versions');
-    expect(text(d)).toContain('Theirs (saved on the other device)');
-    expect(text(d)).toContain('Mine (on this device)');
-    expect(Array.from(d.querySelectorAll('.diff-line.is-del .diff-text')).map((l) => l.textContent)).toEqual(['their text']);
-    expect(Array.from(d.querySelectorAll('.diff-line.is-add .diff-text')).map((l) => l.textContent)).toEqual(['base text mine']);
-    await press('Escape', {}, document.body);
-    expect(dialog()).toBeNull();
-    expect(banner()).not.toBeNull();
-  });
-
-  it('Keep mine saves this device’s text over theirs, which stays in the note’s history', async () => {
-    const { id } = await conflicted();
-    await click(byName('Keep mine', 'button', banner()!));
-    await settle();
+    expect(pane().querySelector('[role="alert"]')).toBeNull();
+    expect(statusOf(id)).toBe('saved');
+    expect(editorText()).toBe('base text mine');
     expect(patches(id).at(-1)).toMatchObject({ content: 'base text mine', force: true });
     expect(server.notes.get(id)!.content).toBe('base text mine');
     expect(server.versions.some((v) => v.note_id === id && v.content === 'their text')).toBe(true);
-    expect(banner()).toBeNull();
+    expect(toastMessages()).toEqual(['“Plans” had another version saved meanwhile. Your edits here are kept, and the other version is in its version history.']);
+    expect(useApp.getState().toasts.at(-1)!.action?.label).toBe('Version history');
+  });
+
+  it('when the other version can’t be read here, saves this device’s over it the same way', async () => {
+    const { id } = await conflicted({ unreadable: true });
     expect(statusOf(id)).toBe('saved');
-  });
-
-  it('Use theirs shows their text, keeping this device’s in the note’s history, and saves nothing over theirs', async () => {
-    const { id } = await conflicted();
-    const before = patches(id).length;
-    await click(byName('Use theirs', 'button', banner()!));
-    await settle();
-    expect(editorText()).toBe('their text');
-    expect(banner()).toBeNull();
-    // A slip of the finger loses nothing: this device's text is a saved version of the note.
-    expect(server.versions.filter((v) => v.note_id === id).map((v) => v.content)).toContain('base text mine');
-    await advance(2000);
-    expect(patches(id)).toHaveLength(before);
-    expect(server.notes.get(id)!.content).toBe('their text');
-    expect(Object.keys(localStorage).filter((k) => k.startsWith(`kb.draft.${id}`))).toEqual([]);
-  });
-
-  it('Use theirs changes nothing when this device’s text can’t be kept in history (offline), and says why', async () => {
-    const { id } = await conflicted();
-    server.offline = true;
-    await click(byName('Use theirs', 'button', banner()!));
-    await settle();
-    expect(statusOf(id)).toBe('conflict');
     expect(editorText()).toBe('base text mine');
-    expect(banner()).not.toBeNull();
-    expect(toastMessages()).toEqual([expect.stringContaining('couldn’t be kept in the note’s history, so nothing was changed')]);
-  });
-
-  it('Keep mine sent again after a dropped connection is still Keep mine, not the question again', async () => {
-    const { id } = await conflicted();
-    // The forced save is lost on the way; the retry must still be forced.
-    let drop = true;
-    server.intercept = (req) => {
-      if (drop && req.method === 'PATCH') {
-        drop = false;
-        throw new TypeError('Failed to fetch');
-      }
-      return undefined;
-    };
-    await click(byName('Keep mine', 'button', banner()!));
-    await settle();
-    expect(statusOf(id)).toBe('offline');
-    await advance(10_000);
-    await settle();
-    expect(statusOf(id)).toBe('saved');
-    expect(banner()).toBeNull();
     expect(server.notes.get(id)!.content).toBe('base text mine');
-    expect(patches(id).at(-1)).toMatchObject({ force: true });
+    expect(server.versions.some((v) => v.note_id === id && v.content === 'their text')).toBe(true);
   });
 
   it('takes out an “Uploading…” placeholder left by a page that closed mid-upload, naming the file', async () => {
@@ -630,73 +668,6 @@ describe('a conflict with another device', () => {
     expect(toastMessages()).toContain('Uploads didn’t finish before Lumen closed, so “beach.jpg”, “ticket.pdf” aren’t in this note. Add them again.');
     await advance(1000);
     expect(server.notes.get(note.id)!.content).toBe(`Day one\n![Uploading still.jpg…](#upload-${now}-cd34)\nend`);
-  });
-
-  it('Keep both saves this device’s text as a separate note first, then shows theirs', async () => {
-    const { id } = await conflicted();
-    await click(byName('Keep both', 'button', banner()!));
-    await settle();
-    const copy = [...server.notes.values()].find((n) => n.title === 'Plans (my version)');
-    expect(copy).toMatchObject({ content: 'base text mine', tags: ['work'], folder_id: null });
-    used.push(copy!.id);
-    expect(editorText()).toBe('their text');
-    expect(banner()).toBeNull();
-    expect(toastMessages()).toContain('Your version was saved as a separate note');
-    expect(useApp.getState().noteId).toBe(id);
-  });
-
-  it('Keep both pressed again after a reply that never came makes no second copy', async () => {
-    const { id } = await conflicted();
-    // The copy is saved, but the answer is lost on the way back: the conflict stays, as offline.
-    let lose = true;
-    server.intercept = (req) => {
-      if (lose && req.method === 'POST' && req.path === '/api/notes') {
-        lose = false;
-        server.serve(req);
-        throw new TypeError('Failed to fetch');
-      }
-      return undefined;
-    };
-    await click(byName('Keep both', 'button', banner()!));
-    await settle();
-    expect(statusOf(id)).toBe('conflict');
-    await click(byName('Keep both', 'button', banner()!));
-    await settle();
-    const copies = [...server.notes.values()].filter((n) => n.title === 'Plans (my version)');
-    expect(copies).toHaveLength(1);
-    used.push(copies[0].id);
-    expect(editorText()).toBe('their text');
-    expect(banner()).toBeNull();
-  });
-
-  it('Keep both leaves everything as it was when the copy can’t be saved', async () => {
-    const { id } = await conflicted();
-    server.offline = true;
-    await click(byName('Keep both', 'button', banner()!));
-    await settle();
-    expect(statusOf(id)).toBe('conflict');
-    expect(editorText()).toBe('base text mine');
-    expect(banner()).not.toBeNull();
-    expect(toastMessages()).toEqual([expect.stringContaining('reach the server')]);
-  });
-
-  it('the comparison offers the same three choices', async () => {
-    const { id } = await conflicted();
-    await click(byName('Compare', 'button', banner()!));
-    const d = dialog()!;
-    expect(allByName(/./, '.modal-footer button', d).map((b) => b.textContent)).toEqual(['Keep both', 'Use theirs', 'Keep mine']);
-    await click(byName('Keep mine', 'button', d));
-    await settle();
-    expect(dialog()).toBeNull();
-    expect(server.notes.get(id)!.content).toBe('base text mine');
-  });
-
-  it('when the other version can’t be read here, offers only Keep mine and Keep both', async () => {
-    const { id } = await conflicted({ unreadable: true });
-    expect(statusOf(id)).toBe('conflict');
-    expect(text(banner()!)).toContain('that version can’t be opened here');
-    expect(allByName(/./, 'button', banner()!).map((b) => b.textContent)).toEqual(['Keep mine', 'Keep both']);
-    expect(editorText()).toBe('base text mine');
   });
 });
 
@@ -732,7 +703,7 @@ describe('a note in the trash', () => {
   it('is deleted forever from the ⋯ menu only after saying yes', async () => {
     const { id } = await trashedNote();
     let menu = await openMenu('More');
-    expect(allByName(/./, '[role^="menuitem"]', menu).map((b) => b.textContent)).toEqual(['Restore note', 'Delete forever']);
+    expect(allByName(/./, '[role^="menuitem"]', menu).map((b) => b.textContent)).toEqual(['Restore', 'Delete forever']);
     await click(byName('Delete forever', '[role^="menuitem"]', menu));
     await settle();
     const ask = dialog()!;
@@ -756,14 +727,14 @@ describe('the ⋯ menu', () => {
   it('lists the note’s actions, with Move to trash marked as destructive', async () => {
     await openNote();
     const menu = await openMenu('More');
-    expect(allByName(/./, '[role^="menuitem"]', menu).map((b) => b.textContent)).toEqual([
+    expect(allByName(/./, '[role^="menuitem"]', menu).map((b) => b.querySelector('.menu-label')!.textContent)).toEqual([
+      'Find in note',
       'Version history',
       'Duplicate',
       'Copy link',
       'Show Markdown syntax',
-      'Show outline',
-      'Focus mode',
-      'Export as PDF or Markdown…',
+      'Export as PDF',
+      'Export as Markdown',
       'Move to trash',
     ]);
     expect(byName('Move to trash', '[role^="menuitem"]', menu).className).toContain('is-danger');
@@ -773,9 +744,13 @@ describe('the ⋯ menu', () => {
     const { id } = await openNote();
     await click(byName('Version history', '[role^="menuitem"]', await openMenu('More')));
     expect(useApp.getState().historyFor).toBe(id);
-    await click(byName('Export as PDF or Markdown…', '[role^="menuitem"]', await openMenu('More')));
-    expect(useApp.getState().exportFor).toBe(id);
-    expect(dialog()?.getAttribute('aria-label')).toBe('Export note');
+    await click(byName('Export as PDF', '[role^="menuitem"]', await openMenu('More')));
+    await click(byName('Export as Markdown', '[role^="menuitem"]', await openMenu('More')));
+    await settle();
+    expect(exported.mock.calls).toEqual([
+      [id, 'pdf'],
+      [id, 'md'],
+    ]);
   });
 
   it('copies a link to the note', async () => {
@@ -786,19 +761,11 @@ describe('the ⋯ menu', () => {
     expect(toastMessages()).toEqual(['Link copied']);
   });
 
-  it('switches Markdown syntax, the outline and focus mode, showing which are on', async () => {
+  it('switches Markdown syntax, showing when it’s on', async () => {
     await openNote();
     await click(byName('Show Markdown syntax', '[role^="menuitem"]', await openMenu('More')));
     expect(useSettings.getState().livePreview).toBe(false);
-    let menu = await openMenu('More');
-    expect(byName('Show Markdown syntax', '[role^="menuitem"]', menu).className).toContain('is-checked');
-    expect(byName('Show outline', '[role^="menuitem"]', menu).className).toContain('is-checked');
-    await click(byName('Show outline', '[role^="menuitem"]', menu));
-    expect(useSettings.getState().showOutline).toBe(false);
-    await click(byName('Focus mode', '[role^="menuitem"]', await openMenu('More')));
-    expect(useApp.getState().focusMode).toBe(true);
-    menu = await openMenu('More');
-    expect(queryByName('Exit focus mode', '[role^="menuitem"]', menu)).not.toBeNull();
+    expect(byName('Show Markdown syntax', '[role^="menuitem"]', await openMenu('More')).className).toContain('is-checked');
   });
 
   it('duplicates the note with its text, folder and tags', async () => {
@@ -806,6 +773,7 @@ describe('the ⋯ menu', () => {
     await openNote({ title: 'Plans', content: 'Body', folder_id: 'f1', tags: ['a'] });
     await click(byName('Duplicate', '[role^="menuitem"]', await openMenu('More')));
     await settle();
+    await act(async () => flushAll());
     const copy = [...server.notes.values()].find((n) => n.title === 'Plans (copy)');
     expect(copy).toMatchObject({ content: 'Body', folder_id: 'f1', tags: ['a'] });
     used.push(copy!.id);
@@ -814,10 +782,12 @@ describe('the ⋯ menu', () => {
 
   it('moves the note to the trash with Undo, and leaves it', async () => {
     const { id } = await openNote();
+    // Opened straight at the note (a link): leaving it goes to the page under it.
+    history.replaceState(null, '', `/note/${id}`);
     await click(byName('Move to trash', '[role^="menuitem"]', await openMenu('More')));
     await settle();
     expect(server.notes.get(id)!.deleted_at).not.toBeNull();
-    expect(useApp.getState().noteId).toBeNull();
+    await vi.waitFor(() => expect(useApp.getState().noteId).toBeNull());
     const t = useApp.getState().toasts.at(-1)!;
     expect(t.message).toBe('Moved to trash');
     expect(t.action?.label).toBe('Undo');
@@ -866,8 +836,7 @@ describe('backlinks', () => {
   });
 
   it('lists them at the end in reading view, each opening its note', async () => {
-    useSettings.setState({ defaultMode: 'read' });
-    await openNote({ title: 'Plans' }, { others: [{ id: 'linker2x', title: 'Weekly', excerpt: 'See Plans', content: 'See [[Plans]]', version: 3 }] });
+    await openNote({ title: 'Plans' }, { read: true, others: [{ id: 'linker2x', title: 'Weekly', excerpt: 'See Plans', content: 'See [[Plans]]', version: 3 }] });
     await advance(300);
     const aside = byName('Linked from', 'aside');
     expect(text(aside)).toContain('Linked from 1 note');
@@ -881,7 +850,8 @@ describe('backlinks', () => {
     await openNote({ title: 'Plans' }, { others: [{ id: 'linker3x', title: 'Weekly', content: 'See [[Roadmap]]', version: 3 }] });
     await advance(300);
     expect(queryByName(/backlink/, 'button')).toBeNull();
-    const lookups = () => server.log.filter((r) => r.path.endsWith('/backlinks')).length;
+    const lookup = vi.spyOn(api, 'backlinks');
+    const lookups = () => lookup.mock.calls.length;
     const before = lookups();
     await typeInto(titleBox(), 'Roadmap');
     await elapse(800);
@@ -889,38 +859,6 @@ describe('backlinks', () => {
     await elapse(600);
     expect(lookups()).toBe(before + 1);
     expect(byName(/^1 backlink/, 'button')).toBeTruthy();
-  });
-});
-
-describe('unlinked mentions', () => {
-  it('lists notes that name this one without linking it, and links the first mention on request', async () => {
-    await openNote(
-      { title: 'Roadmap' },
-      { others: [{ id: 'mention1x', title: 'Standup', content: 'We looked at the roadmap today. The Roadmap is long.', version: 4 }] },
-    );
-    await advance(600);
-    const chip = byName('1 mention', 'button');
-    expect(chip.getAttribute('aria-expanded')).toBe('false');
-    expect(chip.getAttribute('aria-controls')).toBe('note-mentions');
-    await click(chip);
-    expect(chip.getAttribute('aria-expanded')).toBe('true');
-    const panel = byName('Unlinked mentions', 'section');
-    expect(panel.id).toBe('note-mentions');
-    expect(text(panel)).toContain('Standup');
-    expect(text(panel)).toContain('2 mentions');
-    expect(panel.querySelector('mark')?.textContent).toBe('roadmap');
-    await click(byName('Link', 'button', panel));
-    await advance(1000);
-    expect(server.notes.get('mention1x')!.content).toBe('We looked at the [[Roadmap|roadmap]] today. The Roadmap is long.');
-    expect(toastMessages()).toContain('Linked in “Standup”');
-  });
-
-  it('opens the mentioning note from the list', async () => {
-    await openNote({ title: 'Roadmap' }, { others: [{ id: 'mention2x', title: 'Standup', content: 'About the roadmap.', version: 4 }] });
-    await advance(600);
-    await click(byName('1 mention', 'button'));
-    await click(byName(/Standup/, 'button.mention-note'));
-    expect(useApp.getState().noteId).toBe('mention2x');
   });
 });
 
@@ -944,38 +882,6 @@ describe('renaming a note others link to', () => {
     await act(async () => titleBox().blur());
     await settle();
     expect(toastMessages()).toEqual([]);
-  });
-});
-
-describe('the outline', () => {
-  const doc = '# Intro\n\nHello\n\n## Details\n\nMore\n\n## End\n\nBye';
-
-  it('lists the headings beside the note on a wide screen, and jumps to one on a click', async () => {
-    await openNote({ content: doc });
-    await advance(50);
-    const rail = byName('On this page', 'aside');
-    expect(Array.from(rail.querySelectorAll('button')).map((b) => b.textContent)).toEqual(['Intro', 'Details', 'End']);
-    await click(byName('End', 'button', rail));
-    const view = editorView()!;
-    expect(view.state.doc.lineAt(view.state.selection.main.head).text).toBe('## End');
-    expect(byName('End', 'button', rail).className).toContain('is-active');
-  });
-
-  it('is left out when turned off, on a phone, in Split, or with fewer than two headings', async () => {
-    useSettings.setState({ showOutline: false });
-    await openNote({ content: doc });
-    expect(queryByName('On this page', 'aside')).toBeNull();
-    await act(async () => useSettings.setState({ showOutline: true }));
-    expect(queryByName('On this page', 'aside')).not.toBeNull();
-    await click(byName('Split', '[role="radio"]'));
-    expect(queryByName('On this page', 'aside')).toBeNull();
-    await unmountAll();
-    await openNote({ content: '# Only one' });
-    expect(queryByName('On this page', 'aside')).toBeNull();
-    await unmountAll();
-    await phone();
-    await openNote({ content: doc });
-    expect(queryByName('On this page', 'aside')).toBeNull();
   });
 });
 
@@ -1004,17 +910,19 @@ describe('a new note left empty', () => {
     await advance(700);
   }
 
-  it('is removed when it’s left without anything typed', async () => {
-    const { id } = await openNote({ title: '', content: '', version: 1 });
+  it('made here and left without anything typed, is forgotten, never having reached the server', async () => {
+    const meta = await act(async () => createNote({}, { open: false }));
+    useApp.setState({ noteId: meta.id });
+    await mount(<NoteView noteId={meta.id} />);
+    await settle();
     await leave();
-    expect(server.requests('DELETE')).toEqual([expect.objectContaining({ path: `/api/notes/${id}` })]);
-    expect(server.requests('DELETE')[0].query.get('ifVersion')).toBe('1');
-    expect(server.notes.has(id)).toBe(false);
-    expect(useApp.getState().notes[id]).toBeUndefined();
+    expect(useApp.getState().notes[meta.id]).toBeUndefined();
+    expect(server.requests('POST', '/api/notes')).toEqual([]);
+    expect(server.requests('DELETE')).toEqual([]);
   });
 
-  it('is kept when it has a title, tags, a pin or a saved version, or text not yet saved', async () => {
-    for (const init of [{ title: 'Named' }, { tags: ['t'] }, { pinned: true }, { version: 2 }]) {
+  it('on the server is never removed by leaving it, however empty; nor is one with text not yet saved', async () => {
+    for (const init of [{}, { title: 'Named' }, { tags: ['t'] }, { pinned: true }, { version: 2 }]) {
       await openNote({ title: '', content: '', version: 1, ...init });
       await leave();
     }
@@ -1047,36 +955,30 @@ describe('a new note left empty', () => {
   });
 });
 
-describe('diagrams and drawings from reading view', () => {
-  it('saves a diagram edited in the diagram editor back into its fence', async () => {
-    useSettings.setState({ defaultMode: 'read' });
-    const { id } = await openNote({ content: 'Intro\n\n```mermaid\ngraph TD\n  A --> B\n```\n\nEnd' });
+describe('coming back to a note', () => {
+  it('is in the view it was left in on Back, and in the usual one when opened afresh', async () => {
+    const { id } = await openNote();
+    expect(mode()).toBe('edit');
+    await click(document.querySelector('[role="radiogroup"][aria-label="View"] [data-value="read"]'));
+    expect(mode()).toBe('read');
+    const again = async () => {
+      await unmountAll();
+      await mount(<NoteView noteId={id} />);
+      await settle();
+    };
+    await again();
+    expect(mode()).toBe('read');
+    await unmountAll();
+    goToNote(id);
+    await mount(<NoteView noteId={id} />);
     await settle();
-    await click(pane().querySelector('button[data-action="edit-mermaid"]'));
-    const request = useApp.getState().mermaid!;
-    expect(request).toMatchObject({ code: 'graph TD\n  A --> B\n', isNew: false });
-    await act(async () => {
-      useApp.setState({ mermaid: null });
-      request.resolve('graph LR\n  A --> C');
-    });
-    await advance(1000);
-    expect(server.notes.get(id)!.content).toBe('Intro\n\n```mermaid\ngraph LR\n  A --> C\n```\n\nEnd');
+    expect(mode()).toBe('edit');
   });
+});
 
-  it('leaves the note as it was when the diagram editor is cancelled', async () => {
-    useSettings.setState({ defaultMode: 'read' });
-    const { id } = await openNote({ content: '```mermaid\ngraph TD\n  A --> B\n```' });
-    await settle();
-    await click(pane().querySelector('button[data-action="edit-mermaid"]'));
-    const request = useApp.getState().mermaid!;
-    await act(async () => request.resolve(null));
-    await advance(1000);
-    expect(patches(id)).toEqual([]);
-  });
-
+describe('drawings from reading view', () => {
   it('adds a drawing saved as a separate copy (changed elsewhere meanwhile) to the note', async () => {
-    useSettings.setState({ defaultMode: 'read' });
-    const { id } = await openNote({ content: '![Drawing](/api/drawings/draw_old1.svg)' });
+    const { id } = await openNote({ content: '![Drawing](/api/drawings/draw_old1.svg)' }, { read: true });
     await settle();
     await click(pane().querySelector('button[data-action="edit-drawing"]'));
     const request = useApp.getState().drawing!;
@@ -1087,21 +989,8 @@ describe('diagrams and drawings from reading view', () => {
   });
 });
 
-describe('the export dialog', () => {
-  it('opens for this note with the title and text as they are on screen, unsaved changes included', async () => {
-    const { id } = await openNote({ title: 'Plans', content: 'Body' });
-    await typeInto(titleBox(), 'Renamed');
-    await act(async () => useApp.setState({ exportFor: id }));
-    const d = dialog()!;
-    expect(d.getAttribute('aria-label')).toBe('Export note');
-    expect(text(d)).toContain('Renamed');
-    await click(byName('Cancel', 'button', d));
-    expect(useApp.getState().exportFor).toBeNull();
-  });
-});
-
 describe('another device’s save while this one’s is on its way', () => {
-  it('keeps what was typed here on screen and in the conflict choice, rather than only theirs', async () => {
+  it('keeps what was typed here on screen, and saves it as the later edit, rather than only theirs', async () => {
     const { id } = await openNote({ content: 'first' });
     let releaseGet!: () => void;
     let releasePatch!: () => void;
@@ -1122,10 +1011,9 @@ describe('another device’s save while this one’s is on its way', () => {
     await settle();
     releasePatch();
     await settle();
+    await advance(100);
     expect(editorText()).toBe('first mine');
-    expect(statusOf(id)).toBe('conflict');
-    await click(byName('Keep mine', 'button', banner()!));
-    await settle();
+    expect(statusOf(id)).toBe('saved');
     expect(server.notes.get(id)!.content).toBe('first mine');
   });
 });
@@ -1153,7 +1041,6 @@ describe('picking up where another device left off', () => {
     await advance(100);
     expect(editorText()).toBe('one!\ntwo\nthree, from the computer');
     expect(editorView()).toBe(view);
-    expect(banner()).toBeNull();
     expect(statusOf(id)).toBe('saved');
     expect(server.notes.get(id)!.content).toBe('one!\ntwo\nthree, from the computer');
     expect(toastMessages()).toEqual(['“Plans” was also changed on another device. Both sets of changes are kept.']);
@@ -1169,38 +1056,14 @@ describe('picking up where another device left off', () => {
     await advance(10 * MINUTE);
     server.offline = false;
     changedElsewhere(id, 'their text');
+    window.dispatchEvent(new Event('online'));
     await advance(11_000);
     await settle();
     expect(editorText()).toBe('their text');
-    expect(banner()).toBeNull();
     expect(statusOf(id)).toBe('saved');
     expect(server.notes.get(id)!.content).toBe('their text');
     expect(server.versions.filter((v) => v.note_id === id).map((v) => v.content)).toContain('base text mine');
     expect(toastMessages().at(-1)).toContain('was changed on another device after your edits here');
-  });
-});
-
-describe('typing during Keep both', () => {
-  it('loses nothing typed while the copy is being saved', async () => {
-    const { id } = await openNote({ title: 'Plans', content: 'base text' });
-    await typeInEditor(' mine');
-    changedElsewhere(id, 'their text');
-    await advance(1000);
-    expect(statusOf(id)).toBe('conflict');
-    let release!: () => void;
-    const held = new Promise<void>((r) => (release = r));
-    server.intercept = async (req) => {
-      if (req.method === 'POST' && req.path === '/api/notes') await held;
-      return undefined;
-    };
-    await click(byName('Keep both', 'button', banner()!));
-    await typeInEditor(' and more');
-    release();
-    await settle();
-    const copy = [...server.notes.values()].find((n) => n.title === 'Plans (my version)')!;
-    used.push(copy.id);
-    const kept = [copy.content, editorText(), server.notes.get(id)!.content].some((t) => t?.includes('and more'));
-    expect(kept).toBe(true);
   });
 });
 
@@ -1225,8 +1088,7 @@ describe('the save indicator', () => {
 
 describe('words selected in reading view', () => {
   it('counts the words of text selected in the rendered note', async () => {
-    useSettings.setState({ defaultMode: 'read' });
-    await openNote({ content: 'Alpha beta gamma delta' });
+    await openNote({ content: 'Alpha beta gamma delta' }, { read: true });
     const para = pane().querySelector('.kb-prose p, p')!;
     const range = document.createRange();
     range.setStart(para.firstChild!, 0);
@@ -1257,17 +1119,16 @@ describe('copying a link when the clipboard is refused', () => {
 });
 
 describe('the sidebar button', () => {
-  it('appears while the sidebar is hidden, and shows it again', async () => {
+  it('is left to the note list, which shows beside the note whenever the sidebar can', async () => {
     useSettings.setState({ sidebarCollapsed: true });
     await openNote();
-    await click(byName('Show sidebar'));
-    expect(useSettings.getState().sidebarCollapsed).toBe(false);
     expect(queryByName('Show sidebar')).toBeNull();
   });
 });
 
 describe('adding images and files', () => {
-  let uploads: Array<{ name: string | null; noteId: string | null; type: string | null }>;
+  /** The ids of the files uploaded, chosen by the app (each file's ciphertext is bound to its id). */
+  let uploads: string[];
   let failUpload: string | null;
   let holdUpload: Promise<void> | null;
 
@@ -1279,11 +1140,11 @@ describe('adding images and files', () => {
       if (req.method !== 'POST' || req.path !== '/api/files') return undefined;
       if (holdUpload) await holdUpload;
       if (failUpload) return new Response(JSON.stringify({ error: 'storage', message: failUpload }), { status: 507, headers: { 'content-type': 'application/json' } });
-      const name = decodeURIComponent(req.headers?.['x-file-name'] ?? 'file');
-      uploads.push({ name, noteId: req.headers?.['x-note-id'] ?? null, type: req.headers?.['content-type'] ?? null });
-      const id = `file${uploads.length}abc`;
+      const id = req.headers['x-file-id'];
+      uploads.push(id);
+      // As the Worker answers: its name and type are in `sealed`, which the app opens.
       return new Response(
-        JSON.stringify({ id, note_id: null, name, mime: req.headers?.['content-type'] ?? 'application/octet-stream', size: 10, storage: 'kv', created_at: Date.now(), url: `/api/files/${id}/${name}` }),
+        JSON.stringify({ id, note_id: null, name: '', mime: 'application/octet-stream', size: 10, storage: 'kv', created_at: Date.now(), enc: true, sealed: req.headers['x-kb-sealed'], url: `/api/files/${id}` }),
         { headers: { 'content-type': 'application/json' } },
       );
     };
@@ -1305,14 +1166,16 @@ describe('adding images and files', () => {
     holdUpload = new Promise<void>((r) => (release = r));
     await click(byName('Image', 'button', byName('Formatting', '[role="toolbar"]')));
     await pick([new File(['png'], 'photo.png', { type: 'image/png' })]);
-    expect(editorText()).toMatch(/^Intro\n\n!\[Uploading photo\.png…\]\(#upload-[A-Za-z0-9_-]+\)/);
+    expect(editorText()).toMatch(/^Intro\n\n\[Uploading photo\.png…\]\(#upload-[A-Za-z0-9_-]+\)/);
     release();
     holdUpload = null;
     await settle();
-    expect(editorText()).toBe('Intro\n\n![photo](/api/files/file1abc/photo.png)\n');
-    expect(uploads).toEqual([{ name: 'photo.png', noteId: id, type: 'image/png' }]);
+    expect(uploads).toHaveLength(1);
+    expect(editorText()).toBe(`Intro\n\n![photo](/api/files/${uploads[0]}/photo.png)\n`);
+    // Encrypted: the server isn't told its name, its type, or which note it's in.
+    expect(server.requests('POST', '/api/files')[0].headers).toMatchObject({ 'x-kb-enc': '1', 'content-type': 'application/octet-stream' });
     await advance(1000);
-    expect(server.notes.get(id)!.content).toBe('Intro\n\n![photo](/api/files/file1abc/photo.png)\n');
+    expect(server.notes.get(id)!.content).toBe(`Intro\n\n![photo](/api/files/${uploads[0]}/photo.png)\n`);
   });
 
   it('takes the placeholder out again and says why when an upload fails', async () => {
@@ -1331,7 +1194,8 @@ describe('adding images and files', () => {
     const menu = await openMenu('More formatting');
     await click(byName('Attach a file', '[role^="menuitem"]', menu));
     await pick([new File(['x'.repeat(200)], 'big.pdf', { type: 'application/pdf' })]);
-    expect(toastMessages()).toEqual(['big.pdf is larger than 100 B.']);
+    // 100 B, less what encrypting it adds.
+    expect(toastMessages()).toEqual(['big.pdf is larger than 36 B.']);
     expect(editorText()).toBe('Intro');
     expect(server.requests('POST', '/api/files')).toEqual([]);
   });
@@ -1349,34 +1213,11 @@ describe('adding images and files', () => {
     holdUpload = null;
     await settle();
     await advance(1000);
-    expect(server.notes.get(id)!.content).toBe('Intro\n\n![late](/api/files/file1abc/late.png)\n');
+    expect(server.notes.get(id)!.content).toBe(`Intro\n\n![late](/api/files/${uploads[0]}/late.png)\n`);
   });
 });
 
-describe('pressing Keep both twice', () => {
-  it('makes one copy of this device’s version, not two', async () => {
-    const { id } = await openNote({ title: 'Plans', content: 'base' });
-    await typeInEditor(' mine');
-    changedElsewhere(id, 'theirs');
-    await advance(1000);
-    let release!: () => void;
-    const held = new Promise<void>((r) => (release = r));
-    server.intercept = async (req) => {
-      if (req.method === 'POST' && req.path === '/api/notes') await held;
-      return undefined;
-    };
-    const keepBoth = byName('Keep both', 'button', banner()!);
-    await click(keepBoth);
-    await click(keepBoth);
-    release();
-    await settle();
-    const copies = [...server.notes.values()].filter((n) => n.title === 'Plans (my version)');
-    copies.forEach((c) => used.push(c.id));
-    expect(copies).toHaveLength(1);
-  });
-});
-
-describe('accessibility of the note’s menus and outline', () => {
+describe('accessibility of the note’s menus', () => {
   it('tells screen readers which folder the note is in, and which ⋯ options are on', async () => {
     useApp.setState({ folders: [{ id: 'f1', parent_id: null, name: 'Work', sort: 0, created_at: 0, updated_at: 0 }] });
     await openNote({ folder_id: 'f1' });
@@ -1386,23 +1227,13 @@ describe('accessibility of the note’s menus and outline', () => {
     expect(byName('No folder', '[role^="menuitem"]', moveMenu).getAttribute('aria-checked')).toBe('false');
     await press('Escape', {}, document.activeElement);
     const more = await openMenu('More');
-    expect(byName('Show outline', '[role^="menuitem"]', more).getAttribute('aria-checked')).toBe('true');
-  });
-
-  it('marks the section you’re in for screen readers as well as by look', async () => {
-    await openNote({ content: '# Intro\n\nHello\n\n## Details\n\nMore' });
-    await advance(50);
-    const rail = byName('On this page', 'aside');
-    await click(byName('Details', 'button', rail));
-    expect(byName('Details', 'button', rail).className).toContain('is-active');
-    expect(byName('Details', 'button', rail).getAttribute('aria-current')).toBe('location');
-    expect(byName('Intro', 'button', rail).hasAttribute('aria-current')).toBe(false);
+    expect(byName('Show Markdown syntax', '[role^="menuitem"]', more).getAttribute('aria-checked')).toBe('false');
   });
 });
 
-/* ------------------------------------------------ an encrypted library --- */
+/* --------------------------------------------- what the server holds --- */
 
-describe('with end-to-end encryption on', () => {
+describe('ciphertext on the server', () => {
   let key: CryptoKey;
   const at = (id: string, field: string) => `lumen/1/note/${id}/${field}`;
   const preview = (content: string) => JSON.stringify({ v: 6, e: content.slice(0, 100), i: {}, l: { n: [], w: [] } });
@@ -1427,7 +1258,7 @@ describe('with end-to-end encryption on', () => {
     });
     const { content: _c, sealed: _s, enc: _e, kgen: _k, ...meta } = server.notes.get(id)!;
     upsertMeta({ ...meta, title: init.title, tags, excerpt: init.content });
-    useApp.setState({ noteId: id, encryption: { on: true, pending: 0, rekey: 0, attachments: 0 } });
+    useApp.setState({ noteId: id });
     await mount(
       <>
         <NoteView noteId={id} />
@@ -1443,7 +1274,6 @@ describe('with end-to-end encryption on', () => {
 
   beforeEach(async () => {
     key = await newMasterKey();
-    setKeyGen(0);
     setCodec(createCodec(key));
   });
 
@@ -1464,26 +1294,21 @@ describe('with end-to-end encryption on', () => {
     expect(await decryptText(key, row.sealed!.t, at(id, 'title'))).toBe('Dear diary');
   });
 
-  it('shows another device’s version decrypted in a conflict, and Keep both makes the copy encrypted', async () => {
+  it('in a conflict, compares another device’s version decrypted, and saves this device’s encrypted over it', async () => {
     const id = await openSealed({ title: 'Diary', content: 'base' });
     await typeInEditor(' mine');
     const row = server.notes.get(id)!;
     row.content = await encryptText(key, 'their words', at(id, 'content'));
     row.version++;
+    row.updated_at = Date.now() - 2 * MINUTE;
     await advance(1000);
-    await settleUntil(() => statusOf(id) === 'conflict' && banner(), 'the conflict');
-    expect(statusOf(id)).toBe('conflict');
-    await click(byName('Compare', 'button', banner()!));
-    expect(Array.from(dialog()!.querySelectorAll('.diff-line.is-del .diff-text')).map((l) => l.textContent)).toEqual(['their words']);
-    await click(byName('Keep both', 'button', dialog()!));
-    await settleUntil(() => [...server.notes.values()].some((n) => n.id !== id) && editorText() === 'their words', 'the copy and the switch to theirs');
-    const copy = [...server.notes.values()].find((n) => n.id !== id)!;
-    used.push(copy.id);
-    expect(copy.enc).toBe(true);
+    await settleUntil(() => statusOf(id) === 'pending', 'the conflict, settled');
+    await advance(100);
+    await settleUntil(() => statusOf(id) === 'saved', 'the save');
+    expect(patches(id).at(-1)).toMatchObject({ force: true });
     expect(sentText()).not.toContain('base mine');
-    expect(await decryptText(key, copy.content, at(copy.id, 'content'))).toBe('base mine');
-    expect(await decryptText(key, copy.sealed!.t, at(copy.id, 'title'))).toBe('Diary (my version)');
-    expect(editorText()).toBe('their words');
+    expect(await decryptText(key, server.notes.get(id)!.content, at(id, 'content'))).toBe('base mine');
+    expect(editorText()).toBe('base mine');
   });
 
   it('says a note that can’t be decrypted can’t be opened, rather than showing it empty, and doesn’t clean it up', async () => {

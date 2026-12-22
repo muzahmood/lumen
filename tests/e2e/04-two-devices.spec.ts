@@ -1,13 +1,13 @@
 /**
  * Journey 4, two devices: a second device (browser context) edits a note the first has open; the first
- * device's next edit is then refused by the server (409) and it shows the conflict banner. Compare
- * shows both versions; Keep mine keeps this device's text and puts the other device's in the note's
- * history; the second device then sees the kept text.
+ * device's next edit to the same line is then refused by the server (409), and settled without asking:
+ * the later edit, the first device's, stays, and the other device's goes into the note's history; the
+ * second device then sees the kept text.
  */
 import { currentNoteId, createNote, dialog, expectSaved, focusEnd, listRow, listSearch, menuItem, noteText, noteTitle, openApp, openEncrypted, rawNote, secrets, toasts, typeText, unlock } from './app';
 import { expect, test } from './fixtures';
 
-test('an edit from another device brings up the conflict banner, and Keep mine keeps theirs in history', async ({ page, device, guard }) => {
+test('an edit from another device to the same line: the later edit stays, the other is kept in history, and nothing asks', async ({ page, device, guard }) => {
   // The first device's save that collides is refused with 409 Conflict, which Chrome logs.
   guard.allow(/status of 409 \(Conflict\)/);
 
@@ -28,37 +28,16 @@ test('an edit from another device brings up the conflict banner, and Keep mine k
   await expect(noteText(page)).not.toContainText('Bread');
   await focusEnd(page);
   await typeText(page, '\nCheese from device one');
-  const banner = page.getByRole('alert').filter({ hasText: 'Changed on another device' });
-  await expect(banner).toBeVisible({ timeout: 15_000 });
-  await expect(banner).toContainText('Choose which version to keep.');
-  await expect(page.locator('.note-header .save-state')).toHaveClass(/is-error/);
-  await expect(page.locator('.note-header .save-state')).toContainText('Conflict');
-  for (const name of ['Compare', 'Keep mine', 'Keep both', 'Use theirs']) await expect(banner.getByRole('button', { name })).toBeVisible();
-  // The note waits in the sidebar's "not synced" list until a version is chosen.
-  await expect(page.getByRole('button', { name: '1 note not synced' })).toBeVisible();
-
-  // Compare shows both versions, line by line.
-  await banner.getByRole('button', { name: 'Compare' }).click();
-  const compare = dialog(page, 'Compare the two versions');
-  await expect(compare).toBeVisible();
-  await expect(compare).toContainText('Theirs (saved on the other device)');
-  await expect(compare).toContainText('Mine (on this device)');
-  const changes = compare.getByRole('table', { name: 'Changes' });
-  await expect(changes.locator('.is-del', { hasText: 'Bread from device two' })).toBeVisible();
-  await expect(changes.locator('.is-add', { hasText: 'Cheese from device one' })).toBeVisible();
-
-  // Keep mine: this device's text wins, and saves.
-  await compare.getByRole('button', { name: 'Keep mine' }).click();
-  await expect(compare).toBeHidden();
-  await expect(banner).toBeHidden();
+  const told = toasts(page).locator('.toast', { hasText: 'had another version saved meanwhile' });
+  await expect(told).toBeVisible({ timeout: 15_000 });
   await expectSaved(page);
-  await expect(page.getByRole('button', { name: '1 note not synced' })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /not synced/ })).toHaveCount(0);
   await expect(noteText(page)).toContainText('Cheese from device one');
   await expect(noteText(page)).not.toContainText('Bread from device two');
 
-  // Theirs is kept in the note's history.
-  await page.getByRole('button', { name: 'More', exact: true }).click();
-  await menuItem(page, 'Version history').click();
+  // The other device's text is in the note's history, a click away from the message.
+  await told.getByRole('button', { name: 'Version history' }).click();
   const history = dialog(page, 'Version history');
   await expect(history.locator('.history-item').first()).toBeVisible();
   await history.locator('.history-item').first().click();
@@ -70,63 +49,6 @@ test('an edit from another device brings up the conflict banner, and Keep mine k
   await other.page.reload();
   await expect(noteText(other.page)).toContainText('Cheese from device one', { timeout: 15_000 });
   await expect(noteText(other.page)).not.toContainText('Bread from device two');
-});
-
-test('the other answers to a conflict: Use theirs, and Keep both', async ({ page, device, guard }) => {
-  guard.allow(/status of 409 \(Conflict\)/);
-
-  await openEncrypted(page);
-  const theirsId = await createNote(page, 'Packing list', 'Passport');
-  const bothId = await createNote(page, 'Gift ideas', 'A good pen');
-  const other = await device({ label: 'device 2' });
-  expect(await openApp(other.page, `/note/${theirsId}`)).toBe('locked');
-  await unlock(other.page, secrets()!.passphrase);
-
-  // Use theirs: this device's edit is dropped for the other device's text.
-  await page.goto(`/note/${theirsId}`);
-  await expect(noteText(page)).toContainText('Passport');
-  await other.page.goto(`/note/${theirsId}`);
-  await focusEnd(other.page);
-  await typeText(other.page, '\nSunscreen');
-  await expectSaved(other.page);
-  await focusEnd(page);
-  await typeText(page, '\nUmbrella');
-  const banner = page.getByRole('alert').filter({ hasText: 'Changed on another device' });
-  await expect(banner).toBeVisible({ timeout: 15_000 });
-  await banner.getByRole('button', { name: 'Use theirs' }).click();
-  await expect(banner).toBeHidden();
-  await expectSaved(page);
-  await expect(noteText(page)).toContainText('Sunscreen');
-  await expect(noteText(page)).not.toContainText('Umbrella');
-  // Editing on from their version saves normally: no second conflict.
-  const version = (await rawNote(page, theirsId)).version;
-  await focusEnd(page);
-  await typeText(page, '\nA sun hat');
-  await expectSaved(page);
-  await expect(banner).toHaveCount(0);
-  await expect.poll(async () => (await rawNote(page, theirsId)).version).toBe(version + 1);
-
-  // Keep both: this device's version becomes a note of its own, and this note takes theirs.
-  await page.getByRole('navigation', { name: 'Library' }).getByRole('button', { name: /^All notes/ }).click();
-  await listRow(page, 'Gift ideas').click();
-  await expect(noteText(page)).toContainText('A good pen');
-  await other.page.goto(`/note/${bothId}`);
-  await focusEnd(other.page);
-  await typeText(other.page, '\nA scarf');
-  await expectSaved(other.page);
-  await focusEnd(page);
-  await typeText(page, '\nA book');
-  await expect(banner).toBeVisible({ timeout: 15_000 });
-  await banner.getByRole('button', { name: 'Keep both' }).click();
-  await expect(toasts(page).getByText('Your version was saved as a separate note')).toBeVisible();
-  await expect(banner).toBeHidden();
-  await expectSaved(page);
-  expect(currentNoteId(page)).toBe(bothId);
-  await expect(noteText(page)).toContainText('A scarf');
-  await expect(noteText(page)).not.toContainText('A book');
-  await listRow(page, 'Gift ideas (my version)').click();
-  await expect(noteText(page)).toContainText('A book');
-  await expect(noteText(page)).not.toContainText('A scarf');
 });
 
 test('a note deleted for good on another device keeps this device’s edits, as a new note', async ({ page, device, guard }) => {
@@ -162,15 +84,17 @@ test('a note deleted for good on another device keeps this device’s edits, as 
   await expect(noteText(other.page)).toContainText('Last words, kept');
 });
 
-test('a phone whose save landed as it locked, opened again after the computer carried on, shows the newest and asks nothing', async ({ page, device, guard }) => {
+test('a phone whose save landed as it locked, opened again after the computer carried on, shows the newest and asks nothing', async ({ page, device, guard, browserName }) => {
   // The phone's save that never hears back, and its next session's save, refused (409) for the newer version.
   guard.allow(/net::ERR_FAILED/, /status of 409 \(Conflict\)/);
 
   await openEncrypted(page);
   const id = await createNote(page, 'Groceries', 'Milk');
 
-  // Unlocked once at Home (a phone showing a note has no tab bar to wait for), then the note.
-  const phone = await device({ label: 'phone', viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  // Unlocked once at Home (a phone showing a note has no tab bar to wait for), then the note. Its service
+  // worker kept, as a real phone's is, except in WebKit, which doesn't route what a page under one asks for.
+  const serviceWorkers = browserName === 'webkit' ? 'block' : 'allow';
+  const phone = await device({ label: 'phone', viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers });
   expect(await openApp(phone.page)).toBe('locked');
   await unlock(phone.page, secrets()!.passphrase);
   await phone.page.goto(`/note/${id}`);
@@ -207,8 +131,7 @@ test('a phone whose save landed as it locked, opened again after the computer ca
   await again.goto(`/note/${id}`);
   await expect(noteText(again)).toContainText('Eggs (a dozen)', { timeout: 30_000 });
   await expectSaved(again);
-  await expect(again.getByRole('alert').filter({ hasText: 'Changed on another device' })).toHaveCount(0);
-  await expect(toasts(again).getByText(/after your edits here|Both sets of changes/)).toHaveCount(0);
+  await expect(again.getByRole('alert')).toHaveCount(0);
   expect(await again.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('kb.draft.')))).toEqual([]);
   expect((await rawNote(again, id)).content).not.toBe('');
 

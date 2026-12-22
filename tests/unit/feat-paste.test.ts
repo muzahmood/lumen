@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 /**
- * Pasting formatted text: README promises that pasting from a web page, Google Docs, Word or an email
- * keeps headings, lists, links, tables and code as Markdown. These are the clipboard shapes those
- * apps really produce (Chrome on Windows wraps every fragment in <html><body> and StartFragment
- * comments; Docs nests lists as <ul> inside <ul>; desktop Word writes lists as styled paragraphs).
+ * Pasting formatted text: pasting from a web page, a document or an email keeps headings, lists, links,
+ * tables and code as Markdown. These are the clipboard shapes those apps really produce (Chrome on
+ * Windows wraps every fragment in <html><body> and StartFragment comments).
  */
 import { describe, expect, it } from 'vitest';
 import { endsWithBlock, htmlToMarkdown, markdownForPaste, startsWithBlock } from '../../src/lib/pasteHtml';
@@ -16,58 +15,15 @@ function clipboard(data: Record<string, string>): DataTransfer {
 /** How Chrome on Windows hands over copied HTML. */
 const windowsClipboard = (fragment: string) => `<html>\r\n<body>\r\n<!--StartFragment-->${fragment}<!--EndFragment-->\r\n</body>\r\n</html>`;
 
-const docsSpan = (text: string, style = '') =>
-  `<span style="font-size:11pt;font-family:Arial,sans-serif;color:#000000;background-color:transparent;font-weight:400;font-style:normal;font-variant:normal;text-decoration:none;vertical-align:baseline;white-space:pre;white-space:pre-wrap;${style}">${text}</span>`;
-const docsItem = (text: string, level: number) =>
-  `<li dir="ltr" style="list-style-type:${level === 1 ? 'disc' : 'circle'};font-size:11pt;font-family:Arial,sans-serif;" aria-level="${level}"><p dir="ltr" style="line-height:1.38;margin-top:0pt;margin-bottom:0pt;" role="presentation">${docsSpan(text)}</p></li>`;
-const docs = (body: string) => `<meta charset="utf-8"><b style="font-weight:normal;" id="docs-internal-guid-6c0b4a1e-7fff-1234-5678-9abcdef01234">${body}</b>`;
-
-describe('pasting from Google Docs', () => {
-  it('keeps bold, italic, code-font and links inside a paragraph', () => {
-    const html = docs(
-      `<p dir="ltr" style="line-height:1.38;margin-top:0pt;margin-bottom:0pt;">${docsSpan('Run ')}${docsSpan('npm test', "font-family:'Courier New',monospace;")}${docsSpan(' then ')}${docsSpan('ship it', 'font-weight:700;font-style:italic;')}${docsSpan(' — see ')}<a href="https://example.com/guide" style="text-decoration:none;">${docsSpan('the guide', 'color:#1155cc;text-decoration:underline;')}</a></p>`,
-    );
-    expect(htmlToMarkdown(html)).toBe('Run `npm test` then ***ship it*** — see [the guide](https://example.com/guide)');
-  });
-
-  it('keeps headings without making their text bold', () => {
-    const html = docs(`<h2 dir="ltr" style="line-height:1.38;margin-top:18pt;margin-bottom:6pt;">${docsSpan('Next steps', 'font-size:16pt;font-weight:400;')}</h2>`);
-    expect(htmlToMarkdown(html)).toBe('## Next steps');
-  });
-
-  it('keeps a nested list nested', () => {
-    const ul = (items: string) => `<ul style="margin-top:0;margin-bottom:0;padding-inline-start:48px;">${items}</ul>`;
-    const html = docs(ul(`${docsItem('Parent', 1)}${ul(docsItem('Child', 2))}${docsItem('Sibling', 1)}`));
-    expect(htmlToMarkdown(html)).toBe('- Parent\n  - Child\n- Sibling');
-  });
-
-  it('turns a table into a pipe table', () => {
-    const cell = (text: string) => `<td style="border-left:solid #000000 1pt;vertical-align:top;padding:5pt 5pt 5pt 5pt;overflow:hidden;overflow-wrap:break-word;"><p dir="ltr" style="line-height:1.2;margin-top:0pt;margin-bottom:0pt;">${docsSpan(text)}</p></td>`;
-    const html = docs(
-      `<div dir="ltr" style="margin-left:0pt;" align="left"><table style="border:none;border-collapse:collapse;"><colgroup><col width="301"><col width="301"></colgroup><tbody><tr style="height:0pt">${cell('Name')}${cell('Qty')}</tr><tr style="height:0pt">${cell('Eggs')}${cell('12')}</tr></tbody></table></div>`,
-    );
-    expect(htmlToMarkdown(html)).toBe('| Name | Qty |\n| --- | --- |\n| Eggs | 12 |');
-  });
-});
-
 describe('pasting from desktop Word and Outlook', () => {
   const word = (body: string) =>
     windowsClipboard(
       `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta name=ProgId content=Word.Document><style><!-- p.MsoNormal {margin:0cm;} --></style></head><body lang=EN-US>${body}</body></html>`,
     );
-  const item = (marker: string, text: string, cls: string, font = '') =>
-    `<p class=${cls} style='text-indent:-18.0pt;mso-list:l0 level1 lfo1'><![if !supportLists]><span style='${font}'><span style='mso-list:Ignore'>${marker}<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; </span></span></span><![endif]>${text}<o:p></o:p></p>`;
 
   it('keeps headings, bold, italic and links, and drops Word’s own markup', () => {
     const html = word(`<h1>Report<o:p></o:p></h1><p class=MsoNormal><b>Bold</b> and <i>italic</i> and <a href="https://example.com/">a link</a><o:p></o:p></p>`);
     expect(htmlToMarkdown(html)).toBe('# Report\n\n**Bold** and *italic* and [a link](https://example.com/)');
-  });
-
-  it('keeps bulleted and numbered lists as lists', () => {
-    const bullets = word(item('·', 'First', 'MsoListParagraphCxSpFirst', 'font-family:Symbol') + item('·', 'Second', 'MsoListParagraphCxSpLast', 'font-family:Symbol'));
-    expect(htmlToMarkdown(bullets)).toBe('- First\n- Second');
-    const numbers = word(item('1.', 'One', 'MsoListParagraphCxSpFirst') + item('2.', 'Two', 'MsoListParagraphCxSpLast'));
-    expect(htmlToMarkdown(numbers)).toBe('1. One\n2. Two');
   });
 
   it('turns a Word table into a pipe table', () => {

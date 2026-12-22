@@ -23,9 +23,8 @@ async function load() {
   vi.doMock('../../src/lib/api', () => ({
     ApiError: FakeApiError,
     NetworkError: FakeNetworkError,
-    currentCodec: () => null,
-    currentKeyGen: () => 0,
-    libraryEncrypted: () => false,
+    // Unlocked: what's sent is encrypted (api.saveSettings, a stand-in here).
+    currentCodec: () => ({}),
     api: { saveSettings: (...a: unknown[]) => saveSettings(...a), openSettings: (...a: unknown[]) => openSettings(...a) },
   }));
   settings = await import('../../src/lib/settings');
@@ -60,22 +59,20 @@ afterEach(() => {
 });
 
 describe('settings saved by earlier versions', () => {
-  it('carry over: the old font setting, a retired accent and the old default names', async () => {
-    localStorage.setItem('kb.settings', JSON.stringify({ editorFont: 'serif', accent: 'blue', workspaceName: 'Knowledgebase', fontSize: 18 }));
+  it('carry over: the old font setting; ones this version no longer has are ignored', async () => {
+    localStorage.setItem('kb.settings', JSON.stringify({ editorFont: 'serif', accent: 'rose', workspaceName: 'Knowledgebase', defaultMode: 'split', fontSize: 18 }));
     await load();
-    expect(settings.useSettings.getState()).toMatchObject({ noteFont: 'serif', accent: 'iris', workspaceName: 'Lumen', fontSize: 18 });
-    localStorage.setItem('kb.settings', JSON.stringify({ workspaceName: 'Constella' }));
+    expect(settings.useSettings.getState()).toMatchObject({ noteFont: 'serif', fontSize: 18 });
+    for (const gone of ['accent', 'workspaceName', 'defaultMode']) expect(settings.useSettings.getState()).not.toHaveProperty(gone);
+    localStorage.setItem('kb.settings', JSON.stringify({ noteFont: 'mono', editorFont: 'serif' }));
     await load();
-    expect(settings.useSettings.getState().workspaceName).toBe('Lumen');
-    localStorage.setItem('kb.settings', JSON.stringify({ workspaceName: 'My notes', noteFont: 'mono', editorFont: 'serif' }));
-    await load();
-    expect(settings.useSettings.getState()).toMatchObject({ workspaceName: 'My notes', noteFont: 'mono' });
+    expect(settings.useSettings.getState()).toMatchObject({ noteFont: 'mono' });
   });
 
   it('that can’t be read give the defaults', async () => {
     localStorage.setItem('kb.settings', '{not json');
     await load();
-    expect(settings.useSettings.getState()).toMatchObject({ theme: 'system', accent: 'iris', fontSize: 16, autoLockMinutes: 0 });
+    expect(settings.useSettings.getState()).toMatchObject({ theme: 'system', noteFont: 'sans', fontSize: 16, autoLockMinutes: 0 });
   });
 });
 
@@ -97,14 +94,14 @@ describe('changing a setting', () => {
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new DOMException('full', 'QuotaExceededError');
     });
-    expect(() => settings.useSettings.getState().update({ accent: 'teal' })).not.toThrow();
-    expect(settings.useSettings.getState().accent).toBe('teal');
+    expect(() => settings.useSettings.getState().update({ noteFont: 'serif' })).not.toThrow();
+    expect(settings.useSettings.getState().noteFont).toBe('serif');
   });
 
   it('made in another tab applies here too, without this tab sending it to other devices again', async () => {
-    localStorage.setItem('kb.settings', JSON.stringify({ theme: 'dark', accent: 'rose' }));
+    localStorage.setItem('kb.settings', JSON.stringify({ theme: 'dark', noteFont: 'mono' }));
     window.dispatchEvent(new StorageEvent('storage', { key: 'kb.settings' }));
-    expect(settings.useSettings.getState()).toMatchObject({ theme: 'dark', accent: 'rose' });
+    expect(settings.useSettings.getState()).toMatchObject({ theme: 'dark', noteFont: 'mono' });
     expect(stamp()).toBeNull();
     await vi.advanceTimersByTimeAsync(2000);
     expect(saveSettings).not.toHaveBeenCalled();
@@ -115,35 +112,19 @@ describe('changing a setting', () => {
   });
 });
 
-describe('saved searches', () => {
-  it('go to other devices with the rest', async () => {
-    settings.useSettings.getState().update({ savedSearches: [{ id: 'ss1', name: 'Budgets', query: 'budget' }] });
-    await vi.advanceTimersByTimeAsync(1600);
-    expect(JSON.parse(saveSettings.mock.calls[0][0] as string).savedSearches).toEqual([{ id: 'ss1', name: 'Budgets', query: 'budget' }]);
-  });
-
-  it('keep only what fits: a usable id, a name, at least two characters to look for, at most 50', () => {
-    const many = Array.from({ length: 60 }, (_, i) => ({ id: `s${i}`, name: `S${i}`, query: 'tag:x' }));
-    expect(settings.validSettings({ savedSearches: many }).savedSearches).toHaveLength(50);
-    expect(
-      settings.validSettings({
-        savedSearches: [
-          { id: 'ok', name: '  Trimmed  ', query: '  is:pinned  ' },
-          { id: 'ok', name: 'Same id again', query: 'x y' },
-          { id: 'bad id!', name: 'Bad id', query: 'x y' },
-          { id: 'noname', name: '   ', query: 'x y' },
-          { id: 'short', name: 'Short', query: 'x' },
-          { id: 'long', name: 'N'.repeat(100), query: 'q'.repeat(900) },
-          'not an object',
-          null,
-          { id: 7, name: 'Number id', query: 'x y' },
-        ],
-      }).savedSearches,
-    ).toEqual([
-      { id: 'ok', name: 'Trimmed', query: 'is:pinned' },
-      { id: 'long', name: 'N'.repeat(60), query: 'q'.repeat(500) },
-    ]);
-    expect(settings.validSettings({ savedSearches: 'tag:x' }).savedSearches).toBeUndefined();
+describe('settings of features since removed', () => {
+  it('are ignored, kept here or arriving from another device, and saved searches’ own key goes', async () => {
+    const lawyer = [{ id: 'ss1', name: 'Lawyer', query: 'tag:divorce' }];
+    localStorage.setItem('kb.saved-searches', JSON.stringify(lawyer));
+    localStorage.setItem('kb.settings', JSON.stringify({ sort: 'created', sortReverse: true, searchHere: true, accent: 'teal', noteFont: 'mono' }));
+    await load();
+    expect(localStorage.getItem('kb.saved-searches')).toBeNull();
+    // Sorted by date created: by last edited now.
+    expect(settings.useSettings.getState()).toMatchObject({ sort: 'updated', noteFont: 'mono' });
+    await sync.receiveSettings({ at: 50, enc: true, data: JSON.stringify({ savedSearches: lawyer, sortReverse: true, sort: 'title' }), kgen: 0 });
+    expect(settings.useSettings.getState().sort).toBe('title');
+    for (const gone of ['savedSearches', 'sortReverse', 'searchHere', 'accent']) expect(settings.useSettings.getState()).not.toHaveProperty(gone);
+    expect(localStorage.getItem('kb.saved-searches')).toBeNull();
   });
 });
 
@@ -174,14 +155,14 @@ describe('the system theme', () => {
 describe('sending settings to other devices', () => {
   it('a change goes a moment later, in one save', async () => {
     settings.useSettings.getState().update({ theme: 'dark' });
-    settings.useSettings.getState().update({ accent: 'green' });
-    expect(stamp().dirty.sort()).toEqual(['accent', 'theme']);
+    settings.useSettings.getState().update({ noteFont: 'serif' });
+    expect(stamp().unsent).toBe(true);
     await vi.advanceTimersByTimeAsync(1400);
     expect(saveSettings).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(200);
     expect(saveSettings).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(saveSettings.mock.calls[0][0] as string)).toMatchObject({ theme: 'dark', accent: 'green' });
-    expect(stamp()).toEqual({ at: 110, dirty: [] });
+    expect(JSON.parse(saveSettings.mock.calls[0][0] as string)).toMatchObject({ theme: 'dark', noteFont: 'serif' });
+    expect(stamp()).toEqual({ at: 110, unsent: false });
   });
 
   it('a per-device setting is never sent', async () => {
@@ -191,14 +172,13 @@ describe('sending settings to other devices', () => {
   });
 
   it('nothing happens with a server too old to keep settings', async () => {
-    await sync.receiveSettings(undefined, false);
+    await sync.receiveSettings(undefined);
     expect(saveSettings).not.toHaveBeenCalled();
   });
 
   it('settings stored as something other than JSON are replaced with this device’s', async () => {
-    await sync.receiveSettings({ at: 50, enc: false, data: 'not json at all', kgen: 0 }, false);
+    await sync.receiveSettings({ at: 50, enc: true, data: 'not json at all', kgen: 0 });
     expect(saveSettings).toHaveBeenCalledTimes(1);
-    expect(saveSettings.mock.calls[0][1]).toBe(0);
   });
 
   it('another device’s save read while this device’s own save landed isn’t taken over it', async () => {
@@ -208,7 +188,7 @@ describe('sending settings to other devices', () => {
       localStorage.setItem('kb.settings.sync', JSON.stringify({ at: 80, dirty: [] }));
       return s.data;
     });
-    await sync.receiveSettings({ at: 60, enc: false, data: JSON.stringify({ theme: 'dark' }), kgen: 0 }, false);
+    await sync.receiveSettings({ at: 60, enc: true, data: JSON.stringify({ theme: 'dark' }), kgen: 0 });
     expect(settings.useSettings.getState().theme).toBe('system');
     expect(stamp().at).toBe(80);
   });
@@ -219,12 +199,12 @@ describe('sending settings to other devices', () => {
     settings.useSettings.getState().update({ theme: 'dark' });
     await vi.advanceTimersByTimeAsync(1600);
     expect(warn).toHaveBeenCalledWith('Settings not synced', expect.any(TypeError));
-    expect(stamp().dirty).toEqual(['theme']);
+    expect(stamp().unsent).toBe(true);
     // Offline or refused: quietly kept for the next refresh.
     warn.mockClear();
     saveSettings.mockRejectedValueOnce(new FakeNetworkError('offline'));
-    await sync.receiveSettings({ at: 0, enc: false, data: '{}', kgen: 0 }, false);
+    await sync.receiveSettings({ at: 0, enc: true, data: '{}', kgen: 0 });
     expect(warn).not.toHaveBeenCalled();
-    expect(stamp().dirty).toEqual(['theme']);
+    expect(stamp().unsent).toBe(true);
   });
 });

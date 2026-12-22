@@ -9,8 +9,9 @@ export function newId(length = 14): string {
 
 export const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 
+/** Ids key plain objects on the device, so "__proto__" (would replace the prototype) and the like are refused. */
 export function isId(value: unknown): value is string {
-  return typeof value === 'string' && ID_RE.test(value);
+  return typeof value === 'string' && ID_RE.test(value) && !Object.hasOwn(Object.prototype, value);
 }
 
 export class HttpError extends Error {
@@ -27,27 +28,52 @@ export function assert(condition: unknown, status: number, code: string, message
   if (!condition) throw new HttpError(status, code, message);
 }
 
+// A Cloudflare free-tier daily allowance used up (D1 rows, KV writes) resets at 00:00 UTC, so a retry
+// before then only fails again: the app is told when to come back.
+const DAILY_LIMIT = /\b(?:daily|for the day|per day|free tier)\b/i;
+const OVER = /exceed|limit/i;
+
+export const QUOTA_MESSAGE = 'Lumen has used up one of Cloudflare’s free daily allowances. It resets at midnight UTC.';
+
+export function isDailyQuota(err: unknown): boolean {
+  const text = err instanceof Error ? err.message : String(err);
+  return DAILY_LIMIT.test(text) && OVER.test(text);
+}
+
+/** The next 00:00 UTC, and the seconds until then for Retry-After. */
+export function quotaReset(now = Date.now()): { resetAt: number; retryAfter: number } {
+  const d = new Date(now);
+  const resetAt = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+  return { resetAt, retryAfter: Math.max(1, Math.ceil((resetAt - now) / 1000)) };
+}
+
 /** D1 rows are limited to ~2 MB; keep note bodies well below that. */
 export const MAX_CONTENT_BYTES = 1_800_000;
 
-/** Whether `s` takes at most `limit` bytes as UTF-8. */
-export function fitsBytes(s: string, limit: number): boolean {
-  // Fast paths: every UTF-16 unit is 1 to 3 bytes of UTF-8.
-  if (s.length * 3 <= limit) return true;
-  if (s.length > limit) return false;
-  return new TextEncoder().encode(s).length <= limit;
-}
+/** Text a page of notes or versions carries at most (but always one row): 50 snapshots of a large note would pass the Worker's 128 MB. */
+export const PAGE_TEXT = 8_000_000;
 
-export { cleanTags, cleanTitle, makeExcerpt, makeInfo } from '../shared/noteText';
-
-export function safeFileName(name: string): string {
-  const cleaned = name
-    .normalize('NFKD')
-    .replace(/[^\w.\- ]+/g, '')
-    .trim()
-    .replace(/\s+/g, '-')
-    .slice(0, 120);
-  return cleaned || 'file';
+/**
+ * A page of what `select` finds (ordered by `key`, which it selects along with `content`), at most `limit` rows
+ * and cut once their text passes PAGE_TEXT. `next` is the `key` to carry on after, null at the end.
+ */
+export async function textPage<T extends { content: string }>(
+  db: D1Database,
+  key: 'id' | 'seq',
+  select: string,
+  binds: unknown[],
+  limit: number,
+): Promise<{ rows: T[]; next: number | null }> {
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM (SELECT *, SUM(length(content)) OVER (ORDER BY ${key} ROWS UNBOUNDED PRECEDING) AS page_text
+       FROM (${select} ORDER BY ${key} LIMIT ?)) WHERE page_text - length(content) < ${PAGE_TEXT} ORDER BY ${key}`,
+    )
+    .bind(...binds, limit)
+    .all<T & { page_text: number }>();
+  const last = results.at(-1) as (T & { page_text: number } & Record<string, number>) | undefined;
+  const more = !!last && (results.length === limit || last.page_text >= PAGE_TEXT);
+  return { rows: results.map(({ page_text: _p, ...row }) => row as unknown as T), next: more ? last[key] : null };
 }
 
 export interface NoteRow {
@@ -70,11 +96,9 @@ export interface NoteRow {
   sealed: string;
   /** The key generation its ciphertext was written under (see the keyring). */
   kgen?: number;
-  /** JSON array of the ids of the last saves that changed its text (see migration 6). */
-  saves?: string;
 }
 
-export type NoteMeta = Omit<NoteRow, 'seq' | 'content' | 'tags' | 'pinned' | 'info' | 'enc' | 'sealed' | 'saves'> & {
+export type NoteMeta = Omit<NoteRow, 'seq' | 'content' | 'tags' | 'pinned' | 'info' | 'enc' | 'sealed'> & {
   tags: string[];
   pinned: boolean;
   info: Record<string, unknown>;
@@ -114,9 +138,8 @@ export const META_COLUMNS =
 /* ------------------------------------------------- end-to-end encryption --- */
 
 /**
- * Ciphertext as the app writes it: "e1:" and base64url (a 12-byte IV, then AES-GCM output). The
- * Worker never decrypts anything; it only checks the shape, so plaintext can't be stored by mistake
- * in a place meant for ciphertext.
+ * "e1:" + base64url(12-byte IV, AES-GCM output). The Worker never decrypts; it checks the shape so
+ * plaintext can't be stored by mistake where ciphertext belongs.
  */
 const CIPHER_RE = /^e1:[A-Za-z0-9_-]{38,}$/;
 
@@ -150,65 +173,4 @@ export function parseSealed(value: string | null | undefined): Sealed {
   } catch {
     return {};
   }
-}
-
-/**
- * True once the library has a keyring, or holds anything encrypted: from then on, note text and folder
- * names are only stored encrypted. Encrypted rows count too, so removing the keyring row can't turn
- * encryption off and let new notes be stored readable.
- */
-export async function encryptionOn(db: D1Database): Promise<boolean> {
-  const row = await db
-    .prepare(
-      'SELECT EXISTS (SELECT 1 FROM keyring) OR EXISTS (SELECT 1 FROM notes WHERE enc = 1) OR EXISTS (SELECT 1 FROM folders WHERE enc = 1) AS on_',
-    )
-    .first<{ on_: number }>();
-  return !!row?.on_;
-}
-
-/**
- * Turn free text into a safe FTS5 query: every word becomes a quoted prefix term, "words in quotes"
- * a phrase, and a word or phrase after "-" something to leave out (once there's something to find).
- */
-export function ftsQuery(input: string): string | null {
-  const find: string[] = [];
-  const leave: string[] = [];
-  const token = /(-?)(?:"([^"]*)"?|(\S+))/g;
-  const text = input.replace(/[\u0000-\u001f]/g, ' ');
-  let m: RegExpExecArray | null;
-  while ((m = token.exec(text)) && find.length + leave.length < 12) {
-    const not = m[1] === '-';
-    let term: string;
-    if (m[2] !== undefined) {
-      const phrase = m[2].replace(/\s+/g, ' ').trim();
-      if (!phrase) continue;
-      term = `"${phrase}"`;
-    } else {
-      const word = m[3].replace(/^#/, '').replace(/"/g, '').trim();
-      // Punctuation on its own ("-", "*") finds nothing.
-      if (!/[\p{L}\p{N}]/u.test(word)) continue;
-      term = `"${word}"*`;
-    }
-    (not ? leave : find).push(term);
-  }
-  if (!find.length) return null;
-  return [find.join(' '), ...leave.map((t) => `NOT ${t}`)].join(' ');
-}
-
-/**
- * The one range of bytes a Range header asks for ("bytes=0-1023", "bytes=500-", "bytes=-500"), within
- * `size`. Null to send the whole file: no header, or one asking for several ranges or not understood
- * (RFC 9110 says to ignore those). 'unsatisfiable' when it starts past the end.
- */
-export function byteRange(header: string | undefined, size: number): { start: number; end: number } | 'unsatisfiable' | null {
-  const m = header ? /^bytes=(\d*)-(\d*)$/.exec(header.trim()) : null;
-  if (!m || (!m[1] && !m[2]) || size <= 0) return null;
-  if (!m[1]) {
-    const last = Number(m[2]);
-    return last === 0 ? 'unsatisfiable' : { start: Math.max(0, size - last), end: size - 1 };
-  }
-  const start = Number(m[1]);
-  if (m[2] && Number(m[2]) < start) return null;
-  if (start >= size) return 'unsatisfiable';
-  return { start, end: m[2] ? Math.min(Number(m[2]), size - 1) : size - 1 };
 }

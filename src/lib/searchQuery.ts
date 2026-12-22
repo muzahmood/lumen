@@ -59,7 +59,8 @@ export function parseQuery(input: string): ParsedQuery {
   const out: ParsedQuery = { words: [], phrases: [], without: [], filters: [] };
   // -?  then key:"quoted" | key:value | "phrase" | word
   const token = /(-?)(?:([A-Za-z]+):"([^"]*)"?|"([^"]*)"?|(\S+))/g;
-  const text = input.replace(/[\u0000-\u001f]/g, ' ').slice(0, 300);
+  // Curly quotes (a phone's smart punctuation) quote as straight ones do.
+  const text = input.replace(/[\u0000-\u001f]/g, ' ').replace(/[\u201c\u201d\u201e]/g, '"').slice(0, 300);
   let m: RegExpExecArray | null;
   while ((m = token.exec(text))) {
     const not = m[1] === '-';
@@ -95,14 +96,25 @@ export function parseQuery(input: string): ParsedQuery {
   return out;
 }
 
+/** Whether a word in `text` starts with `w` (both already `loose`). */
+export function hasWordStart(text: string, w: string): boolean {
+  for (let i = text.indexOf(w); i !== -1; i = text.indexOf(w, i + 1)) if (i === 0 || !/[\p{L}\p{N}_]/u.test(text[i - 1])) return true;
+  return false;
+}
+
+/** The line (from 0) a search found `text` by: the first with everything looked for, else with any of it; null if neither. */
+export function matchLine(text: string, q: string): number | null {
+  const { words, phrases } = parseQuery(q);
+  const terms = [...words, ...phrases].map(loose);
+  if (!terms.length) return null;
+  const lines = text.split('\n').map(loose);
+  const all = lines.findIndex((line) => terms.every((t) => hasWordStart(line, t)));
+  const at = all >= 0 ? all : lines.findIndex((line) => terms.some((t) => hasWordStart(line, t)));
+  return at >= 0 ? at : null;
+}
+
 export const hasText = (q: ParsedQuery) => q.words.length > 0 || q.phrases.length > 0;
 export const isEmpty = (q: ParsedQuery) => !hasText(q) && !q.without.length && !q.filters.length;
-
-/** The text part, for the server's full-text search: word "a phrase" -word -"a phrase". */
-export function serverText(q: ParsedQuery): string {
-  const quote = (s: string) => (/\s/.test(s) ? `"${s}"` : s);
-  return [...q.words, ...q.phrases.map((p) => `"${p}"`), ...q.without.map((w) => `-${quote(w)}`)].join(' ');
-}
 
 /** Each folder's path of names from the top, "Projects/Clients/Acme", compared loosely. */
 function folderPaths(folders: Folder[]): Map<string, string> {
@@ -146,7 +158,7 @@ export interface FilterContext {
   isTemplate: (n: NoteMeta) => boolean;
 }
 
-/** Whether a note passes every filter (and the extra `scope`, if given), from what the note list knows of it. */
+/** Whether a note passes every filter, from what the note list knows of it. */
 export function noteFilter(q: ParsedQuery, ctx: FilterContext): (n: NoteMeta) => boolean {
   const checks = q.filters.map((f) => {
     let test: (n: NoteMeta) => boolean;

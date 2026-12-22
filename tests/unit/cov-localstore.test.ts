@@ -44,13 +44,11 @@ describe('reading and writing the copy', () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  it('keeps small values beside the notes, and clearing empties both', async () => {
+  it('keeps small values beside the notes', async () => {
     await local.setMeta('gen', 2);
     await local.putMany([note('a1')]);
     expect(await local.getMeta('gen')).toBe(2);
-    await local.clearAll();
-    expect(await local.getMeta('gen')).toBeUndefined();
-    expect(await local.readAll()).toEqual([]);
+    expect((await local.readAll()).map((n) => n.id)).toEqual(['a1']);
   });
 
   it('lets another tab delete the database (signing out), then starts a new one when needed', async () => {
@@ -81,7 +79,6 @@ describe('a browser without a usable IndexedDB', () => {
     expect(await local.readOne('a1')).toBeNull();
     await expect(local.putMany([note('a1')])).resolves.toBeUndefined();
     await expect(local.removeMany(['a1'])).resolves.toBeUndefined();
-    await expect(local.clearAll()).resolves.toBeUndefined();
     await expect(local.setMeta('gen', 1)).resolves.toBeUndefined();
     expect(await local.getMeta('gen')).toBeUndefined();
     await expect(local.deleteLocalNotes()).resolves.toBeUndefined();
@@ -136,5 +133,43 @@ describe('a browser without a usable IndexedDB', () => {
       throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
     });
     await expectNothingThrows();
+  });
+});
+
+describe('a connection the browser drops', () => {
+  // (Tests above leave a "storage full" in place.)
+  beforeEach(() => vi.restoreAllMocks());
+  afterEach(() => vi.restoreAllMocks());
+
+  it('is opened again on the next call (Safari drops it when an installed app comes back), not left failing', async () => {
+    await local.putMany([note('n1')]);
+    // The connection is gone: the next transaction on it throws, as Safari's does.
+    const real = IDBDatabase.prototype.transaction;
+    let lost = true;
+    vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, ...args: Parameters<IDBDatabase['transaction']>) {
+      if (lost) {
+        lost = false;
+        throw new DOMException('Connection to Indexed Database server lost.', 'InvalidStateError');
+      }
+      return real.apply(this, args);
+    });
+    expect((await local.readOne('n1'))?.id).toBe('n1');
+    await local.putMany([note('n2')]);
+    expect((await local.readAll()).map((r) => r.id).sort()).toEqual(['n1', 'n2']);
+  });
+
+  it('a database that wouldn’t open is tried again after a while', async () => {
+    const open = vi.spyOn(indexedDB, 'open').mockImplementation(() => {
+      throw new DOMException('Refused', 'UnknownError');
+    });
+    expect(await local.readAll()).toEqual([]);
+    open.mockRestore();
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 11_000 });
+    try {
+      await local.putMany([note('n3')]);
+      expect((await local.readAll()).map((r) => r.id)).toEqual(['n3']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,12 +1,6 @@
 /**
- * Cloudflare Access JWT verification.
- *
- * Every request that reaches this Worker through Cloudflare Access carries a
- * signed token (the Cf-Access-Jwt-Assertion header and the CF_Authorization
- * cookie). The Worker checks that token itself on every request, so nothing is
- * served on a hostname Access doesn't cover, even by mistake. (Cloudflare's
- * ctx.access isn't available to Workers that serve static assets, so it can't
- * be relied on here.)
+ * Cloudflare Access JWT verification, done on every request so nothing is served on a hostname Access
+ * doesn't cover. (ctx.access isn't available to Workers that serve static assets.)
  */
 
 interface AccessJwk {
@@ -45,7 +39,6 @@ export function normalizeTeamDomain(value: string | undefined | null): string | 
   return TEAM_RE.test(v) ? v : null;
 }
 
-/** Splits a comma- or space-separated setting into trimmed, non-empty values. */
 export function parseList(value: string | undefined | null): string[] {
   return (value ?? '')
     .split(/[\s,]+/)
@@ -66,13 +59,9 @@ function decodeJson<T>(segment: string): T {
   return JSON.parse(new TextDecoder().decode(base64UrlToBytes(segment))) as T;
 }
 
-/**
- * Keys from a refresh that's due go on being used this long when the refresh fails (Access's key
- * endpoint down, a network blip), rather than every request being refused until it's back. Access
- * rotates its keys every few weeks and keeps the old ones published meanwhile, so a day is safe.
- */
+/** Held keys keep working this long if a refresh fails; Access keeps old keys published for weeks, so a day is safe. */
 const STALE_KEYS_OK_MS = 24 * 60 * 60 * 1000;
-/** After a refresh fails, the next one waits this long: not every request fetches (and fails) again. */
+/** After a failed refresh, so not every request fetches (and fails) again. */
 const RETRY_AFTER_FAILURE_MS = 30 * 1000;
 let lastFailure = 0;
 
@@ -114,11 +103,7 @@ async function loadKeys(domain: string, force: boolean): Promise<Map<string, Cry
   }
 }
 
-/**
- * Verifies an Access token: RS256 signature from the team's published keys, an
- * issuer equal to the team domain, an unexpired exp, and an aud matching one of
- * the configured Access applications. Throws on any failure.
- */
+/** Throws on any failure. */
 export async function verifyAccessJwt(token: string, teamDomain: string, audiences: string[]): Promise<AccessPayload> {
   const domain = normalizeTeamDomain(teamDomain);
   if (!domain) throw new Error('Invalid team domain');
@@ -173,9 +158,7 @@ export function readAccessToken(req: Request): string | null {
 /** Plain addresses only (no spaces, quotes or angle brackets), so nothing odd ends up on the setup page. */
 const EMAIL_RE = /^[^\s@<>"'&;,]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,63}$/i;
 
-/** True for something shaped like an Access application's Audience (AUD) tag. */
 export const isAudTag = (value: string) => AUD_RE.test(value);
-/** True for a plain email address (see EMAIL_RE). */
 export const isPlainEmail = (value: string) => EMAIL_RE.test(value);
 
 export interface SetupHint {
@@ -186,10 +169,8 @@ export interface SetupHint {
 }
 
 /**
- * Reads (without trusting) the team domain, AUD and email from a token, so the
- * setup page can show the owner exactly which values to set. Values are
- * format-checked so nothing odd ends up on the page. The page goes only to
- * whoever sent the token, so nothing is shown that they didn't send.
+ * Reads, without trusting, the values the setup page shows the owner to set. Format-checked so nothing
+ * odd reaches the page, which goes only to whoever sent the token.
  */
 export function unverifiedSetupHint(token: string | null): SetupHint {
   if (!token) return { team: null, aud: [], email: null };

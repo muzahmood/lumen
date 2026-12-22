@@ -48,8 +48,13 @@ function excalidrawFonts(): Plugin {
     },
     // Excalidraw always lists a public CDN (esm.sh) as a second source for every font. Point that
     // fallback at this app too, so the build contains no third-party font URLs at all.
+    // It also listens for `unload`, which Chrome no longer allows pages like this one (it says so in the
+    // console) and which keeps a page out of the back/forward cache: `pagehide` is when that happens now.
     transform(code, id) {
-      if (!id.includes('@excalidraw/excalidraw/dist/prod/') || !code.includes('ASSETS_FALLBACK_URL')) return null;
+      if (!id.includes('@excalidraw/excalidraw/dist/prod/')) return null;
+      const unloads = code.includes('window,"unload",');
+      if (unloads) code = code.replaceAll('window,"unload",', 'window,"pagehide",');
+      if (!code.includes('ASSETS_FALLBACK_URL')) return unloads ? { code, map: null } : null;
       const patched = code.replace(
         /"ASSETS_FALLBACK_URL",`https:\/\/esm\.sh\/[\s\S]*?\/dist\/prod\/`\)/,
         '"ASSETS_FALLBACK_URL",(typeof window<"u"?window.location.origin:"http://localhost")+"/excalidraw-assets/")',
@@ -71,8 +76,17 @@ function excalidrawFonts(): Plugin {
  */
 function swAssetList(): Plugin {
   const placeholder = 'const BUILD_ASSETS = null;';
+  const corePlaceholder = 'const CORE_ASSETS = null;';
+  /** The screens kept for offline use from the start, besides what the app opens with. */
+  const coreScreens = /[\\/]src[\\/]components[\\/](NoteView|CommandPalette|TasksView|SettingsDialog|HistoryDialog)\.tsx$/;
+  /**
+   * The interface's font, the name's, and KaTeX's (browsers all take the woff2 first), and KaTeX's styles,
+   * whose own chunk the build drops (its importer links the file directly).
+   */
+  const coreFiles = /^assets\/((geist-latin-wght-normal-|lumen-wordmark-|KaTeX_).*\.woff2|katex-[\w-]+\.css)$/;
   let outDir = 'dist';
   let assets: string[] = [];
+  let core: string[] = [];
   return {
     name: 'lumen-sw-assets',
     apply: 'build',
@@ -84,6 +98,24 @@ function swAssetList(): Plugin {
         .filter((f) => f.startsWith('assets/'))
         .map((f) => `/${f}`)
         .sort();
+      // What each of those loads with it (and its styles), the maths and code colours notes load on demand
+      // (src/lib/renderExtras.ts), and the fonts above.
+      const wanted = new Set<string>();
+      const add = (file: string) => {
+        const chunk = bundle[file];
+        if (wanted.has(file) || !chunk) return;
+        wanted.add(file);
+        if (chunk.type !== 'chunk') return;
+        chunk.imports.forEach(add);
+        const css = (chunk as typeof chunk & { viteMetadata?: { importedCss?: Set<string> } }).viteMetadata?.importedCss;
+        css?.forEach(add);
+      };
+      for (const [file, chunk] of Object.entries(bundle)) {
+        if (chunk.type === 'chunk' && (chunk.isEntry || (chunk.facadeModuleId && coreScreens.test(chunk.facadeModuleId)))) add(file);
+        else if (coreFiles.test(file)) add(file);
+        if (chunk.type === 'chunk' && chunk.moduleIds.some((id) => /[\\/]src[\\/]lib[\\/]renderExtras\.ts$/.test(id))) chunk.dynamicImports.forEach(add);
+      }
+      core = [...wanted].filter((f) => f.startsWith('assets/')).map((f) => `/${f}`).sort();
     },
     // After everything (including the copy of public/ and of Excalidraw's fonts) has been written.
     closeBundle() {
@@ -101,7 +133,9 @@ function swAssetList(): Plugin {
         return;
       }
       const list = `const BUILD_ASSETS = ${JSON.stringify(assets)};`;
-      writeFileSync(file, code.replace(placeholder, () => list));
+      const coreList = `const CORE_ASSETS = ${JSON.stringify(core)};`;
+      if (!code.includes(corePlaceholder) || !core.length) console.warn('lumen-sw-assets: CORE_ASSETS not written; the app is kept for offline use only as it’s used.');
+      writeFileSync(file, code.replace(placeholder, () => list).replace(corePlaceholder, () => (core.length ? coreList : corePlaceholder)));
     },
   };
 }

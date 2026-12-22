@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 /**
- * The app shell (src/App.tsx): what shows while the device checks its key, while the library is locked,
- * when it didn't load, and once it has (sidebar, list, and Home, a note or Tasks); the README's
+ * The app shell (src/App.tsx): what shows while the device checks its key, while the library is locked
+ * or not set up yet, when it didn't load, and once it has (sidebar, list, and Home, a note or Tasks); the README's
  * keyboard shortcuts (Ctrl/⌘ K, Ctrl/⌘ \, Ctrl/⌘ ,, Alt N, Esc); the offline and signed-out banners;
- * focus mode; the phone layout's bottom tab bar and drawer; the pane resizers; and a dialog that fails
- * to open. The library is encrypted and unlocked, as the owner keeps it; the note view and the big
+ * the phone layout's bottom tab bar and drawer; the pane resizers; and a dialog that fails
+ * to open. The library is unlocked, as the owner keeps it; the note view and the big
  * dialogs are stand-ins here (they have tests of their own).
  */
 import React from 'react';
@@ -29,14 +29,22 @@ vi.mock('../../src/components/SettingsDialog', () => ({
 vi.mock('../../src/lib/vault', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../../src/lib/vault')>();
   // The device's key is the test's (see boot): the vault's state is set by each test.
-  return { ...mod, initVault: vi.fn(async () => mod.useVault.getState().state), noticeEncryption: vi.fn() };
+  return { ...mod, initVault: vi.fn(async () => mod.useVault.getState().state) };
 });
+const reloadOnce = vi.hoisted(() => vi.fn(() => true));
+vi.mock('../../src/lib/recovery', async (importOriginal) => ({ ...(await importOriginal<object>()), reloadOnce }));
 
 import {
   allByRole,
   boot,
   byRole,
   click,
+  contextMenu,
+  focus,
+  focused,
+  frame,
+  goOffline,
+  menuLabels,
   press,
   queryByRole,
   queryByText,
@@ -110,6 +118,16 @@ describe('before the library is shown', () => {
     expect(server.requests('GET', '/api/bootstrap')).toHaveLength(0);
   });
 
+  it('asks for a new library to be set up first, and loads nothing', async () => {
+    await teardown();
+    await start({ vault: 'off' });
+    await render(<App />);
+    await settle();
+    expect(byRole('heading', 'Set up encryption')).toBeTruthy();
+    expect(queryByRole('navigation', 'Library')).toBeNull();
+    expect(server.requests('GET', '/api/bootstrap')).toHaveLength(0);
+  });
+
   it('loads the library once unlocked, its titles decrypted here', async () => {
     await teardown();
     await start({ vault: 'locked' });
@@ -138,11 +156,30 @@ describe('before the library is shown', () => {
     expect(byRole('button', 'Sign in again')).toBeTruthy();
   });
 
-  it('encrypts what’s left unencrypted before showing the library', async () => {
+  it('goes straight to signing in when the session turns out to have ended as Lumen opens, unless it’s in use already', async () => {
+    server.intercept = (req) => (req.path === '/api/bootstrap' ? new Response('<html>Sign in</html>', { status: 200, headers: { 'content-type': 'text/html' } }) : undefined);
+    const activation = { hasBeenActive: true };
+    Object.defineProperty(navigator, 'userActivation', { configurable: true, value: activation });
+    try {
+      reloadOnce.mockClear();
+      const { unmount } = await show();
+      expect(state().authExpired).toBe(true);
+      expect(reloadOnce).not.toHaveBeenCalled();
+      await unmount();
+      activation.hasBeenActive = false;
+      await show();
+      expect(reloadOnce).toHaveBeenCalledTimes(1);
+    } finally {
+      Reflect.deleteProperty(navigator, 'userActivation');
+    }
+  });
+
+  it('only offers it once the session ends later on', async () => {
+    reloadOnce.mockClear();
     await show();
-    await setApp({ encryption: { on: true, pending: 3, rekey: 0, attachments: 0 } });
-    expect(queryByRole('navigation', 'Library')).toBeNull();
-    expect(allByRole('heading').length).toBeGreaterThan(0);
+    await setApp({ authExpired: true });
+    expect(reloadOnce).not.toHaveBeenCalled();
+    expect(byRole('button', 'Sign in again')).toBeTruthy();
   });
 });
 
@@ -158,13 +195,11 @@ describe('the library', () => {
     expect(textOf(document.querySelector('.list-pane'))).toContain('Plan');
   });
 
-  it('opens a new, empty library with the guide note', async () => {
+  it('opens a new, empty library as it is: no note is made for it', async () => {
     await setApp({ notes: {} });
     await show();
-    const notes = Object.values(state().notes);
-    expect(notes).toHaveLength(1);
-    expect(notes[0]).toMatchObject({ pinned: true, tags: ['guide'] });
-    expect(server.requests('POST', '/api/notes')[0].body!.enc).toBe(true);
+    expect(state().notes).toEqual({});
+    expect(server.requests('POST', '/api/notes')).toEqual([]);
   });
 
   it('shows the open note in the main pane, and Tasks at /tasks', async () => {
@@ -175,8 +210,7 @@ describe('the library', () => {
     await until(() => expect(textOf(main())).toBe('Note a'));
     expect(app()!.classList.contains('has-note')).toBe(true);
     h.store.openTasks();
-    await settle();
-    expect(main()!.querySelector('[aria-label="Tasks"]')).not.toBeNull();
+    await until(() => expect(main()!.querySelector('[aria-label="Tasks"]')).not.toBeNull());
     h.store.goHome();
     await settle();
     expect(main()!.querySelector('[aria-label="Home"]')).not.toBeNull();
@@ -196,14 +230,105 @@ describe('the library', () => {
     await until(() => expect(textOf(main())).toBe('Note a'));
   });
 
-  it('applies the theme and accent to the page', async () => {
+  it('applies the theme to the page', async () => {
     await show();
-    await setSettings({ theme: 'dark', accent: 'green' });
+    await setSettings({ theme: 'dark' });
     expect(document.documentElement.dataset.theme).toBe('dark');
-    expect(document.documentElement.style.getPropertyValue('--accent')).toBe('#62BF97');
     await setSettings({ theme: 'light' });
     expect(document.documentElement.dataset.theme).toBe('light');
-    expect(document.documentElement.style.getPropertyValue('--accent')).toBe('#1F6B50');
+  });
+
+  it('redraws nothing for a setting it doesn’t show: not the sidebar and note list with the rest', async () => {
+    await seedNote('a', { title: 'Plan' });
+    const commits = vi.fn();
+    await render(
+      <React.Profiler id="app" onRender={commits}>
+        <App />
+      </React.Profiler>,
+    );
+    await settle(30);
+    commits.mockClear();
+    // Spell checking is the editor's alone (and the editor isn't open).
+    await setSettings({ spellcheck: false });
+    await settle();
+    expect(commits).not.toHaveBeenCalled();
+    // One the shell does show still applies.
+    await setSettings({ sidebarCollapsed: true });
+    expect(app()!.classList.contains('sidebar-collapsed')).toBe(true);
+  });
+});
+
+describe('the visible viewport (the on-screen keyboard)', () => {
+  /** A stand-in for window.visualViewport, which jsdom lacks. */
+  function viewport(init: { height: number; scale?: number; offsetTop?: number }) {
+    const vv = Object.assign(new EventTarget(), { width: 390, offsetLeft: 0, pageLeft: 0, pageTop: 0, scale: 1, offsetTop: 0, ...init });
+    Object.defineProperty(window, 'visualViewport', { value: vv, configurable: true });
+    return vv;
+  }
+  afterEach(() => {
+    delete (window as { visualViewport?: unknown }).visualViewport;
+    document.documentElement.classList.remove('keyboard-open');
+  });
+
+  it('follows the keyboard, but not a pinch-zoom: the layout and the tab bar stay, and panning isn’t pulled back', async () => {
+    const vv = viewport({ height: window.innerHeight });
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
+    await show();
+    const height = () => document.documentElement.style.getPropertyValue('--app-height');
+    expect(height()).toBe(`${window.innerHeight}px`);
+    // The keyboard comes up.
+    vv.height = window.innerHeight - 300;
+    await (await import('react')).act(async () => void vv.dispatchEvent(new Event('resize')));
+    expect(height()).toBe(`${window.innerHeight - 300}px`);
+    expect(document.documentElement.classList.contains('keyboard-open')).toBe(true);
+    vv.height = window.innerHeight;
+    await (await import('react')).act(async () => void vv.dispatchEvent(new Event('resize')));
+    expect(document.documentElement.classList.contains('keyboard-open')).toBe(false);
+    // Zoomed in two-fold and panned down: as much smaller as the keyboard made it, but it's a zoom.
+    Object.assign(vv, { scale: 2, height: window.innerHeight / 2, offsetTop: 200 });
+    await (await import('react')).act(async () => {
+      vv.dispatchEvent(new Event('resize'));
+      vv.dispatchEvent(new Event('scroll'));
+    });
+    expect(height()).toBe(`${window.innerHeight}px`);
+    expect(document.documentElement.classList.contains('keyboard-open')).toBe(false);
+    expect(scrollTo).not.toHaveBeenCalled();
+    // Back to full size, it follows again.
+    Object.assign(vv, { scale: 1, height: window.innerHeight - 280, offsetTop: 0 });
+    await (await import('react')).act(async () => void vv.dispatchEvent(new Event('resize')));
+    expect(height()).toBe(`${window.innerHeight - 280}px`);
+    scrollTo.mockRestore();
+  });
+
+  it('sees the keyboard on Android too, where the window shrinks with it, and only while typing', async () => {
+    const tall = window.innerHeight;
+    const own = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+    const vv = viewport({ height: tall });
+    /** The window and its visible part at `h` (Chrome's interactive-widget=resizes-content). */
+    const resize = async (h: number) => {
+      Object.defineProperty(window, 'innerHeight', { value: h, configurable: true });
+      vv.height = h;
+      await (await import('react')).act(async () => void vv.dispatchEvent(new Event('resize')));
+    };
+    const open = () => document.documentElement.classList.contains('keyboard-open');
+    await show();
+    const box = document.body.appendChild(document.createElement('input'));
+    try {
+      box.focus();
+      await resize(tall - 300);
+      expect(open()).toBe(true);
+      // Put away with the box still focused (the phone's Back).
+      await resize(tall);
+      expect(open()).toBe(false);
+      // A smaller window with nothing being typed into (split screen) isn't a keyboard.
+      box.blur();
+      await resize(tall - 300);
+      expect(open()).toBe(false);
+    } finally {
+      box.remove();
+      if (own) Object.defineProperty(window, 'innerHeight', own);
+      else delete (window as { innerHeight?: number }).innerHeight;
+    }
   });
 });
 
@@ -217,9 +342,12 @@ describe('keyboard shortcuts from the README', () => {
     expect(ev.defaultPrevented).toBe(true);
     expect(state().paletteOpen).toBe(true);
     expect(byRole('dialog', 'Search and commands')).toBeTruthy();
-    await press('K', { metaKey: true }, document.body);
+    await press('K', { ctrlKey: true }, document.body);
     expect(state().paletteOpen).toBe(false);
     await press('K', { ctrlKey: true, shiftKey: true }, document.body);
+    expect(state().paletteOpen).toBe(false);
+    // ⌘ (the Windows key here) isn't Ctrl.
+    expect((await press('k', { metaKey: true }, document.body)).defaultPrevented).toBe(false);
     expect(state().paletteOpen).toBe(false);
   });
 
@@ -228,8 +356,59 @@ describe('keyboard shortcuts from the README', () => {
     await press('\\', { ctrlKey: true }, document.body);
     expect(h.settings.useSettings.getState().sidebarCollapsed).toBe(true);
     expect(app()!.classList.contains('sidebar-collapsed')).toBe(true);
-    await press('\\', { metaKey: true }, document.body);
+    await press('\\', { ctrlKey: true }, document.body);
     expect(app()!.classList.contains('sidebar-collapsed')).toBe(false);
+  });
+
+  describe('on a Mac', () => {
+    beforeEach(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
+    afterEach(() => void delete (navigator as { platform?: string }).platform);
+
+    it('takes ⌘, and leaves Ctrl to the text field (Ctrl K deletes to the end of the line there)', async () => {
+      await show();
+      const field = document.createElement('textarea');
+      document.body.append(field);
+      const ctrl = await press('k', { ctrlKey: true }, field);
+      expect(ctrl.defaultPrevented).toBe(false);
+      expect(state().paletteOpen).toBe(false);
+      expect((await press('\\', { ctrlKey: true }, field)).defaultPrevented).toBe(false);
+      expect(h.settings.useSettings.getState().sidebarCollapsed).toBe(false);
+      expect((await press('k', { metaKey: true }, field)).defaultPrevented).toBe(true);
+      expect(state().paletteOpen).toBe(true);
+      await setApp({ paletteOpen: false });
+      await press('\\', { metaKey: true }, document.body);
+      expect(h.settings.useSettings.getState().sidebarCollapsed).toBe(true);
+      // Ctrl ⌘ K is neither.
+      await press('k', { metaKey: true, ctrlKey: true }, document.body);
+      expect(state().paletteOpen).toBe(false);
+      field.remove();
+    });
+  });
+
+  it('works on keyboards that type another script, by the key’s place: Ctrl K on a Russian or Arabic layout', async () => {
+    await show();
+    await press('л', { ctrlKey: true, code: 'KeyK' }, document.body);
+    expect(state().paletteOpen).toBe(true);
+    await press('ن', { ctrlKey: true, code: 'KeyK' }, document.body);
+    expect(state().paletteOpen).toBe(false);
+    // Ctrl , where a Russian keyboard has б, and Ctrl \ where Greek has its own letters.
+    await press('б', { ctrlKey: true, code: 'Comma' }, document.body);
+    await settle();
+    expect(state().settingsOpen).toBe(true);
+    await setApp({ settingsOpen: false });
+    await settle();
+    await press('ς', { ctrlKey: true, code: 'Backslash' }, document.body);
+    expect(h.settings.useSettings.getState().sidebarCollapsed).toBe(true);
+  });
+
+  it('keeps a Latin layout’s own letters: K on a Dvorak keyboard is K, wherever the key is', async () => {
+    await show();
+    // Dvorak's K is where QWERTY has V, and its T where QWERTY has K.
+    await press('k', { ctrlKey: true, code: 'KeyV' }, document.body);
+    expect(state().paletteOpen).toBe(true);
+    await setApp({ paletteOpen: false });
+    expect((await press('t', { ctrlKey: true, code: 'KeyK' }, document.body)).defaultPrevented).toBe(false);
+    expect(state().paletteOpen).toBe(false);
   });
 
   it('leaves the keyboard to a dialog that’s open: no switcher under it, no note behind it, no sidebar change', async () => {
@@ -246,6 +425,19 @@ describe('keyboard shortcuts from the README', () => {
     await press('n', { altKey: true }, document.activeElement ?? document.body);
     await settle();
     expect(Object.keys(state().notes)).toHaveLength(notesBefore);
+  });
+
+  it('shows the shortcuts for ?, but not while typing one', async () => {
+    await show();
+    const field = document.createElement('input');
+    document.body.append(field);
+    expect((await press('?', { shiftKey: true }, field)).defaultPrevented).toBe(false);
+    expect(state().settingsOpen).toBe(false);
+    field.remove();
+    expect((await press('?', { shiftKey: true }, document.body)).defaultPrevented).toBe(true);
+    await settle();
+    expect(state().settingsOpen).toBe(true);
+    await setApp({ settingsOpen: false });
   });
 
   it('lets AltGr type a backslash (Windows reports it as Ctrl Alt), in a text field and anywhere else', async () => {
@@ -275,14 +467,17 @@ describe('keyboard shortcuts from the README', () => {
     await show();
     await press('n', { altKey: true }, document.body);
     await settle();
-    expect(server.requests('POST', '/api/notes')).toHaveLength(1);
+    const first = state().noteId!;
+    expect(h.saver.isLocalNote(first)).toBe(true);
     await press('˜', { altKey: true, code: 'KeyN' }, document.body);
     await settle();
-    expect(server.requests('POST', '/api/notes')).toHaveLength(2);
+    const second = state().noteId!;
+    expect(second).not.toBe(first);
+    expect(h.saver.isLocalNote(second)).toBe(true);
     // Ctrl Alt N isn't Alt N.
     await press('n', { altKey: true, ctrlKey: true }, document.body);
     await settle();
-    expect(server.requests('POST', '/api/notes')).toHaveLength(2);
+    expect(state().noteId).toBe(second);
   });
 
   it('lets ⌥N type its letter in a text field on a Mac keyboard where it makes one', async () => {
@@ -298,13 +493,11 @@ describe('keyboard shortcuts from the README', () => {
     expect(server.requests('POST', '/api/notes')).toHaveLength(0);
   });
 
-  it('closes the drawer with Esc, then leaves focus mode', async () => {
+  it('closes the drawer with Esc', async () => {
     await show();
-    await setApp({ drawerOpen: true, focusMode: true });
+    await setApp({ drawerOpen: true });
     await press('Escape', {}, document.body);
-    expect(state()).toMatchObject({ drawerOpen: false, focusMode: true });
-    await press('Escape', {}, document.body);
-    expect(state().focusMode).toBe(false);
+    expect(state().drawerOpen).toBe(false);
   });
 
   it('leaves Esc to whatever is open on top (a dialog, the switcher) or already used it', async () => {
@@ -330,7 +523,7 @@ describe('keyboard shortcuts from the README', () => {
   });
 });
 
-describe('banners and focus mode', () => {
+describe('banners', () => {
   it('says when the device is offline, as a status', async () => {
     await show();
     expect(queryByText(/You’re offline/)).toBeNull();
@@ -345,14 +538,6 @@ describe('banners and focus mode', () => {
     expect(textOf(byRole('alert'))).toContain('Your Cloudflare Access session ended. Edits are kept on this device.');
     expect(queryByText(/You’re offline/)).toBeNull();
     expect(byRole('button', 'Sign in again')).toBeTruthy();
-  });
-
-  it('shows the way out of focus mode', async () => {
-    await show();
-    await setApp({ focusMode: true });
-    expect(app()!.classList.contains('focus-mode')).toBe(true);
-    await click(byRole('button', 'Exit focus'));
-    expect(state().focusMode).toBe(false);
   });
 });
 
@@ -375,6 +560,13 @@ describe('on a phone', () => {
     h.store.openNote('a');
     await settle();
     expect(tabbar()).toBeNull();
+  });
+
+  it('offers what else can be made when the + is held', async () => {
+    await show();
+    expect(await contextMenu(tab('New note'))).toBe(true);
+    expect(menuLabels()).toEqual(expect.arrayContaining(['Drawing', 'Diagram', 'Today’s journal', 'New template']));
+    expect(state().noteId).toBeNull();
   });
 
   it('moves between Home and Notes, and opens the switcher and the library drawer', async () => {
@@ -408,27 +600,78 @@ describe('on a phone', () => {
     await show();
     await click(tab('New note'));
     await settle();
-    expect(state().noteId).toBe(server.requests('POST', '/api/notes').at(-1)!.body!.id);
+    expect(h.saver.isLocalNote(state().noteId!)).toBe(true);
+  });
+
+  it('takes focus into the drawer, keeps Tab inside it, and gives it back to the Library tab after', async () => {
+    // jsdom lays nothing out, so every element would count as hidden to Tab (see focusables in ui.tsx).
+    const offsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetParent')!;
+    Object.defineProperty(HTMLElement.prototype, 'offsetParent', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.isConnected ? this.parentElement : null;
+      },
+    });
+    try {
+      await show();
+      const { focusables } = await import('../../src/components/ui');
+      const library = tab('Library');
+      await focus(library);
+      await click(library);
+      await frame();
+      expect(focused()).toBe('Close menu');
+      const drawer = document.querySelector<HTMLElement>('.sidebar-slot')!;
+      const stops = focusables(drawer);
+      stops.at(-1)!.focus();
+      expect((await press('Tab')).defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(stops[0]);
+      expect((await press('Tab', { shiftKey: true })).defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(stops.at(-1));
+      // Not from the page behind it either.
+      library.focus();
+      await press('Tab');
+      expect(drawer.contains(document.activeElement)).toBe(true);
+      await press('Escape');
+      expect(state().drawerOpen).toBe(false);
+      expect(document.activeElement).toBe(library);
+    } finally {
+      Object.defineProperty(HTMLElement.prototype, 'offsetParent', offsetParent);
+    }
   });
 
   it('says on the Library tab how many notes haven’t synced', async () => {
     await seedNote('a', { title: 'Shopping' });
     await show();
     expect(tab('Library').getAttribute('aria-label')).toBeNull();
-    server.intercept = (req) => (req.method === 'PATCH' ? Promise.reject(new TypeError('Failed to fetch')) : undefined);
-    h.saver.edit('a', { content: 'milk' }, 1);
-    await h.saver.flush('a');
-    await settle();
+    await goOffline(async () => {
+      h.saver.edit('a', { content: 'milk' }, 1);
+      await h.saver.flush('a');
+    });
     expect(tab('Library').getAttribute('aria-label')).toBe('Library, 1 note not synced');
     expect(tab('Library').querySelector('.tab-dot')).not.toBeNull();
   });
 
-  it('opens Tasks with a way back Home', async () => {
+  it('opens Tasks with a way back Home, which is Back: Tasks doesn’t come back on the next Back', async () => {
+    await show();
+    h.store.openTasks();
+    // Its own step (not history.length: a step earlier tests left ahead is replaced, not added to).
+    expect(history.state?.kb).toBe(true);
+    await click(await until(() => byRole('button', 'Back')));
+    await until(() => expect(state().screen).toBe('home'));
+    expect(location.pathname).toBe('/');
+    // Back to Home's own step, the first: no new one on top of Tasks, so the phone's Back now leaves.
+    expect(history.state?.kb).toBeFalsy();
+  });
+
+  it('goes Home from Tasks’ Back when no page of Lumen’s came before it', async () => {
     await show();
     h.store.openTasks();
     await settle();
-    await click(byRole('button', 'Back'));
-    expect(state().screen).toBe('home');
+    // As if Lumen had been opened at /tasks, with nothing of its own beneath it.
+    window.history.replaceState(null, '', '/tasks');
+    await click(await until(() => byRole('button', 'Back')));
+    await until(() => expect(state().screen).toBe('home'));
+    expect(location.pathname).toBe('/');
   });
 });
 
@@ -456,6 +699,25 @@ describe('the pane resizers', () => {
     expect(h.settings.useSettings.getState().sidebarWidth).toBe(200);
     await (await import('react')).act(async () => void sidebarResizer().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
     expect(h.settings.useSettings.getState().sidebarWidth).toBe(252);
+  });
+
+  it('let go of a drag the browser takes over (a touch turned scroll): the width it had, and text selectable again', async () => {
+    await show();
+    const r = sidebarResizer();
+    const { act } = await import('react');
+    await act(async () => {
+      r.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 300 }));
+      r.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 340 }));
+    });
+    expect(document.body.classList.contains('is-resizing')).toBe(true);
+    expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('292px');
+    await act(async () => void r.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true })));
+    expect(document.body.classList.contains('is-resizing')).toBe(false);
+    expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('252px');
+    expect(h.settings.useSettings.getState().sidebarWidth).toBe(252);
+    // A later move isn't a drag.
+    await act(async () => void r.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 360 })));
+    expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('252px');
   });
 });
 

@@ -20,6 +20,7 @@ import {
   focus,
   focused,
   frame,
+  goOffline,
   listNotes,
   menuLabels,
   metaFor,
@@ -67,11 +68,9 @@ const tagPill = (tag: string) => {
 const state = () => h.store.useApp.getState();
 
 describe('what the sidebar shows', () => {
-  it('names the workspace and is a navigation landmark called Library', async () => {
+  it('names the app and is a navigation landmark called Library', async () => {
     await show();
     expect(textOf(nav().querySelector('.workspace-name'))).toBe('Lumen');
-    await setSettings({ workspaceName: 'Field notes' });
-    expect(textOf(nav().querySelector('.workspace-name'))).toBe('Field notes');
   });
 
   it('counts live notes, pinned notes and the trash separately, and hides a count of zero', async () => {
@@ -175,15 +174,19 @@ describe('going places', () => {
     expect(state()).toMatchObject({ paletteOpen: true, drawerOpen: false });
   });
 
-  it('makes a note with New note and opens it, encrypted before it leaves the device', async () => {
+  it('makes a note with New note and opens it, encrypted once it leaves the device with its first words', async () => {
     await show();
     await click(byRole('button', 'New note'));
     await settle();
+    const id = state().noteId!;
+    expect(location.pathname).toBe(`/note/${id}`);
+    expect(server.requests('POST', '/api/notes')).toEqual([]);
+    h.saver.edit(id, { title: 'First words' });
+    await h.saver.flush(id);
     const post = server.requests('POST', '/api/notes')[0];
-    expect(post.body).toMatchObject({ enc: true });
+    expect(post.body).toMatchObject({ id, enc: true });
     expect(post.body!.title).toBeUndefined();
-    expect(state().noteId).toBe(post.body!.id);
-    expect(location.pathname).toBe(`/note/${post.body!.id}`);
+    expect(JSON.stringify(post.body)).not.toContain('First words');
   });
 
   it('makes a new note in the folder being viewed', async () => {
@@ -210,6 +213,7 @@ describe('going places', () => {
     await click(entry('Today’s journal'));
     await settle();
     expect(state().noteId).toBe(id);
+    await h.saver.flushAll();
     expect(server.requests('POST', '/api/notes')).toHaveLength(1);
   });
 
@@ -409,7 +413,9 @@ describe('folders', () => {
   it('offers a folder’s actions from its menu, moving it anywhere but into itself', async () => {
     await tree();
     await click(byRole('button', 'Projects options'));
-    expect(menuLabels()).toEqual(['New note here', 'New subfolder', 'Rename', 'Top level', 'Home stuff', 'Delete folder']);
+    expect(menuLabels()).toEqual(['New note here', 'New subfolder', 'Rename', 'Move folder to…', 'Delete folder']);
+    await chooseMenuItem('Move folder to…');
+    expect(menuLabels()).toEqual(['Move folder to', 'Top level', 'Home stuff']);
     await chooseMenuItem('Home stuff');
     expect(state().folders.find((f) => f.id === 'p')?.parent_id).toBe('h');
   });
@@ -420,6 +426,29 @@ describe('folders', () => {
     await chooseMenuItem('New note here');
     await settle();
     expect(state().notes[state().noteId!].folder_id).toBe('h');
+  });
+
+  it('opens the same menu on a right-click on the folder, or a long press on a touch screen', async () => {
+    await tree();
+    expect(await contextMenu(entry('Home stuff'))).toBe(true);
+    expect(menuLabels()).toEqual(['New note here', 'New subfolder', 'Rename', 'Move folder to…', 'Delete folder']);
+    await chooseMenuItem('Move folder to…');
+    expect(menuLabels()).toEqual(['Move folder to', 'Top level', 'Projects', 'Clients', 'Acme']);
+    await press('Escape');
+    expect(queryByRole('menu')).toBeNull();
+    const { LONG_PRESS_MS } = await import('../../src/components/ui');
+    const label = entry('Projects').querySelector('.nav-label')!;
+    await (await import('react')).act(async () => void label.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', isPrimary: true })));
+    await (await import('react')).act(async () => new Promise((r) => setTimeout(r, LONG_PRESS_MS + 60)));
+    expect(menuLabels()).toEqual(['New note here', 'New subfolder', 'Rename', 'Move folder to…', 'Delete folder']);
+    // The finger lifted, and a tap of its own a moment later.
+    await (await import('react')).act(async () => void label.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'touch', isPrimary: true })));
+    await (await import('react')).act(async () => new Promise((r) => setTimeout(r, 100)));
+    await chooseMenuItem('Move folder to…');
+    await chooseMenuItem('Home stuff');
+    expect(state().folders.find((f) => f.id === 'p')?.parent_id).toBe('h');
+    // Pressed, not tapped: the folder's list didn't open.
+    expect(state().filter).toEqual({ kind: 'all' });
   });
 
   it('opens the folder once a subfolder is made in it', async () => {
@@ -441,6 +470,41 @@ describe('folders', () => {
     await answerDialog(h.store, true);
     expect(() => entry('Projects')).toThrow();
     expect(state().filter).toEqual({ kind: 'all' });
+    expect(toasts(h.store).at(-1)).toBe('Deleted “Projects”, and moved 3 notes to the trash');
+  });
+
+  it('Undo brings a deleted folder back with its subfolders, its notes in them and their names', async () => {
+    await seedFolder('p', 'Projects');
+    await seedFolder('c', 'Clients', 'p');
+    await seedNote('a', { folder_id: 'p' });
+    await seedNote('b', { folder_id: 'c' });
+    await seedNote('old', { folder_id: 'c', deleted_at: NOW });
+    await show();
+    await click(byRole('button', 'Projects options'));
+    await chooseMenuItem('Delete folder');
+    await answerDialog(h.store, true);
+    await settle();
+    expect(state().notes.b).toMatchObject({ folder_id: null, deleted_at: expect.any(Number) });
+    state().toasts.at(-1)!.action!.run();
+    await settle(40);
+    expect(state().folders.map((f) => [f.id, f.name, f.parent_id])).toEqual([['p', 'Projects', null], ['c', 'Clients', 'p']]);
+    expect(state().notes).toMatchObject({ a: { folder_id: 'p', deleted_at: null }, b: { folder_id: 'c', deleted_at: null }, old: { folder_id: 'c', deleted_at: expect.any(Number) } });
+  });
+
+  it('remembers the folder list folded away, as it does the tags', async () => {
+    await show();
+    await click(byRole('button', 'Folders'));
+    expect(h.settings.useSettings.getState().foldersOpen).toBe(false);
+    expect(JSON.parse(localStorage.getItem('kb.settings')!)).toMatchObject({ foldersOpen: false });
+  });
+
+  it('puts notes dropped on Trash in the trash, with Undo', async () => {
+    await seedNote('a');
+    await show();
+    await drag('drop', entry('Trash'), dataTransfer({ 'application/x-kb-note': 'a' }));
+    await settle();
+    expect(state().notes.a.deleted_at).toBeTruthy();
+    expect(state().toasts.at(-1)!.action!.label).toBe('Undo');
   });
 
   it('moves a note dropped on a folder into it', async () => {
@@ -502,30 +566,6 @@ describe('folders', () => {
   });
 });
 
-describe('saved searches', () => {
-  it('are listed by name once there are some, open their list, and have a menu', async () => {
-    await show();
-    expect(queryByRole('region', 'Saved searches')).toBeNull();
-    await setSettings({
-      savedSearches: [
-        { id: 'ss1', name: 'Budgets', query: 'budget' },
-        { id: 'ss2', name: 'Open tasks', query: 'has:task' },
-      ],
-    });
-    const section = byRole('region', 'Saved searches');
-    expect(Array.from(section.querySelectorAll('.nav-label')).map(textOf)).toEqual(['Budgets', 'Open tasks']);
-    await click(byRole('button', 'Open tasks', section));
-    expect(state().filter).toEqual({ kind: 'search', id: 'ss2' });
-    expect(byRole('button', 'Open tasks', section).getAttribute('aria-current')).toBe('page');
-    await click(byRole('button', 'Budgets options', section));
-    expect(menuLabels()).toEqual(['Rename…', 'Change what it finds…', 'Delete saved search']);
-    await press('Escape');
-    await contextMenu(byRole('button', 'Budgets', section));
-    await chooseMenuItem('Delete saved search');
-    expect(h.settings.useSettings.getState().savedSearches.map((s) => s.id)).toEqual(['ss2']);
-  });
-});
-
 describe('tags', () => {
   async function tagged() {
     await seedNote('a', { tags: ['work', 'ideas'] });
@@ -563,6 +603,22 @@ describe('tags', () => {
     expect(menuLabels()).toEqual(['Rename or merge…', 'Remove from all notes']);
     await press('Escape');
     expect(queryByRole('menu')).toBeNull();
+  });
+
+  it('opens a tag’s menu on a long press too, where there’s no right-click (an iPhone)', async () => {
+    await tagged();
+    const { LONG_PRESS_MS } = await import('../../src/components/ui');
+    const { act } = await import('react');
+    const name = tagPill('work').querySelector('.tag-name')!;
+    await act(async () => void name.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', isPrimary: true })));
+    await act(async () => new Promise((r) => setTimeout(r, LONG_PRESS_MS + 60)));
+    expect(textOf(openMenu().querySelector('.menu-heading'))).toBe('#work');
+    // The tap that ends it doesn't open the tag's list.
+    await act(async () => {
+      name.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'touch', isPrimary: true }));
+      name.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(state().filter).toEqual({ kind: 'all' });
   });
 
   it('renames a tag on every note that has it, in the trash too, with Undo', async () => {
@@ -623,12 +679,12 @@ describe('notes that haven’t synced', () => {
     await seedNote('a', { title: 'Shopping' });
     await seedNote('b', { title: 'Plans' });
     await show();
-    server.intercept = (req) => (req.method === 'PATCH' ? Promise.reject(new TypeError('Failed to fetch')) : undefined);
-    h.saver.edit('a', { content: 'milk' }, 1);
-    h.saver.edit('b', { content: 'later' }, 1);
-    await h.saver.flush('a');
-    await h.saver.flush('b');
-    await settle();
+    await goOffline(async () => {
+      h.saver.edit('a', { content: 'milk' }, 1);
+      h.saver.edit('b', { content: 'later' }, 1);
+      await h.saver.flush('a');
+      await h.saver.flush('b');
+    });
     const marker = byRole('button', '2 notes not synced');
     await setApp({ drawerOpen: true });
     await click(marker);

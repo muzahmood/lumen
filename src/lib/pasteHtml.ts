@@ -1,105 +1,35 @@
-/**
- * Pasting formatted text (a web page, Google Docs, Word, an email, Lumen's own reading view) as
- * Markdown, so headings, lists, links, tables, code and formulas survive instead of arriving as one
- * flat run of text. Ctrl/⌘ Shift V still pastes plain text: browsers send no HTML for it.
- *
- * The HTML is parsed into an inert document (DOMParser): nothing in it runs or loads.
- */
+// Pastes formatted text (web pages, documents, email, spreadsheets) as Markdown. Ctrl/⌘ Shift V still pastes plain text
+// (browsers send no HTML for it). The HTML is parsed into an inert DOMParser document: nothing runs or loads.
 import TurndownService from 'turndown';
 
 type Node_ = Node;
 
 const BLOCK_START = /^(#{1,6}\s|[-*+]\s|\d+[.)]\s|>|```|~~~|\||\$\$|---\s*$)/;
 
-/** Elements whose content is never wanted in a note (Word's <o:p> is an empty paragraph marker). */
-const DROP = ['script', 'style', 'meta', 'link', 'title', 'noscript', 'template', 'iframe', 'object', 'embed', 'canvas', 'button', 'select', 'textarea', 'svg', 'o\\:p'];
+/** Elements whose content is never wanted in a note. */
+const DROP = ['script', 'style', 'meta', 'link', 'title', 'noscript', 'template', 'iframe', 'object', 'embed', 'canvas', 'button', 'select', 'textarea', 'svg'];
 
-const hasStyle = (el: Element, re: RegExp) => re.test(el.getAttribute('style') ?? '');
+/** Only web and mail links are kept; anything relative to the page it came from isn't. */
+const cleanHref = (raw: string | null) => (raw && /^(https?:|mailto:)/i.test(raw.trim()) ? raw.trim() : null);
 
-/** Absolute links to this site become the paths Lumen writes (/note/…, /api/files/…). */
-function localPath(href: string): string {
-  try {
-    const url = new URL(href, location.href);
-    if (url.origin === location.origin && /^\/(note|api)\//.test(url.pathname)) return url.pathname + url.search + url.hash;
-  } catch {
-    /* leave it */
-  }
-  return href;
-}
+/** Only web images: data: and blob: ones live in the page they came from (and can be huge). */
+const cleanSrc = (raw: string | null) => (raw && /^https?:/i.test(raw.trim()) ? raw.trim() : null);
 
-/** Only web, mail and Lumen's own links are kept; anything relative to the page it came from isn't. */
-function cleanHref(raw: string | null): string | null {
-  if (!raw) return null;
-  const href = raw.trim();
-  if (/^(https?:|mailto:)/i.test(href)) return localPath(href);
-  if (/^\/(note|api)\//.test(href)) return href;
-  return null;
-}
-
-function cleanSrc(raw: string | null): string | null {
-  if (!raw) return null;
-  const src = raw.trim();
-  if (/^https?:/i.test(src)) return localPath(src);
-  if (/^\/api\/(files|drawings)\//.test(src)) return src;
-  // data: and blob: images only live in the page they came from (and can be huge).
-  return null;
-}
-
-/**
- * Google Docs wraps everything in <b style="font-weight:normal"> and marks bold, italic and
- * strikethrough with inline styles on spans; Word adds its own tags. Rewritten as plain elements first.
- */
 function normalize(doc: Document) {
-  for (const selector of DROP) {
-    try {
-      doc.querySelectorAll(selector).forEach((el) => el.remove());
-    } catch {
-      /* a selector this browser can't parse */
-    }
-  }
+  doc.querySelectorAll(DROP.join(',')).forEach((el) => el.remove());
+  // Here, not left to Turndown: it keeps those inside a <pre>, where one before the <code> hides its language.
   const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_COMMENT);
   const comments: Node_[] = [];
   while (walker.nextNode()) comments.push(walker.currentNode);
   comments.forEach((c) => c.parentNode?.removeChild(c));
+  // Google Docs wraps a whole paste in a <b> set to normal weight: it would come out inside stray **.
+  doc.querySelectorAll('b[id^="docs-internal-guid"]').forEach((b) => b.replaceWith(...b.childNodes));
 
-  doc.querySelectorAll('b[id^="docs-internal-guid"], b[style*="font-weight:normal"], b[style*="font-weight: normal"]').forEach(unwrap);
-
-  // <sup>, <sub> and <kbd> are kept as HTML (Markdown has none of them), so only the elements come
-  // along: not the page's styles, ids or popover attributes on them or anything inside them (a link's
-  // address stays).
+  // <sup>, <sub> and <kbd> stay as HTML, so they and their contents lose every attribute (styles, ids, popovers) but a link's href.
   doc.querySelectorAll('sup, sub, kbd').forEach((kept) => {
     for (const el of [kept, ...Array.from(kept.querySelectorAll('*'))]) {
       for (const name of el.getAttributeNames()) if (!(name === 'href' && el.nodeName === 'A')) el.removeAttribute(name);
     }
-  });
-
-  // Google Docs puts a nested list straight inside its parent list; HTML (and Markdown) nest it in
-  // the item before it.
-  doc.querySelectorAll('ul > ul, ul > ol, ol > ul, ol > ol').forEach((list) => {
-    const item = list.previousElementSibling;
-    if (item?.nodeName === 'LI') item.appendChild(list);
-  });
-  // An item whose text is one paragraph (Docs wraps every item's text in a <p>) is a line, not a
-  // paragraph: the list stays tight ("- a" then "  - b", no blank line between).
-  doc.querySelectorAll('li').forEach((li) => {
-    const paragraphs = Array.from(li.children).filter((c) => c.nodeName === 'P');
-    if (paragraphs.length === 1) unwrap(paragraphs[0]);
-  });
-
-  wordLists(doc);
-
-  doc.querySelectorAll<HTMLElement>('span[style]').forEach((span) => {
-    let inner: Element = span;
-    const wrapWith = (tag: string) => {
-      const el = doc.createElement(tag);
-      while (inner.firstChild) el.appendChild(inner.firstChild);
-      inner.appendChild(el);
-      inner = el;
-    };
-    if (hasStyle(span, /font-weight\s*:\s*(bold|[6-9]00)/i)) wrapWith('strong');
-    if (hasStyle(span, /font-style\s*:\s*italic/i)) wrapWith('em');
-    if (hasStyle(span, /text-decoration[^;]*line-through/i)) wrapWith('del');
-    if (hasStyle(span, /font-family[^;]*(mono|courier|consolas|menlo)/i) && !span.closest('pre')) wrapWith('code');
   });
 
   // Images and links that can't work here are dropped, keeping a link's text.
@@ -115,49 +45,6 @@ function normalize(doc: Document) {
   });
 }
 
-/**
- * Desktop Word and Outlook write a list as paragraphs styled "mso-list:l0 level1 lfo1", each starting
- * with its bullet or number as text (in a span styled "mso-list:Ignore"). Runs of them become real
- * lists, nested by their level, numbered when the marker is a number or letter.
- */
-function wordLists(doc: Document) {
-  const isItem = (el: Element | null): el is HTMLElement =>
-    !!el && el.nodeName === 'P' && /mso-list\s*:\s*l\d+\s+level\d+/i.test(el.getAttribute('style') ?? '');
-  for (const first of Array.from(doc.querySelectorAll('p')).filter(isItem)) {
-    if (!first.isConnected || isItem(first.previousElementSibling)) continue;
-    const run: HTMLElement[] = [];
-    for (let p: Element | null = first; isItem(p); p = p.nextElementSibling) run.push(p);
-    const stack: Array<{ level: number; list: HTMLElement }> = [];
-    for (const p of run) {
-      const level = Number(/level(\d+)/i.exec(p.getAttribute('style') ?? '')?.[1] ?? 1);
-      const markerSpan = Array.from(p.querySelectorAll('span')).find((s) => /mso-list\s*:\s*ignore/i.test(s.getAttribute('style') ?? ''));
-      const marker = (markerSpan?.textContent ?? '').replace(/[\s ]+/g, '');
-      markerSpan?.remove();
-      const ordered = /^\(?(\d{1,3}|[a-z]|[ivxlcdm]{1,6})[.)]$/i.test(marker);
-      while (stack.length && stack[stack.length - 1].level > level) stack.pop();
-      let top = stack[stack.length - 1];
-      if (!top || top.level < level) {
-        const list = doc.createElement(ordered ? 'ol' : 'ul');
-        if (top) (top.list.lastElementChild ?? top.list).appendChild(list);
-        else p.parentNode?.insertBefore(list, p);
-        top = { level, list };
-        stack.push(top);
-      }
-      const li = doc.createElement('li');
-      while (p.firstChild) li.appendChild(p.firstChild);
-      top.list.appendChild(li);
-      p.remove();
-    }
-  }
-}
-
-function unwrap(el: Element) {
-  const parent = el.parentNode;
-  if (!parent) return;
-  while (el.firstChild) parent.insertBefore(el.firstChild, el);
-  parent.removeChild(el);
-}
-
 /* ---------------------------------------------------------- tables --- */
 
 function cellText(service: TurndownService, cell: HTMLElement): string {
@@ -168,11 +55,8 @@ function cellText(service: TurndownService, cell: HTMLElement): string {
     .trim();
 }
 
-/**
- * Set while a table's cells are being converted. Markdown tables can't nest, so a table inside a cell
- * (layout tables in emails nest many deep) becomes its text there. Converting it as a table too would
- * convert everything inside it again at every level: exponential in the depth.
- */
+// Set while converting a table's cells. Markdown tables can't nest, so a nested table becomes its text; converting it as
+// a table too would redo everything inside at every level (exponential in depth, and email layouts nest deep).
 let inTableCell = 0;
 
 /** A GitHub-style table, the first row as its header. Merged cells are spread out rather than lost. */
@@ -243,8 +127,7 @@ function makeService(): TurndownService {
     linkStyle: 'inlined',
   });
 
-  // Markdown characters in text are escaped, but not underscores inside words (snake_case stays
-  // readable; Markdown never treats those as emphasis).
+  // Not underscores inside words: snake_case stays readable, and Markdown never treats those as emphasis.
   (s as unknown as { escape: (t: string) => string }).escape = (text: string) =>
     text
       .replace(/\\/g, '\\\\')
@@ -262,57 +145,6 @@ function makeService(): TurndownService {
       .replace(/</g, '\\<')
       .replace(/~~/g, '~\\~')
       .replace(/\$/g, '\\$');
-
-  // Lumen's own reading view: [[links]], tick boxes, callouts, diagrams and formulas come back as written.
-  s.addRule('wikilink', {
-    filter: (node) => node.nodeName === 'A' && (node as Element).classList.contains('kb-wikilink'),
-    replacement: (content) => `[[${content.replace(/[[\]]/g, '')}]]`,
-  });
-  s.addRule('katexDisplay', {
-    filter: (node) => (node as Element).classList?.contains('katex-display'),
-    replacement: (_c, node) => {
-      const tex = (node as Element).querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
-      return tex ? `\n\n$$\n${tex}\n$$\n\n` : '';
-    },
-  });
-  s.addRule('katexInline', {
-    filter: (node) => (node as Element).classList?.contains('katex') && !(node as Element).closest('.katex-display'),
-    replacement: (_c, node) => {
-      const tex = (node as Element).querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
-      return tex ? `$${tex}$` : '';
-    },
-  });
-  s.addRule('mermaid', {
-    filter: (node) => (node as Element).classList?.contains('kb-mermaid'),
-    replacement: (_c, node) => {
-      let src = '';
-      try {
-        src = decodeURIComponent((node as Element).getAttribute('data-src') ?? '');
-      } catch {
-        /* not ours */
-      }
-      return src.trim() ? `\n\n\`\`\`mermaid\n${src.trim()}\n\`\`\`\n\n` : '';
-    },
-  });
-  s.addRule('lumenCode', {
-    filter: (node) => (node as Element).classList?.contains('kb-code-bar'),
-    replacement: () => '',
-  });
-  s.addRule('callout', {
-    filter: (node) => node.nodeName === 'BLOCKQUOTE' && (node as Element).classList.contains('kb-callout'),
-    replacement: (content, node) => {
-      const el = node as Element;
-      const kind = el.getAttribute('data-callout') || 'note';
-      const title = el.querySelector('.kb-callout-title')?.textContent?.trim() ?? '';
-      const body = content.replace(/^\n+|\n+$/g, '');
-      const lines = [`[!${kind}]${title ? ` ${title}` : ''}`, ...(body ? body.split('\n') : [])];
-      return `\n\n${lines.map((l) => `> ${l}`.trimEnd()).join('\n')}\n\n`;
-    },
-  });
-  s.addRule('calloutTitle', {
-    filter: (node) => (node as Element).classList?.contains('kb-callout-title'),
-    replacement: () => '',
-  });
 
   // GitHub-flavoured extras: strikethrough, highlights, tick boxes and tables.
   s.addRule('strike', {
@@ -382,20 +214,15 @@ export function htmlToMarkdown(html: string): string | null {
   return docToMarkdown(new DOMParser().parseFromString(html, 'text/html'));
 }
 
-/**
- * Turndown trims the end of what it returns with /[\t\r\n\s]+$/, which is tried again from every
- * space of a run that text follows: a long run of spaces in pasted code (a page can put anything on
- * the clipboard) froze the tab, 40,000 for a second and growing with the square. Only <pre> keeps such
- * a run (elsewhere whitespace collapses), so there long runs are stood in for by a short marker while
- * Turndown runs, and put back after.
- */
+// Turndown's trailing-whitespace trim is quadratic on a long run of spaces followed by text (it froze the tab). Only <pre>
+// keeps such runs, so there they're swapped for a short marker while Turndown runs, and put back after.
 const SPACE_RUN = /[ \t]{16,}/g;
 const RUN_MARKER = /(\d+)/g;
 
 function standInForSpaceRuns(doc: Document): string[] {
   const runs: string[] = [];
   for (const pre of Array.from(doc.querySelectorAll('pre'))) {
-    // A <pre> of nothing but spaces is dropped as empty, as before.
+    // A <pre> of nothing but spaces is dropped as empty.
     if (!pre.textContent?.trim()) continue;
     const walker = doc.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
     while (walker.nextNode()) {
@@ -416,8 +243,7 @@ function docToMarkdown(doc: Document): string | null {
     .replace(RUN_MARKER, (marker, i: string) => runs[Number(i)] ?? marker)
     // A line of nothing but spaces (an email's empty line) is empty; two or more after text are a line break.
     .replace(/^[ \t]+$/gm, '')
-    // Each run of spaces is tried from its first space only (the lookbehind): tried from every space
-    // in it, a long run followed by text was quadratic (40,000 spaces took 2.5 seconds).
+    // The lookbehind tries each run from its first space only; from every space, a long run before text was quadratic.
     .replace(/(?<![ \t])[ \t]+$/gm, (m) => (m.length >= 2 ? m : ''))
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -430,24 +256,7 @@ function addsFormatting(markdown: string, plain: string): boolean {
   return squash(markdown) !== squash(plain);
 }
 
-/** HTML without its comments, in one pass (a lazy regex rescans to the end from every unclosed "<!--"). */
-function withoutComments(html: string): string {
-  let out = '';
-  let at = 0;
-  for (;;) {
-    const open = html.indexOf('<!--', at);
-    if (open === -1) return out + html.slice(at);
-    out += html.slice(at, open);
-    const close = html.indexOf('-->', open + 4);
-    if (close === -1) return out;
-    at = close + 3;
-  }
-}
-
-/**
- * What to insert for a paste that carries HTML, or null to let the plain text go in as usual: code
- * copied from an editor, a lone link, or HTML that adds nothing over its text.
- */
+/** Markdown for an HTML paste, or null to paste the plain text (editor code, a lone link, HTML adding nothing). */
 export function markdownForPaste(data: DataTransfer): string | null {
   const types = Array.from(data.types ?? []);
   if (!types.includes('text/html')) return null;
@@ -459,9 +268,8 @@ export function markdownForPaste(data: DataTransfer): string | null {
   if (!html || html.length > 1_500_000) return null;
   let md: string | null;
   try {
-    const doc = new DOMParser().parseFromString(withoutComments(html), 'text/html');
-    // A single block of preformatted text from a code editor or terminal (however the browser wraps
-    // it: Chrome on Windows adds <html><body>): its text is what's wanted.
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    // A lone preformatted block from an editor or terminal (Chrome on Windows adds <html><body>): its text is what's wanted.
     const blocks = Array.from(doc.body?.children ?? []);
     if (blocks.length === 1 && /^(PRE|CODE)$/.test(blocks[0].nodeName) && doc.body.textContent?.trim() === blocks[0].textContent?.trim()) return null;
     md = docToMarkdown(doc);

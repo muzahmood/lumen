@@ -1,34 +1,20 @@
 /**
- * Autosave with offline safety, for one person moving between devices.
- *
- * Every edit is written to localStorage immediately (a "draft"), then sent to the server after a short
- * pause. If the network is down the draft stays and is retried. Each edit remembers the text it was
- * made on (the note as the server had it, at `baseVersion`), so when a save meets a newer version from
- * another device (the server answers 409), it's settled without asking whenever that's safe:
- *
- * - nothing really changed here (typed and undone), or the newer version was built on this device's own
- *   save (a phone that locked before hearing back): the newer version is simply shown;
- * - the two sets of changes touch different lines: both are kept;
- * - they can't be combined, and the edits here were made before the other device saved: the newer
- *   version stays, as it would when picking up on one device where the other left off, and the edits
- *   from here go into the note's history first.
- *
- * Only edits that can't be combined with a version saved before them (typed here on top of text this
- * device hadn't caught up with) stop for a choice, in the conflict banner.
+ * Autosave with offline safety. Every edit goes to a localStorage draft at once, then to the server after
+ * a pause. A new note starts on this device and reaches the server with its first save that has text. A
+ * 409 is settled without asking: changes to different lines are combined; otherwise the later edit stays,
+ * and the other version goes into the note's history first.
  */
 import { useSyncExternalStore } from 'react';
-import { cleanTitle } from '../../shared/noteText';
-import { api, ApiError, NetworkError, onReachabilityChange, type ConflictInfo } from './api';
+import { cleanTags, cleanTitle, makeExcerpt, makeInfo } from '../../shared/noteText';
+import { api, ApiError, currentCodec, NetworkError, onReachabilityChange, serverReachable, type ConflictInfo } from './api';
 import { merge3 } from './diff';
-import { noteCache, openNote, preferredMode, removeMeta, restoreNote, toast, upsertMeta, useApp } from './store';
-import type { Note } from './types';
-import { idFor, newId, noteTitle } from './utils';
+import { readLocalText, writeLocalText } from './localText';
+import { noteCache, openNote, preferredMode, removeMeta, restoreNote, toast, updateNoteMeta, upsertMeta, useApp } from './store';
+import type { Note, NoteInfo, NoteMeta } from './types';
+import { keepStorage, newId, noteTitle } from './utils';
 
-/**
- * 'error' retries on its own; 'failed' is an error that would only repeat (the note is too large,
- * the session ended), so it waits for the next edit or Ctrl/⌘ S instead of retrying in a loop.
- */
-export type SaveStatus = 'saved' | 'pending' | 'saving' | 'offline' | 'conflict' | 'error' | 'failed';
+/** 'error' retries on its own; 'failed' would only repeat, so it waits for the next edit or Ctrl/⌘ S. */
+export type SaveStatus = 'saved' | 'pending' | 'saving' | 'offline' | 'error' | 'failed';
 
 const NO_RETRY = new Set([400, 401, 403, 413]);
 
@@ -43,72 +29,70 @@ const FIELDS: Field[] = ['title', 'content'];
 interface Entry {
   id: string;
   baseVersion: number;
-  /**
-   * The note's text at baseVersion, as far as this device knows it: what the edits here were made on.
-   * Saves that change nothing from it aren't sent, and changes saved elsewhere since are merged from it.
-   */
+  /** The text at baseVersion the edits were made on: no-op saves aren't sent, and merges start from it. */
   base: Patch;
-  /** Fingerprints of the base, when only those survived (a draft too large to keep the base's text). */
-  basePrint: SentPrint | null;
   pending: Patch | null;
-  /** What the save in flight is sending: until it's confirmed, drafts keep it too. */
+  /** Until confirmed, drafts keep it too. */
   sending: Patch | null;
-  /** The id the save in flight was sent under. */
-  sendingId: string | null;
-  /**
-   * Saves that may have reached the server although no reply came back (connection dropped, server
-   * error), with the id each was sent under.
-   */
-  unconfirmed: Array<{ id: string; patch: Patch }>;
-  /**
-   * Ids and fingerprints of saves sent and not yet confirmed, this session or (through the draft) an
-   * earlier one: the page may have closed while one was on its way, and it landed.
-   */
-  sentPrints: SentPrint[];
-  /** When the edits not yet saved were last changed (0: none since this device loaded the note). */
+  /** 0: no edits since this device loaded the note. */
   editedAt: number;
   timer: ReturnType<typeof setTimeout> | null;
   inflight: Promise<void> | null;
   status: SaveStatus;
-  conflict: Note | null;
   error: string | null;
-  /** "Keep mine" was chosen in a conflict: saves are forced until one lands. */
+  /** This device's later edits won a 409: saves are forced (the server keeps what they replace in history) until one lands. */
   keepMine?: boolean;
+  /** Made here (keepNewNote) and not on the server yet: its first save with text creates it there. */
+  create: LocalNote | null;
+  /** What a try at making it carried that may have landed without a reply, so changes since follow it. */
+  made?: Omit<LocalNote, 'created_at'>;
 }
+
+interface LocalNote {
+  folder_id: string | null;
+  tags: string[];
+  pinned: boolean;
+  created_at: number;
+}
+
+const isLocalNoteData = (c: unknown): c is LocalNote => {
+  const x = c as Partial<LocalNote> | null;
+  return (
+    !!x &&
+    typeof x === 'object' &&
+    (x.folder_id === null || typeof x.folder_id === 'string') &&
+    Array.isArray(x.tags) &&
+    typeof x.pinned === 'boolean' &&
+    typeof x.created_at === 'number'
+  );
+};
 
 const DRAFT_PREFIX = 'kb.draft.';
 const SAVE_DELAY = 900;
-/** A draft keeps the text its edits were made on up to this size; past it, only its fingerprint. */
+/** Past this size a draft doesn't keep its base (a merge then can't start from it). */
 const DRAFT_BASE_LIMIT = 200_000;
-/**
- * Edits made here count as older than another device's version only when they're older by more than
- * this, so that a reply's journey or a busy device never decides it.
- */
+/** So network delay or a busy device never decides which edits are older. */
 const OLDER_MARGIN_MS = 2000;
 const entries = new Map<string, Entry>();
 const listeners = new Set<() => void>();
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** A note whose edits are stuck on this device: offline, failing, or waiting for a conflict choice. */
 export interface Unsynced {
   id: string;
   status: SaveStatus;
 }
 
-const STUCK = new Set<SaveStatus>(['offline', 'error', 'failed', 'conflict']);
+const STUCK = new Set<SaveStatus>(['offline', 'error', 'failed']);
 let unsynced: Unsynced[] = [];
 
 function emit() {
-  // A new array only when something changed, so components reading it re-render only then.
+  // A new array only when something changed, so readers re-render only then.
   const next = [...entries.values()].filter((e) => STUCK.has(e.status)).map((e) => ({ id: e.id, status: e.status }));
   if (next.length !== unsynced.length || next.some((u, i) => u.id !== unsynced[i].id || u.status !== unsynced[i].status)) unsynced = next;
   listeners.forEach((fn) => fn());
 }
 
-/**
- * A save that needs a decision, or won't go through, for a note that isn't open: nothing on screen
- * would show it otherwise, and its edits would wait unseen on this device.
- */
+/** For a note that isn't open: otherwise its stuck edits would wait unseen. */
 function tellIfInBackground(e: Entry, message: string) {
   const { noteId, notes } = useApp.getState();
   if (noteId === e.id) return;
@@ -126,18 +110,14 @@ function entry(id: string, baseVersion = 0): Entry {
       id,
       baseVersion,
       base: {},
-      basePrint: null,
       pending: null,
       sending: null,
-      sendingId: null,
-      unconfirmed: [],
-      sentPrints: [],
       editedAt: 0,
       timer: null,
       inflight: null,
       status: 'saved',
-      conflict: null,
       error: null,
+      create: null,
     };
     entries.set(id, e);
   }
@@ -145,106 +125,66 @@ function entry(id: string, baseVersion = 0): Entry {
 }
 
 function setStatus(e: Entry, status: SaveStatus) {
+  // Edits only this device has now.
+  if (status === 'offline') keepThisStorage();
+  // Each keystroke sets 'pending' again; an 'error' may carry a new message.
+  if (e.status === status && status === 'pending') return;
   e.status = status;
   emit();
 }
 
+let keepAsked = false;
+function keepThisStorage() {
+  if (keepAsked) return;
+  keepAsked = true;
+  keepStorage();
+}
+
 interface Draft extends Patch {
   baseVersion: number;
-  /** When these edits were last changed. */
   at: number;
-  /** Saves sent but not confirmed when the draft was written (see Entry.sentPrints). */
-  sent?: SentPrint[];
-  /** The text the edits were made on (see Entry.base), when it isn't too large to keep. */
+  /** See Entry.base; left out when too large. */
   base?: Patch;
-  /** Its fingerprints, always (see Entry.basePrint). */
-  basePrint?: SentPrint;
+  /** See Entry.create. */
+  create?: LocalNote;
 }
 
-/**
- * A save's id (missing in drafts from before saves had ids) and a short fingerprint of what it sent.
- * In a draft, also what it sent when more was typed after it (so the draft's own text isn't that): if
- * the save landed, the next session knows what the newer version was built on.
- */
-interface SentPrint {
-  id?: string;
-  t?: string;
-  c?: string;
-  text?: Patch;
-}
-
-/** A 53-bit hash (cyrb53) of a string, as base 36: enough to recognise text this device sent. */
-function fingerprint(s: string): string {
-  let h1 = 0xdeadbeef;
-  let h2 = 0x41c6ce57;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
-}
-
-/** A field as the server keeps it: titles cleaned (one line, trimmed), text with "\n" line breaks. */
+/** As the server keeps it. */
 const norm = (f: Field, s: string) => (f === 'title' ? cleanTitle(s) : s.replace(/\r\n?/g, '\n'));
 const same = (f: Field, a: string, b: string) => a === b || norm(f, a) === norm(f, b);
-const printKey = (f: Field) => (f === 'title' ? 't' : 'c');
-const printField = (f: Field, s: string) => fingerprint(norm(f, s));
-
-const printOf = (p: Patch): SentPrint => ({
-  ...(p.title !== undefined && { t: printField('title', p.title) }),
-  ...(p.content !== undefined && { c: printField('content', p.content) }),
-});
-
-/** True if the saved note has every field the fingerprinted save sent. */
-function holdsPrint(saved: Note, p: SentPrint): boolean {
-  if (p.t === undefined && p.c === undefined) return false;
-  return (p.t === undefined || p.t === printField('title', saved.title)) && (p.c === undefined || p.c === printField('content', saved.content));
-}
+const blank = (p: Patch) => !p.title?.trim() && !p.content?.trim();
 
 const isPatch = (p: unknown): p is Patch =>
   !!p && typeof p === 'object' && FIELDS.every((k) => (p as Record<string, unknown>)[k] === undefined || typeof (p as Record<string, unknown>)[k] === 'string');
 
-const isSentPrint = (p: unknown): p is SentPrint =>
-  !!p &&
-  typeof p === 'object' &&
-  ['id', 't', 'c'].every((k) => (p as Record<string, unknown>)[k] === undefined || typeof (p as Record<string, unknown>)[k] === 'string') &&
-  ((p as SentPrint).text === undefined || isPatch((p as SentPrint).text));
-
-/** Fingerprints of a base, worked out once per base (a long note's are worth not redoing on every keystroke). */
-const basePrints = new WeakMap<Patch, SentPrint>();
-function basePrintOf(e: Entry): SentPrint | null {
-  if (e.base.title === undefined && e.base.content === undefined) return e.basePrint;
-  let p = basePrints.get(e.base);
-  if (!p) {
-    p = printOf(e.base);
-    basePrints.set(e.base, p);
-  }
-  return p;
+/** Then the text before goes into history at once, so a slip can't cost minutes of writing. */
+export function replacesMuch(before: string | undefined, after: string | undefined): boolean {
+  if (before === undefined || after === undefined || before.length < 300) return false;
+  const n = Math.min(before.length, after.length);
+  let start = 0;
+  while (start < n && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+  let end = 0;
+  while (end < n - start && before.charCodeAt(before.length - 1 - end) === after.charCodeAt(after.length - 1 - end)) end++;
+  const changed = before.length - start - end;
+  return changed >= 2000 || changed * 2 >= before.length;
 }
 
-/** True if every field of `patch` (one at least) is as it was in the text the edits were made on. */
-function unchangedFrom(patch: Patch, base: Patch, basePrint: SentPrint | null): boolean {
+function unchangedFrom(patch: Patch, base: Patch): boolean {
   let any = false;
   for (const f of FIELDS) {
     const value = patch[f];
     if (value === undefined) continue;
     any = true;
     const was = base[f];
-    if (was !== undefined ? !same(f, value, was) : basePrint?.[printKey(f)] !== printField(f, value)) return false;
+    if (was === undefined || !same(f, value, was)) return false;
   }
   return any;
 }
 
 /*
- * Each tab keeps its own drafts: kb.draft.<note>~<tab>. A tab marks itself as open (kb.tab.<tab>,
- * refreshed while it's open) and other tabs leave an open tab's drafts alone. Taking them would send
- * its unsaved text from two places (false "changed on another device" prompts), and a save in one tab
- * would delete the other's copy. Drafts left by a tab that closed, crashed or was killed are taken by
- * the next tab to open the note. A tab keeps its id across reloads (session storage), so a page the
- * phone killed and reloaded gets its own drafts straight back.
+ * Drafts are per tab (kb.draft.<note>~<tab>), and an open tab's drafts are left alone: taking them would
+ * send its text from two places and let one tab's save delete the other's copy. A dead tab's drafts go
+ * to the next tab to open the note. The tab id survives reloads (session storage).
  */
 const TAB_PREFIX = 'kb.tab.';
 /** Background tabs may refresh their mark only about once a minute. */
@@ -273,10 +213,43 @@ function markOpen() {
 function tabOpen(owner: string): boolean {
   if (owner === tabId) return true;
   try {
-    return Date.now() - Number(localStorage.getItem(TAB_PREFIX + owner) || 0) < TAB_OPEN_MS;
+    const marked = Number(localStorage.getItem(TAB_PREFIX + owner) || 0);
+    // Asked since its mark was refreshed, and it didn't answer (askTabs).
+    return Date.now() - marked < TAB_OPEN_MS && !((silentSince.get(owner) ?? 0) > marked);
   } catch {
     return false;
   }
+}
+
+/*
+ * A phone-killed home-screen app leaves a stale "open" mark, and its drafts would wait minutes (a note
+ * made offline unlisted, a second journal entry made). So marked tabs with drafts are asked; silence
+ * within ASK_MS counts as gone until the mark is refreshed.
+ */
+const ASK_MS = 1000;
+const silentSince = new Map<string, number>();
+
+/** Resolves with the tabs that didn't answer in time. */
+function askTabs(owners: Set<string>): Promise<string[]> {
+  const channel = tabsChannel;
+  if (!channel || !owners.size) return Promise.resolve([]);
+  const waiting = new Set(owners);
+  return new Promise((resolve) => {
+    const heard = (e: MessageEvent) => {
+      const here = (e.data as { here?: unknown } | null)?.here;
+      if (typeof here === 'string' && waiting.delete(here) && !waiting.size) done();
+    };
+    const done = () => {
+      clearTimeout(timer);
+      channel.removeEventListener('message', heard);
+      const now = Date.now();
+      for (const owner of waiting) silentSince.set(owner, now);
+      resolve([...waiting]);
+    };
+    const timer = setTimeout(done, ASK_MS);
+    channel.addEventListener('message', heard);
+    channel.postMessage({ there: [...owners] });
+  });
 }
 
 markOpen();
@@ -293,10 +266,8 @@ window.addEventListener('pagehide', (e) => {
   }
 });
 
-// A tab that closes may leave edits it never got to send (offline, or its last save didn't make it):
-// the tabs still open take them up, a moment after it says it's going (its own last save on its way
-// gets there first, and is then recognised as already sent), and every few minutes for a tab that
-// couldn't say so (crashed, killed), rather than only at the next start.
+// Open tabs take up a closing tab's unsent edits a moment after it goes (so its last save lands first),
+// and every few minutes for tabs that crashed or were killed.
 window.addEventListener('storage', (e) => {
   if (e.key?.startsWith(TAB_PREFIX) && e.key !== TAB_PREFIX + tabId && e.newValue === null) setTimeout(recoverDrafts, 1500);
 });
@@ -306,8 +277,9 @@ setInterval(() => recoverDrafts(), TAB_OPEN_MS);
 const tabsChannel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('lumen-tabs');
 const introducedAt = Date.now();
 tabsChannel?.addEventListener('message', (e: MessageEvent) => {
-  const msg = e.data as { hello?: string; taken?: string } | null;
-  if (msg?.hello === tabId) tabsChannel.postMessage({ taken: tabId });
+  const msg = e.data as { hello?: string; taken?: string; there?: unknown } | null;
+  if (Array.isArray(msg?.there) && msg.there.includes(tabId)) tabsChannel.postMessage({ here: tabId });
+  else if (msg?.hello === tabId) tabsChannel.postMessage({ taken: tabId });
   else if (msg?.taken === tabId && Date.now() - introducedAt < 5_000) {
     tabId = newId();
     try {
@@ -339,7 +311,22 @@ function parseDraft(raw: string | null): Draft | null {
   }
 }
 
-/** Drafts of a note this tab may use: its own first, then those left by closed tabs, newest first. */
+/**
+ * Drops only the merge copy (base), keeping every edit, for when storage can't hold the whole draft while
+ * locking (vault.ts). Null when there's nothing to drop.
+ */
+export function slimDraft(raw: string): string | null {
+  const d = parseDraft(raw);
+  if (d?.base === undefined) return null;
+  delete d.base;
+  return JSON.stringify(d);
+}
+
+export function draftMakesNote(raw: string | null): boolean {
+  return !!parseDraft(raw)?.create;
+}
+
+/** This tab's first, then closed tabs', newest first. */
 function usableDrafts(noteId: string): Array<{ key: string; draft: Draft; mine: boolean }> {
   const out: Array<{ key: string; draft: Draft; mine: boolean }> = [];
   try {
@@ -347,9 +334,8 @@ function usableDrafts(noteId: string): Array<{ key: string; draft: Draft; mine: 
       const key = localStorage.key(i);
       const p = parseDraftKey(key);
       if (!p || p.noteId !== noteId) continue;
-      // Another tab that's still open: its drafts are its own.
       if (p.owner !== null && p.owner !== tabId && tabOpen(p.owner)) continue;
-      const draft = parseDraft(localStorage.getItem(key!));
+      const draft = parseDraft(readLocalText(key!));
       if (draft) out.push({ key: key!, draft, mine: p.owner === tabId });
     }
   } catch {
@@ -358,24 +344,62 @@ function usableDrafts(noteId: string): Array<{ key: string; draft: Draft; mine: 
   return out.sort((a, b) => Number(b.mine) - Number(a.mine) || (b.draft.at ?? 0) - (a.draft.at ?? 0));
 }
 
-/** This tab's draft of a note, taking over one left by a closed tab if it has none. */
+/** A new note with something in it, or a real change. */
+const draftHasEdits = (d: Draft) =>
+  isLocalNoteData(d.create) ? !blank(d) : (d.title !== undefined || d.content !== undefined) && !draftChangesNothing(d);
+
+const sameEdits = (a: Draft, b: Draft) => !draftHasEdits(a) || (a.title === b.title && a.content === b.content);
+
+/**
+ * Other closed tabs' drafts are removed only if they hold the same edits; different ones stay, to be
+ * taken up in turn (takeLeftover).
+ */
 function takeDraft(noteId: string): Draft | null {
   const [best, ...rest] = usableDrafts(noteId);
   if (!best) return null;
   try {
     if (!best.mine) {
-      localStorage.setItem(draftKey(noteId), JSON.stringify(best.draft));
+      writeLocalText(draftKey(noteId), JSON.stringify(best.draft));
       localStorage.removeItem(best.key);
     }
-    // Older copies left by other closed tabs: superseded.
-    for (const r of rest) localStorage.removeItem(r.key);
+    for (const r of rest) if (sameEdits(r.draft, best.draft)) localStorage.removeItem(r.key);
   } catch {
     /* the in-memory copy still works */
   }
   return best.draft;
 }
 
-/** Removes this note's drafts that aren't an open tab's (this tab's included). */
+/**
+ * A closed tab's unsent edits, taken up once this tab is idle and saved like its own (merged or kept in
+ * history, never dropped). Shown at once, so what's typed next goes on top of them.
+ */
+function takeLeftover(e: Entry) {
+  if (frozen || !idle(e) || entries.get(e.id) !== e) return;
+  for (let tries = 0; tries < 20; tries++) {
+    const next = usableDrafts(e.id).find((d) => !d.mine);
+    if (!next) return;
+    try {
+      localStorage.removeItem(next.key);
+    } catch {
+      return;
+    }
+    const draft = next.draft;
+    if (!draftHasEdits(draft)) continue;
+    if (FIELDS.every((f) => draft[f] === undefined || (e.base[f] !== undefined && same(f, draft[f]!, e.base[f]!)))) continue;
+    const before = { ...e.base };
+    resumeDraft(e, draft);
+    // Now this tab's, so it survives this page closing too.
+    writeDraft(e);
+    setStatus(e, 'pending');
+    const title = draft.title ?? before.title;
+    const content = draft.content ?? before.content;
+    if (title !== undefined && content !== undefined) replacedListeners.forEach((fn) => fn(e.id, { title, content }));
+    schedule(e, 50);
+    return;
+  }
+}
+
+/** Leaves other open tabs' drafts alone. */
 function dropDrafts(noteId: string) {
   try {
     for (const { key } of usableDrafts(noteId)) localStorage.removeItem(key);
@@ -385,36 +409,30 @@ function dropDrafts(noteId: string) {
   }
 }
 
-/** What a draft says its edits were made on, and the saves it may already have sent, put into an entry. */
 function resumeDraft(e: Entry, draft: Draft) {
   e.pending = { title: draft.title, content: draft.content };
   e.baseVersion = draft.baseVersion;
   e.base = isPatch(draft.base) ? { title: draft.base.title, content: draft.base.content } : {};
-  e.basePrint = isSentPrint(draft.basePrint) ? draft.basePrint : null;
-  const sent = Array.isArray(draft.sent) ? draft.sent.filter(isSentPrint).slice(-5) : [];
-  e.sentPrints = sent.map(({ text: _t, ...p }) => p);
-  // Saves whose text the draft kept: they may have landed.
-  e.unconfirmed = sent.filter((p) => p.id && p.text).map((p) => ({ id: p.id!, patch: { title: p.text!.title, content: p.text!.content } }));
   e.editedAt = typeof draft.at === 'number' ? draft.at : 0;
+  const c = draft.create;
+  e.create = isLocalNoteData(c) ? { folder_id: c.folder_id, tags: cleanTags(c.tags), pinned: c.pinned, created_at: c.created_at } : null;
 }
 
-/** A draft whose edits change nothing from the text they were made on (typed and undone, say). */
+/** Typed and undone, say. */
 function draftChangesNothing(draft: Draft): boolean {
-  const base = isPatch(draft.base) ? draft.base : {};
-  const print = isSentPrint(draft.basePrint) ? draft.basePrint : null;
-  return unchangedFrom({ title: draft.title, content: draft.content }, base, print);
+  return unchangedFrom({ title: draft.title, content: draft.content }, isPatch(draft.base) ? draft.base : {});
 }
 
 let warnedStorageFull = false;
+const warnedLocal = new Set<string>();
 
 function isQuotaError(err: unknown): boolean {
   return err instanceof DOMException && (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED' || err.code === 22);
 }
 
 /**
- * The device is locking: drafts are written out one last time, then left alone (and nothing more is
- * sent) so the vault can encrypt them. Otherwise a save failing, or the flush when the page unloads,
- * could write a draft back in plain text after it was encrypted. The page reloads next.
+ * On locking: drafts are written one last time, then left alone so the vault can encrypt them; otherwise
+ * a failing save or unload flush could write one back in plaintext. The page reloads next.
  */
 let frozen = false;
 export function freezeDrafts() {
@@ -429,48 +447,56 @@ export function freezeDrafts() {
 }
 
 function writeDraft(e: Entry) {
-  if (frozen) return;
-  // An edit made while a save is in flight must not leave a draft without the text being sent: if
-  // the page closes before that save is confirmed, the draft is all that's left of it.
+  const waiting = draftTimers.get(e);
+  if (waiting) {
+    clearTimeout(waiting);
+    draftTimers.delete(e);
+  }
+  draftWrittenAt.set(e, Date.now());
+  // Let go of (deleted for good, signed out): no draft of it may come back.
+  if (frozen || entries.get(e.id) !== e) return;
+  // Include the text in flight: if the page closes before it's confirmed, the draft is all that's left.
   const unsaved = e.sending || e.pending ? { ...e.sending, ...e.pending } : null;
   const key = draftKey(e.id);
   const sizeOf = (p: Patch) => (p.title?.length ?? 0) + (p.content?.length ?? 0);
   const draft = (withText: boolean): string => {
-    const print = basePrintOf(e);
     const base = withText && sizeOf(e.base) > 0 && sizeOf(e.base) <= DRAFT_BASE_LIMIT ? e.base : null;
-    // What each save that may land sent, when more was typed after it (see SentPrint).
-    const sent = e.sentPrints.map((p) => {
-      const text = !withText || !p.id ? undefined : p.id === e.sendingId ? e.sending : e.unconfirmed.find((u) => u.id === p.id)?.patch;
-      const differs = text && unsaved && FIELDS.some((f) => text[f] !== undefined && text[f] !== unsaved[f]);
-      return differs && sizeOf(text) <= DRAFT_BASE_LIMIT ? { ...p, text } : p;
-    });
     return JSON.stringify({
       ...unsaved,
       baseVersion: e.baseVersion,
       at: e.editedAt || Date.now(),
-      ...(sent.length ? { sent } : {}),
       ...(base ? { base } : {}),
-      ...(print ? { basePrint: print } : {}),
+      ...(e.create ? { create: e.create } : {}),
     } satisfies Draft);
   };
   try {
-    if (unsaved) localStorage.setItem(key, draft(true));
+    if (unsaved) writeLocalText(key, draft(true));
     else localStorage.removeItem(key);
   } catch (err) {
     if (!unsaved || !isQuotaError(err)) return; // private mode: the in-memory copy still exists
-    // Storage is full. The text the edits were made on goes first (its fingerprint stays), then the
-    // drawing editor's crash copy (the largest thing kept there): a note's unsaved text matters more.
-    // If that's not enough, say so once.
-    for (const makeRoom of [() => undefined, () => localStorage.removeItem('kb.drawing-backup')]) {
+    // Storage full: drop the base text, then the drawing editor's crash copies,
+    // since unsaved note text matters more. Failing that, say so once.
+    const dropDrawingCopies = () => {
+      for (const k of Object.keys(localStorage)) if (k === 'kb.drawing-backup' || k.startsWith('kb.drawing-backup.')) localStorage.removeItem(k);
+    };
+    for (const makeRoom of [() => undefined, dropDrawingCopies]) {
       try {
         makeRoom();
-        localStorage.setItem(key, draft(false));
+        writeLocalText(key, draft(false));
         return;
       } catch {
         /* still full */
       }
     }
-    if (!warnedStorageFull) {
+    if (e.create) {
+      // A note made offline is nowhere else: warn for each, by name.
+      if (warnedLocal.has(e.id)) return;
+      warnedLocal.add(e.id);
+      toast(
+        `This browser’s storage is full, so “${noteTitle(localText(e).title)}” isn’t being kept on this device, and it hasn’t reached the server yet. Keep this page open until you’re back online, or copy its text somewhere.`,
+        { kind: 'error', timeout: 0 },
+      );
+    } else if (!warnedStorageFull) {
       warnedStorageFull = true;
       toast(
         'This browser’s storage is full, so unsaved edits aren’t being kept on this device. They still save to the server while you’re online.',
@@ -480,31 +506,38 @@ function writeDraft(e: Entry) {
   }
 }
 
-/** The draft this tab would use for a note (its own, or one a closed tab left), without taking it. */
+function draftStored(noteId: string): boolean {
+  try {
+    return localStorage.getItem(draftKey(noteId)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Without taking it. */
 export function readDraft(id: string): Draft | null {
   return usableDrafts(id)[0]?.draft ?? null;
 }
 
-/** Nothing of the note's on its way, waiting, or possibly landed without a reply. */
-const idle = (e: Entry) => !e.pending && !e.sending && !e.inflight && !e.unconfirmed.length && e.status !== 'conflict';
+const idle = (e: Entry) => !e.pending && !e.sending && !e.inflight && !e.create;
 
 /** Register a freshly loaded note. Returns the content to show (a local draft wins). */
-export function track(note: Note): { title: string; content: string; fromDraft: boolean } {
+export function track(note: Note): { title: string; content: string } {
   const e = entry(note.id, note.version);
   const unsaved = e.sending || e.pending ? { ...e.sending, ...e.pending } : null;
-  if (unsaved) return { title: unsaved.title ?? note.title, content: unsaved.content ?? note.content, fromDraft: true };
+  if (unsaved) return { title: unsaved.title ?? note.title, content: unsaved.content ?? note.content };
   const draft = takeDraft(note.id);
   if (draft && (draft.content !== undefined || draft.title !== undefined)) {
     const differs =
       (draft.content !== undefined && draft.content !== note.content) || (draft.title !== undefined && draft.title !== note.title);
-    // A draft that changes nothing from what it was made on isn't an edit, however old that text is.
+    // A no-op draft isn't an edit.
     if (differs && !draftChangesNothing(draft)) {
       resumeDraft(e, draft);
-      // Made on the version shown: that's the text it was made on, if the draft didn't keep it.
+      // Made on the version shown: that's its base, if the draft didn't keep one.
       if (note.version === draft.baseVersion) e.base = { title: e.base.title ?? note.title, content: e.base.content ?? note.content };
       setStatus(e, 'pending');
       schedule(e, 50);
-      return { title: draft.title ?? note.title, content: draft.content ?? note.content, fromDraft: true };
+      return { title: draft.title ?? note.title, content: draft.content ?? note.content };
     }
     try {
       localStorage.removeItem(draftKey(note.id));
@@ -515,34 +548,57 @@ export function track(note: Note): { title: string; content: string; fromDraft: 
   if (idle(e)) {
     e.baseVersion = note.version;
     e.base = { title: note.title, content: note.content };
-    e.basePrint = null;
   }
-  return { title: note.title, content: note.content, fromDraft: false };
+  return { title: note.title, content: note.content };
 }
 
 /**
- * An edit. A change made from outside the editor names the version its text came from (and that text,
- * when it's known): with nothing of this note's unsaved here, that's what it's saved on top of, so a
- * newer text elsewhere is merged or conflicts instead of being overwritten, and an older remembered base
- * doesn't cause a false conflict.
+ * An edit from outside the editor names the version (and text) it came from; when idle that becomes the
+ * base, so newer text elsewhere is merged instead of overwritten and a stale base can't cause a false conflict.
  */
 export function edit(id: string, patch: Patch, baseVersion?: number, baseText?: Patch) {
   const e = entry(id, baseVersion);
   if (baseVersion && idle(e)) {
     if (baseText) e.base = { ...baseText };
     else if (baseVersion !== e.baseVersion) e.base = {};
-    if (baseText || baseVersion !== e.baseVersion) e.basePrint = null;
     e.baseVersion = baseVersion;
   }
   e.pending = { ...e.pending, ...patch };
   e.editedAt = Date.now();
-  writeDraft(e);
-  if (e.status !== 'conflict') setStatus(e, 'pending');
+  noteDraft(e);
+  setStatus(e, 'pending');
   schedule(e, SAVE_DELAY);
 }
 
+/**
+ * On a long note a per-keystroke draft cost more than the editor itself, so it's throttled while typing
+ * and written at once before a save, on hide/close, and on lock or freeze. Only a silent crash loses typing.
+ */
+const DRAFT_LARGE = 20_000;
+const DRAFT_EVERY = 400;
+const draftTimers = new Map<Entry, ReturnType<typeof setTimeout>>();
+const draftWrittenAt = new WeakMap<Entry, number>();
+
+function noteDraft(e: Entry) {
+  const size = (e.pending?.content?.length ?? 0) + (e.sending?.content?.length ?? 0) + (e.base.content?.length ?? 0);
+  if (size < DRAFT_LARGE) return writeDraft(e);
+  if (draftTimers.has(e)) return;
+  const wait = (draftWrittenAt.get(e) ?? 0) + DRAFT_EVERY - Date.now();
+  if (wait <= 0) return writeDraft(e);
+  draftTimers.set(
+    e,
+    setTimeout(() => {
+      draftTimers.delete(e);
+      writeDraft(e);
+    }, wait),
+  );
+}
+
+function writeWaitingDrafts() {
+  for (const e of [...draftTimers.keys()]) writeDraft(e);
+}
+
 function schedule(e: Entry, delay: number) {
-  if (e.status === 'conflict') return;
   if (e.timer) clearTimeout(e.timer);
   e.timer = setTimeout(() => {
     e.timer = null;
@@ -559,21 +615,39 @@ export async function flush(id: string, opts: { force?: boolean; keepalive?: boo
   }
   while (e.inflight) await e.inflight;
   if (!e.pending || frozen) return;
-  // "Keep mine" holds until it's saved: retried after a dropped connection, it's still forced, not
-  // turned back into a question about a conflict already answered.
+  // Nothing in it yet: it stays only here, and is forgotten if left so (discardIfEmpty).
+  if (e.create && blank(localText(e))) {
+    e.pending = null;
+    writeDraft(e);
+    setStatus(e, 'saved');
+    return;
+  }
+  // A retry after a dropped connection stays forced.
   if (e.keepMine) opts = { ...opts, force: true };
-  if (e.status === 'conflict' && !opts.force) return;
   if (Date.now() < pausedUntil) {
-    // Today's allowance is used up (pauseUntilReset): kept in the draft, sent once it resets.
     e.error = pausedReason;
     setStatus(e, 'error');
     return;
   }
-  // Nothing differs from the text the edits were made on (typed and undone, a box ticked and unticked),
-  // and no earlier save of it may have landed: there's nothing to send. Sending it anyway would meet
-  // any newer version from another device as a "conflict" (and, encrypted, make a new version of the
-  // same text, since the server can't compare it).
-  if (!opts.force && !e.sentPrints.length && unchangedFrom(e.pending, e.base, basePrintOf(e))) {
+  // Locked: nothing goes unencrypted; sent once unlocked.
+  if (mustEncrypt && !currentCodec()) {
+    e.error = 'Your notes are end-to-end encrypted. Unlock this device to save these edits.';
+    setStatus(e, 'error');
+    scheduleBackoff();
+    return;
+  }
+  if (e.create) {
+    const making = createRemotely(e, e.create, opts.keepalive);
+    e.inflight = making;
+    try {
+      await making;
+    } finally {
+      e.inflight = null;
+    }
+    return;
+  }
+  // A no-op save would meet any newer version as a false conflict (and, encrypted, make a new version).
+  if (!opts.force && unchangedFrom(e.pending, e.base)) {
     e.pending = null;
     writeDraft(e);
     setStatus(e, 'saved');
@@ -582,40 +656,30 @@ export async function flush(id: string, opts: { force?: boolean; keepalive?: boo
 
   const sending = e.pending;
   const base = e.baseVersion;
-  const saveId = newId(12);
   e.pending = null;
   e.sending = sending;
-  e.sendingId = saveId;
-  e.sentPrints = [...e.sentPrints, { id: saveId, ...printOf(sending) }].slice(-5);
-  // On disk before it goes: if the page is closed or killed before the reply (a phone locking), the
-  // next session knows this save may have landed, and can tell from the server whether it did.
+  // On disk before it goes, so a page killed before the reply still has it.
   writeDraft(e);
   setStatus(e, 'saving');
+  const snapshot = replacesMuch(e.base.content, sending.content);
   const run = (async () => {
     try {
       const meta = await api.updateNote(
         id,
-        { ...sending, baseVersion: e.baseVersion, saveId, force: opts.force || undefined },
+        { ...sending, baseVersion: e.baseVersion, force: opts.force || undefined, snapshot: snapshot || undefined },
         { keepalive: opts.keepalive },
       );
-      // Deleted for good meanwhile, or signed out in another tab: this note's edits were dropped, and
-      // the reply mustn't put the note back in the list or a draft back in storage.
+      // Deleted for good or signed out meanwhile: don't put the note or its draft back.
       if (entries.get(id) !== e) return;
       e.sending = null;
-      e.sendingId = null;
-      e.unconfirmed = [];
-      e.sentPrints = [];
       e.baseVersion = meta.version;
-      // The server now has what was sent, on top of the text it was made on.
       e.base = {
         title: sending.title !== undefined ? cleanTitle(sending.title) : (e.base.title ?? meta.title),
         content: sending.content ?? e.base.content,
       };
-      e.basePrint = null;
-      e.conflict = null;
       e.error = null;
-      refreshOfflineCopy(id);
-      // Moved to the trash on another device: the edits were saved, but into a note in the trash.
+      // A title-only save gives the service worker no text, so its copy is refreshed.
+      if (sending.content === undefined) refreshOfflineCopy(id);
       const before = useApp.getState().notes[id];
       if (meta.deleted_at && before && !before.deleted_at) {
         toast(`“${noteTitle(meta.title)}” was moved to the trash on another device. Your edits were saved in it.`, {
@@ -623,9 +687,7 @@ export async function flush(id: string, opts: { force?: boolean; keepalive?: boo
           action: { label: 'Restore', run: () => void restoreNote(id) },
         });
       }
-      // The cached text is the one this save was built on (if it's at the version saved on top of):
-      // read it before upsertMeta drops it for its older version, then store it as the saved one. A
-      // cache older than that would pair its title or text with the new version.
+      // Read before upsertMeta drops it as older; only a cache at `base` may be carried to the new version.
       const cached = noteCache.get(id);
       upsertMeta(meta);
       if (cached && cached.version === base) {
@@ -642,51 +704,27 @@ export async function flush(id: string, opts: { force?: boolean; keepalive?: boo
       writeDraft(e);
       setStatus(e, e.pending ? 'pending' : 'saved');
       if (e.pending) schedule(e, SAVE_DELAY);
+      else setTimeout(() => takeLeftover(e), 0);
     } catch (err) {
-      // Deleted for good meanwhile, or signed out in another tab: nothing to keep or rescue.
       if (entries.get(id) !== e) return;
       e.sending = null;
-      e.sendingId = null;
       e.pending = { ...sending, ...e.pending };
-      // A refusal (4xx) means it wasn't saved; anything else may have been, with the reply lost.
-      const refused = err instanceof ApiError && err.status >= 400 && err.status < 500;
-      if (!refused) e.unconfirmed = [...e.unconfirmed, { id: saveId, patch: sending }].slice(-5);
       writeDraft(e);
       let failure: unknown = err;
-      // Only the server's own "note not found", not any 404 (an unknown route, a proxy page).
+      // Only the server's own "not found", not a proxy's 404.
       if (err instanceof ApiError && err.status === 404 && err.code === 'not_found') {
         try {
-          await rescueDeleted(e);
+          rescueDeleted(e);
           return;
         } catch (rescueErr) {
           failure = rescueErr;
         }
       }
-      if (failure instanceof NetworkError) {
-        setStatus(e, 'offline');
-        scheduleRetry();
-      } else if (failure instanceof ApiError && failure.status === 409 && failure.code === 'conflict') {
+      if (failure instanceof ApiError && failure.status === 409 && failure.code === 'conflict') {
         const info = (failure.data ?? {}) as ConflictInfo;
-        const saved = info.note ?? null;
-        if (saved && (await settleWith(e, saved, info))) return;
-        if (entries.get(id) !== e) return;
-        e.conflict = saved;
-        setStatus(e, 'conflict');
-        tellIfInBackground(e, 'was changed on another device. Open it to choose which version to keep.');
-      } else if (failure instanceof ApiError && failure.code === 'quota_exceeded') {
-        e.error = failure.message;
-        setStatus(e, 'error');
-        pauseUntilReset(failure);
+        await settle(e, info.note ?? null, info.now);
       } else {
-        e.error = failure instanceof Error ? failure.message : 'Save failed';
-        if (failure instanceof ApiError && NO_RETRY.has(failure.status)) {
-          setStatus(e, 'failed');
-          // A session that ended has its own banner; anything else is about this note.
-          if (failure.status !== 401 && failure.status !== 403) tellIfInBackground(e, `couldn’t be saved: ${e.error}`);
-        } else {
-          setStatus(e, 'error');
-          scheduleBackoff();
-        }
+        saveFailed(e, failure);
       }
     }
   })();
@@ -698,86 +736,234 @@ export async function flush(id: string, opts: { force?: boolean; keepalive?: boo
   }
 }
 
-/**
- * The text each field of the edits here was changed from, as far as the server's version goes: the
- * text they were made on, or, when one of this device's saves landed without it hearing back (and the
- * newer version was built on it), what that save sent.
- */
-function startingText(e: Entry, theirs: Note, saves: string[]): Patch {
-  const from: Patch = { ...e.base };
-  // Oldest first, so a later save that landed counts over an earlier one, field by field.
-  for (const p of e.sentPrints) {
-    // Listed by the server as part of the note's text; or (from a server that doesn't list saves, or a
-    // draft from before saves had ids) exactly what the note holds now.
-    if (!(p.id && saves.includes(p.id)) && !holdsPrint(theirs, p)) continue;
-    const sent = e.unconfirmed.find((u) => u.id === p.id)?.patch;
-    for (const f of FIELDS) {
-      const print = p[printKey(f)];
-      if (print === undefined) continue;
-      const mine = e.pending?.[f];
-      if (sent?.[f] !== undefined) from[f] = sent[f];
-      else if (print === printField(f, theirs[f])) from[f] = theirs[f];
-      // Nothing typed here since that save: what's here is already in the newer version's history.
-      else if (mine !== undefined && print === printField(f, mine)) from[f] = mine;
-      // Otherwise only its fingerprint is known: merge from the text the edits were made on.
+function saveFailed(e: Entry, failure: unknown) {
+  if (failure instanceof NetworkError) {
+    setStatus(e, 'offline');
+    scheduleBackoff();
+  } else if (failure instanceof ApiError && failure.code === 'encryption_required' && !currentCodec()) {
+    mustEncrypt = true;
+    e.error = failure.message;
+    setStatus(e, 'error');
+    scheduleBackoff();
+  } else if (failure instanceof ApiError && failure.code === 'quota_exceeded') {
+    e.error = failure.message;
+    setStatus(e, 'error');
+    pauseUntilReset(failure);
+  } else {
+    e.error = failure instanceof Error ? failure.message : 'Save failed';
+    if (failure instanceof ApiError && NO_RETRY.has(failure.status)) {
+      setStatus(e, 'failed');
+      // A session that ended has its own banner; anything else is about this note.
+      if (failure.status !== 401 && failure.status !== 403) tellIfInBackground(e, `couldn’t be saved: ${e.error}`);
+    } else {
+      setStatus(e, 'error');
+      scheduleBackoff();
     }
   }
-  return from;
+}
+
+function localText(e: Entry): { title: string; content: string } {
+  return { title: e.pending?.title ?? e.sending?.title ?? '', content: e.pending?.content ?? e.sending?.content ?? '' };
+}
+
+function localMeta(e: Entry, c: LocalNote): NoteMeta {
+  const { title, content } = localText(e);
+  let info: NoteInfo = {};
+  try {
+    info = JSON.parse(makeInfo(content)) as NoteInfo;
+  } catch {
+    /* no summary: the list shows the note without one */
+  }
+  return {
+    id: e.id,
+    folder_id: c.folder_id,
+    title: cleanTitle(title),
+    excerpt: makeExcerpt(content),
+    info,
+    tags: c.tags,
+    pinned: c.pinned,
+    // Version 0: not on the server (it makes a note at version 1).
+    version: 0,
+    created_at: c.created_at,
+    updated_at: e.editedAt || c.created_at,
+    deleted_at: null,
+  };
+}
+
+/** A new note's first save with text: made on the server under the id chosen here. */
+async function createRemotely(e: Entry, c: LocalNote, keepalive?: boolean): Promise<void> {
+  const sending = localText(e);
+  e.pending = null;
+  e.sending = sending;
+  writeDraft(e);
+  setStatus(e, 'saving');
+  upsertMeta(localMeta(e, c));
+  let meta: NoteMeta;
+  try {
+    meta = await api.createNote(
+      { id: e.id, ...sending, folder_id: c.folder_id, tags: c.tags, pinned: c.pinned, created_at: c.created_at },
+      { keepalive },
+    );
+  } catch (err) {
+    if (entries.get(e.id) !== e) return;
+    e.sending = null;
+    // Read afresh: edits may have arrived during the request.
+    e.pending = { ...sending, ...(e.pending as Patch | null) };
+    // Only a 4xx means it wasn't made.
+    if (!(err instanceof ApiError && err.status >= 400 && err.status < 500)) e.made ??= { folder_id: c.folder_id, tags: c.tags, pinned: c.pinned };
+    writeDraft(e);
+    if (err instanceof ApiError && err.status === 409 && err.code === 'exists') madeAlready(e, c, (err.data as ConflictInfo | undefined)?.note);
+    else saveFailed(e, err);
+    return;
+  }
+  if (entries.get(e.id) !== e) return;
+  e.create = null;
+  e.sending = null;
+  e.baseVersion = meta.version;
+  e.base = { title: cleanTitle(sending.title), content: sending.content };
+  e.error = null;
+  upsertMeta(meta);
+  noteCache.set(e.id, { ...meta, content: sending.content });
+  savedListeners.forEach((fn) => fn(e.id, meta.version, sending.content, 0));
+  failedRounds = 0;
+  writeDraft(e);
+  setStatus(e, e.pending ? 'pending' : 'saved');
+  if (e.pending) schedule(e, SAVE_DELAY);
 }
 
 /**
- * A save refused because the note is at a newer version (`theirs`), saved on another device or by an
- * earlier save of this one. Settles it without asking when that's safe (see the top of this file).
- * False when it's the person's choice.
+ * The random id chosen here was taken, so by an earlier try whose reply was lost: carried on from as an
+ * edit of that note. At version 1 it holds what a try sent, the base of the edits here; past that, the
+ * base is unknown and a 409 settles it.
  */
-async function settleWith(e: Entry, theirs: Note, info: ConflictInfo): Promise<boolean> {
+function madeAlready(e: Entry, c: LocalNote, there: Note | undefined) {
+  e.create = null;
+  e.base = there?.version === 1 ? { title: there.title, content: there.content } : {};
+  if (there?.version === 1) e.baseVersion = 1;
+  const made = e.made;
+  if (there) {
+    const { content: _c, ...listed } = there;
+    upsertMeta(listed);
+    // Moved, tagged or pinned here after that try went.
+    const since: Partial<Omit<LocalNote, 'created_at'>> = {};
+    if (made && c.folder_id !== made.folder_id) since.folder_id = c.folder_id;
+    if (made && c.tags.join('\n') !== made.tags.join('\n')) since.tags = c.tags;
+    if (made && c.pinned !== made.pinned) since.pinned = c.pinned;
+    if (Object.keys(since).length) void updateNoteMeta(e.id, since);
+  }
+  setStatus(e, 'pending');
+  schedule(e, 50);
+}
+
+/**
+ * Every new note starts here, and reaches the server with its first save that has text (createRemotely).
+ * Refused only when it has text that can't be kept on this device while offline, so the caller keeps it.
+ */
+export function keepNewNote(
+  id: string,
+  data: { title: string; content: string; folder_id: string | null; tags: string[]; pinned: boolean },
+): NoteMeta {
+  const e = entry(id, 0);
+  const c: LocalNote = { folder_id: data.folder_id, tags: cleanTags(data.tags), pinned: data.pinned, created_at: Date.now() };
+  const text = { title: data.title, content: data.content };
+  e.create = c;
+  e.editedAt = Date.now();
+  if (blank(text)) return localMeta(e, c);
+  e.pending = { ...text };
+  writeDraft(e);
+  const kept = draftStored(id);
+  if (!kept && !serverReachable()) {
+    entries.delete(id);
+    emit();
+    throw new Error('This browser’s storage is full, so a new note can’t be kept on this device while you’re offline. Free some space, or try again once you’re online.');
+  }
+  setStatus(e, serverReachable() ? 'pending' : 'offline');
+  // Not kept on this device (storage full, say): sent at once.
+  schedule(e, kept ? SAVE_DELAY : 0);
+  return localMeta(e, c);
+}
+
+/** A new note left with nothing in it: never sent, so simply forgotten (true). */
+export function discardIfEmpty(id: string): boolean {
+  const e = entries.get(id);
+  if (!e?.create || e.inflight || !blank(localText(e))) return false;
+  forget(id);
+  removeMeta(id);
+  return true;
+}
+
+/** Made here and not on the server yet (see keepNewNote). */
+export function isLocalNote(id: string): boolean {
+  return !!entries.get(id)?.create;
+}
+
+function localNotes(): NoteMeta[] {
+  const out: NoteMeta[] = [];
+  for (const e of entries.values()) if (e.create) out.push(localMeta(e, e.create));
+  return out;
+}
+
+/** Opened by address before App recovered drafts, it's taken up now. */
+export function localNote(id: string): Note | null {
+  if (!entries.has(id) && isLocalNoteData(readDraft(id)?.create)) recoverNote(id);
+  const e = entries.get(id);
+  return e?.create ? { ...localMeta(e, e.create), content: localText(e).content } : null;
+}
+
+/** False when not a local note, or already on its way (then the change goes to the server as usual). */
+export function amendLocalNote(id: string, patch: Partial<Pick<NoteMeta, 'folder_id' | 'tags' | 'pinned'>>): boolean {
+  const e = entries.get(id);
+  if (!e?.create || e.inflight) return false;
+  if (patch.folder_id !== undefined) e.create.folder_id = patch.folder_id;
+  if (patch.tags !== undefined) e.create.tags = cleanTags(patch.tags);
+  if (patch.pinned !== undefined) e.create.pinned = patch.pinned;
+  writeDraft(e);
+  upsertMeta(localMeta(e, e.create));
+  return true;
+}
+
+/** Settles a 409 without asking (see the top of this file). */
+async function settle(e: Entry, theirs: Note | null, serverNow: number | undefined) {
+  // Unreadable here (it couldn't be decrypted): ours goes on top, and the server keeps theirs in history.
+  if (!theirs) return keepOurs(e, null, {});
   const mine = e.pending ?? {};
-  const from = startingText(e, theirs, Array.isArray(info.saves) ? info.saves : []);
   const rest: Patch = {};
-  let combinable = true;
+  let clash = false;
   for (const f of FIELDS) {
     const value = mine[f];
     if (value === undefined || same(f, value, theirs[f])) continue;
-    const was = from[f];
+    const was = e.base[f];
     // Nothing changed here: the newer version stands.
-    if (was === undefined ? e.basePrint?.[printKey(f)] === printField(f, value) : same(f, value, was)) continue;
-    if (was === undefined) {
-      combinable = false;
-      break;
-    }
+    if (was !== undefined && same(f, value, was)) continue;
     // Changed only here.
-    if (same(f, theirs[f], was)) {
+    if (was !== undefined && same(f, theirs[f], was)) {
       rest[f] = value;
       continue;
     }
-    const merged = f === 'content' ? merge3(norm(f, was), norm(f, value), norm(f, theirs[f])) : null;
+    const merged = was !== undefined && f === 'content' ? merge3(norm(f, was), norm(f, value), norm(f, theirs[f])) : null;
     if (merged === null) {
-      combinable = false;
-      break;
-    }
-    if (merged !== norm(f, theirs[f])) rest[f] = merged;
+      clash = true;
+      rest[f] = value;
+    } else if (merged !== norm(f, theirs[f])) rest[f] = merged;
   }
-  if (combinable) {
-    // Something of each device's in the result: say so, as the note just changed under the person's eyes.
-    const theirsChanged = FIELDS.some((f) => from[f] !== undefined && !same(f, theirs[f], from[f]!));
+  if (!clash) {
+    // Said when the note changes under the person's eyes (not when theirs was all in ours already).
+    const shown = { title: mine.title ?? e.base.title, content: mine.content ?? e.base.content };
+    const changes = FIELDS.some((f) => shown[f] !== undefined && !same(f, shown[f]!, rest[f] ?? theirs[f]));
     adopt(e, theirs, rest);
-    if (e.pending && theirsChanged) {
+    if (e.pending && changes) {
       toast(`“${noteTitle(e.pending.title ?? theirs.title)}” was also changed on another device. Both sets of changes are kept.`, { timeout: 8000 });
     }
-    return true;
+    return;
   }
-  if (olderHere(e, theirs, info.now)) return keepNewer(e, theirs);
-  return false;
+  if (olderHere(e, theirs, serverNow)) return keepNewer(e, theirs);
+  keepOurs(e, theirs, rest);
 }
 
-/** The newer version is the note's text now, with `rest` (what's still different here) to be saved on top. */
+/** `rest` (still different here) is saved on top. */
 function adopt(e: Entry, theirs: Note, rest: Patch) {
   e.baseVersion = theirs.version;
   e.base = { title: theirs.title, content: theirs.content };
-  e.basePrint = null;
-  e.unconfirmed = [];
-  e.sentPrints = [];
-  e.conflict = null;
   const { content: _content, ...meta } = theirs;
   upsertMeta(meta);
   noteCache.set(e.id, theirs);
@@ -787,59 +973,65 @@ function adopt(e: Entry, theirs: Note, rest: Patch) {
   const shown = { title: rest.title ?? theirs.title, content: rest.content ?? theirs.content };
   replacedListeners.forEach((fn) => fn(e.id, shown));
   if (e.pending) schedule(e, 50);
-  else refreshOfflineCopy(e.id);
+  else {
+    refreshOfflineCopy(e.id);
+    setTimeout(() => takeLeftover(e), 0);
+  }
 }
 
-/**
- * Whether the edits here were made before the other device saved its version. Each age is measured
- * on one clock (the server's for theirs, this device's for these), so a device whose clock is off
- * doesn't change the answer.
- */
+/** Each age is measured on its own clock, so a device with a wrong clock can't change the answer. */
 function olderHere(e: Entry, theirs: Note, serverNow: number | undefined): boolean {
   if (!e.editedAt) return false;
   const theirsAge = (typeof serverNow === 'number' ? serverNow : Date.now()) - theirs.updated_at;
   return Date.now() - e.editedAt > theirsAge + OLDER_MARGIN_MS;
 }
 
-/**
- * Edits here that can't be combined with a version another device saved after them: that newer
- * version stays, as it would when picking up on one device where another left off. The edits from
- * here are kept in the note's history first; if that can't be done, or more is typed meanwhile, the
- * choice is the person's after all.
- */
-async function keepNewer(e: Entry, theirs: Note): Promise<boolean> {
+const historyAction = (id: string) => ({
+  label: 'Version history',
+  run: () => {
+    if (useApp.getState().noteId !== id) openNote(id);
+    useApp.setState({ historyFor: id });
+  },
+});
+
+/** The newer version stays and our older edits go into history first; failing that, the save is tried again later. */
+async function keepNewer(e: Entry, theirs: Note) {
   const editedAt = e.editedAt;
   const mine = e.pending ?? {};
   const kept = { title: mine.title ?? e.base.title ?? theirs.title, content: mine.content ?? e.base.content ?? theirs.content };
   try {
     await api.keepVersion(e.id, kept, editedAt);
-  } catch {
-    return false;
+  } catch (err) {
+    if (entries.get(e.id) === e) saveFailed(e, err);
+    return;
   }
-  if (entries.get(e.id) !== e || e.editedAt !== editedAt) return false;
+  if (entries.get(e.id) !== e) return;
+  // Typed meanwhile, so now the later edit: settled again on the next try.
+  if (e.editedAt !== editedAt) return schedule(e, 50);
   adopt(e, theirs, {});
   toast(
     `“${noteTitle(theirs.title)}” was changed on another device after your edits here, so it shows that newer version. Your edits are kept in its version history.`,
-    {
-      timeout: 12_000,
-      action: {
-        label: 'Version history',
-        run: () => {
-          if (useApp.getState().noteId !== e.id) openNote(e.id);
-          useApp.setState({ historyFor: e.id });
-        },
-      },
-    },
+    { timeout: 12_000, action: historyAction(e.id) },
   );
-  return true;
+}
+
+/** Ours is the later edit: saved over theirs by a forced save, and the server keeps what that replaces in history. */
+function keepOurs(e: Entry, theirs: Note | null, rest: Patch) {
+  e.keepMine = true;
+  if (theirs) adopt(e, theirs, rest);
+  else {
+    setStatus(e, 'pending');
+    schedule(e, 50);
+  }
+  toast(
+    `“${noteTitle(e.pending?.title ?? theirs?.title ?? useApp.getState().notes[e.id]?.title)}” had another version saved meanwhile. Your edits here are kept, and the other version is in its version history.`,
+    { timeout: 12_000, action: historyAction(e.id) },
+  );
 }
 
 const replacedListeners = new Set<(id: string, text: { title: string; content: string }) => void>();
 
-/**
- * The text to show for a note after a refused save was settled without asking: another device's newer
- * version, or that with the edits made here combined in. The note's view shows it in place.
- */
+/** After a 409 was settled without asking, the text the note's view should show in place. */
 export function onTextReplaced(fn: (id: string, text: { title: string; content: string }) => void): () => void {
   replacedListeners.add(fn);
   return () => {
@@ -850,10 +1042,8 @@ export function onTextReplaced(fn: (id: string, text: { title: string; content: 
 const refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 /**
- * The service worker keeps the copy of each note it last fetched, for reading offline. Saving doesn't
- * change that copy, so after a burst of saves the note is fetched once more to bring it up to date;
- * otherwise reopening it offline (say, after the phone closed the tab) would show the text from
- * before this session's edits, and edits made on top of that would conflict with them.
+ * For saves the note-saved message doesn't cover (title-only, or settled from theirs): otherwise reopening
+ * offline would show older text, and edits on top of it would conflict.
  */
 function refreshOfflineCopy(id: string) {
   if (!navigator.serviceWorker?.controller) return;
@@ -869,11 +1059,8 @@ function refreshOfflineCopy(id: string) {
   );
 }
 
-/**
- * The note was deleted for good on another device (or its trash was emptied) while this device
- * still had edits for it. Rather than retry forever or drop them, save them as a new note.
- */
-async function rescueDeleted(e: Entry) {
+/** Deleted for good elsewhere while edits were pending here: save them as a new note, not drop them. */
+function rescueDeleted(e: Entry) {
   const lost = e.pending;
   const cached = noteCache.get(e.id);
   const title = lost?.title ?? cached?.title ?? '';
@@ -881,16 +1068,11 @@ async function rescueDeleted(e: Entry) {
   if (title.trim() || content.trim()) {
     const { folders } = useApp.getState();
     const folderId = cached?.folder_id && folders.some((f) => f.id === cached.folder_id) ? cached.folder_id : null;
-    // Under an id of its own made from the deleted note's: a reply lost on the way (the 404 comes back
-    // on the retry, and so does this) or a page closed meanwhile finds this copy instead of a second.
-    const meta = await api.createNoteOnce({ id: idFor(e.id, 'kept'), title, content, folder_id: folderId, tags: cached?.tags ?? [] });
+    const meta = keepNewNote(newId(), { title, content, folder_id: folderId, tags: cached?.tags ?? [], pinned: false });
     upsertMeta(meta);
     noteCache.set(meta.id, { ...meta, content });
-    // Anything typed while the copy was being made goes to the copy as well.
-    if (e.pending && e.pending !== lost) edit(meta.id, e.pending, meta.version, { title: meta.title, content });
     const viewing = useApp.getState().noteId === e.id;
     if (viewing) {
-      // They were just editing it, so the copy opens ready to type in.
       preferredMode.set(meta.id, 'edit');
       openNote(meta.id, { replace: true });
     }
@@ -899,13 +1081,13 @@ async function rescueDeleted(e: Entry) {
       ...(viewing ? {} : { action: { label: 'Open', run: () => openNote(meta.id) } }),
     });
   }
-  // Nothing more should be sent for the deleted note, including by a flush already waiting its turn.
+  // Including by a flush already waiting its turn.
   e.pending = null;
   forget(e.id);
   removeMeta(e.id);
 }
 
-function scheduleRetry(delay = 10_000) {
+function scheduleRetry(delay: number) {
   if (retryTimer) return;
   retryTimer = setTimeout(() => {
     retryTimer = null;
@@ -913,12 +1095,7 @@ function scheduleRetry(delay = 10_000) {
   }, delay);
 }
 
-/**
- * Saves the server keeps failing (a 5xx, a refusal that isn't about the note) are tried again each
- * round twice as long after the last, from 20 seconds up to 15 minutes; a save that lands starts the
- * count again. Every 20 seconds for good was some 4,300 requests a day for each such note, out of the
- * free plan's 100,000.
- */
+/** Every 20 s forever was ~4,300 requests a day per note, of the free plan's 100,000. */
 const RETRY_FIRST = 20_000;
 const RETRY_LONGEST = 15 * 60_000;
 let failedRounds = 0;
@@ -927,15 +1104,16 @@ function scheduleBackoff() {
   scheduleRetry(Math.min(RETRY_LONGEST, RETRY_FIRST * 2 ** Math.min(failedRounds++, 6)));
 }
 
-/**
- * Until when nothing is sent: one of Cloudflare's free daily allowances is used up (requests, D1 rows,
- * KV writes), and every try before it resets at 00:00 UTC would fail too. The edits wait in the drafts;
- * the person is told once. A minute's spread after midnight, so devices don't all come back at once.
- */
+/** A daily Cloudflare allowance is used up: nothing is sent until it resets at 00:00 UTC. */
 let pausedUntil = 0;
 let pausedReason = '';
+
+/** Locked: nothing is sent until this device is unlocked and can encrypt. */
+let mustEncrypt = false;
+
 function pauseUntilReset(err: ApiError) {
   const resetAt = (err.data as { resetAt?: number } | undefined)?.resetAt ?? Date.now() + 3_600_000;
+  // Spread over a minute so devices don't all come back at once.
   const until = resetAt + Math.round(Math.random() * 60_000);
   const told = pausedUntil > Date.now();
   pausedUntil = until;
@@ -950,29 +1128,28 @@ function pauseUntilReset(err: ApiError) {
 }
 
 export async function flushAll(opts: { keepalive?: boolean } = {}) {
-  // Conflicts wait for a choice, and 'failed' saves for the next edit or Ctrl/⌘ S: resending them
-  // in the background would only fail the same way.
+  // 'failed' waits for the next edit or Ctrl/⌘ S.
   await Promise.all(
     [...entries.values()]
-      .filter((e) => e.pending && e.status !== 'conflict' && e.status !== 'failed')
+      .filter((e) => e.pending && e.status !== 'failed')
       .map((e) => flush(e.id, opts)),
   );
 }
 
-/**
- * Push any drafts left over from a previous session (e.g. written offline): this tab's own, and those
- * of tabs that are no longer open. Another open tab's drafts are its own to send.
- */
+/** This tab's leftover drafts and those of closed tabs; an open tab's are its own to send. */
 export function recoverDrafts() {
   // Signing out or locking: drafts are being cleared or encrypted, not taken up.
   if (frozen) return;
   const notes = new Set<string>();
+  const ask = new Set<string>();
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
       const p = parseDraftKey(key);
-      if (p) notes.add(p.noteId);
-      // Marks of tabs gone for over a day: tidied away.
+      if (p) {
+        notes.add(p.noteId);
+        if (p.owner !== null && p.owner !== tabId && tabOpen(p.owner)) ask.add(p.owner);
+      }
       else if (key?.startsWith(TAB_PREFIX) && Date.now() - Number(localStorage.getItem(key) || 0) > 86_400_000) {
         localStorage.removeItem(key);
         i--;
@@ -982,78 +1159,90 @@ export function recoverDrafts() {
     /* ignore */
   }
   for (const id of notes) {
-    if (entries.has(id)) continue;
-    const draft = takeDraft(id);
-    if (!draft || (draft.title === undefined && draft.content === undefined)) continue;
-    // Changes nothing from the text it was made on, and no save of it may have landed: nothing to send.
-    if (!draft.sent?.length && draftChangesNothing(draft)) {
-      dropDrafts(id);
-      continue;
-    }
-    const e = entry(id, draft.baseVersion);
-    resumeDraft(e, draft);
-    e.status = 'pending';
-    schedule(e, 1500);
+    const known = entries.get(id);
+    if (known) takeLeftover(known);
+    else recoverNote(id);
   }
+  for (const meta of localNotes()) if (!useApp.getState().notes[meta.id]) upsertMeta(meta);
+  // Silent tabs are gone: take their drafts now, not once their marks are old.
+  if (ask.size) void askTabs(ask).then((silent) => silent.length && recoverDrafts());
 }
 
-/**
- * Resolve a conflict: keep the local text (overwrite) or take the saved one. Keeping it sends `shown`,
- * the whole note as this device shows it, not only the fields edited here: otherwise a title kept
- * from here would be mixed with a body changed elsewhere that this device never displayed. (The
- * server keeps the version it replaces in the note's history.)
- *
- * Taking theirs keeps this device's text in the note's history first (as keeping mine keeps theirs),
- * so a slip of the finger loses nothing; if that can't be done (offline), nothing changes and null is
- * returned. `keepMine: false` skips it, for "Keep both", which has just saved this text as its own note.
- */
-export async function resolveConflict(id: string, choice: 'mine' | 'theirs', shown?: Patch, opts: { keepMine?: boolean } = {}): Promise<Note | null> {
-  const e = entries.get(id);
-  if (!e) return null;
-  const theirs = e.conflict;
-  if (choice === 'mine') {
-    if (shown) e.pending = { ...e.pending, ...shown };
-    e.status = 'pending';
-    e.keepMine = true;
-    await flush(id, { force: true });
-    return null;
-  }
-  const mine = { ...e.base, ...e.sending, ...e.pending };
-  const differs = FIELDS.some((f) => mine[f] !== undefined && mine[f] !== (theirs ? theirs[f] : undefined));
-  if (opts.keepMine !== false && (e.pending || e.sending) && differs) {
-    try {
-      await api.keepVersion(id, { title: mine.title ?? theirs?.title ?? '', content: mine.content ?? theirs?.content ?? '' }, e.editedAt || Date.now());
-    } catch (err) {
-      toast(`Your version couldn’t be kept in the note’s history, so nothing was changed: ${err instanceof Error ? err.message : 'try again.'}`, {
-        kind: 'error',
-      });
-      return null;
+/** Resumes the newest draft with edits, dropping empty ones; others wait their turn (takeLeftover). */
+function recoverNote(id: string) {
+  if (frozen) return;
+  for (let tries = 0; tries < 20; tries++) {
+    const draft = takeDraft(id);
+    if (!draft) break;
+    if (draftHasEdits(draft)) {
+      const e = entry(id, draft.baseVersion);
+      resumeDraft(e, draft);
+      e.status = 'pending';
+      schedule(e, 1500);
+      emit();
+      break;
     }
-    // Discarded meanwhile (signed out in another tab): nothing more to do here.
-    if (entries.get(id) !== e) return null;
+    try {
+      localStorage.removeItem(draftKey(id));
+    } catch {
+      break;
+    }
   }
-  e.keepMine = false;
-  e.pending = null;
-  e.conflict = null;
-  e.unconfirmed = [];
-  e.sentPrints = [];
-  if (theirs) {
-    e.baseVersion = theirs.version;
-    e.base = { title: theirs.title, content: theirs.content };
-    e.basePrint = null;
-    noteCache.set(id, theirs);
-    upsertMeta(theirs);
-  }
-  writeDraft(e);
-  setStatus(e, 'saved');
-  return theirs;
 }
 
 export function pendingText(id: string): Patch | null {
   return entries.get(id)?.pending ?? null;
 }
 
-/** Everything of the note not yet confirmed saved: the save on its way, with later edits on top. */
+/**
+ * Before restoring a version: unsaved edits go into history, then are let go so they don't come back
+ * over the restored text. False (nothing changed) when they couldn't be kept.
+ */
+export async function setAsideUnsaved(id: string): Promise<boolean> {
+  const e = entries.get(id);
+  if (!e) return true;
+  if (e.timer) {
+    clearTimeout(e.timer);
+    e.timer = null;
+  }
+  while (e.inflight) await e.inflight;
+  const unsaved = e.sending || e.pending ? { ...e.sending, ...e.pending } : null;
+  if (unsaved && !unchangedFrom(unsaved, e.base)) {
+    const shown = noteCache.get(id);
+    try {
+      await api.keepVersion(
+        id,
+        {
+          title: unsaved.title ?? e.base.title ?? shown?.title ?? useApp.getState().notes[id]?.title ?? '',
+          content: unsaved.content ?? e.base.content ?? shown?.content ?? '',
+        },
+        e.editedAt || Date.now(),
+      );
+    } catch {
+      // Not restored, so the edits stay, and still need sending: their timer was stopped above.
+      schedule(e, SAVE_DELAY);
+      return false;
+    }
+  }
+  if (entries.get(id) !== e) return true;
+  e.pending = null;
+  e.sending = null;
+  e.keepMine = false;
+  e.error = null;
+  writeDraft(e);
+  setStatus(e, 'saved');
+  return true;
+}
+
+/** Sets the base for further edits (after a restore, say). */
+export function settleAt(id: string, version: number, text: { title: string; content: string }) {
+  const e = entry(id, version);
+  if (!idle(e)) return;
+  e.baseVersion = version;
+  e.base = { ...text };
+  setStatus(e, 'saved');
+}
+
 export function unsavedPatch(id: string): Patch | null {
   const e = entries.get(id);
   return e && (e.sending || e.pending) ? { ...e.sending, ...e.pending } : null;
@@ -1061,49 +1250,49 @@ export function unsavedPatch(id: string): Patch | null {
 
 const savedListeners = new Set<(id: string, version: number, content: string | undefined, base: number) => void>();
 
-/** Each confirmed save: the note's new version, its text if the save changed it, and the version it was saved on top of. */
+/** `content` only if the save changed it; `base` is the version it was saved on top of. */
 export function onNoteSaved(fn: (id: string, version: number, content: string | undefined, base: number) => void) {
   savedListeners.add(fn);
   return () => savedListeners.delete(fn);
-}
-
-export function conflictOf(id: string): Note | null {
-  return entries.get(id)?.conflict ?? null;
 }
 
 export function statusOf(id: string): SaveStatus {
   return entries.get(id)?.status ?? 'saved';
 }
 
-/** Why the last save failed, in words for the person. */
 export function errorOf(id: string): string | null {
   return entries.get(id)?.error ?? null;
 }
 
-/** Signing out (here or in another tab): stop saving anything from this one (its drafts are being deleted). */
+/** On sign-out (here or in another tab). */
 export function discardAll() {
   for (const e of entries.values()) if (e.timer) clearTimeout(e.timer);
+  for (const t of draftTimers.values()) clearTimeout(t);
+  draftTimers.clear();
   entries.clear();
-  // A save already on its way mustn't write its draft back into the storage being cleared.
+  // A save on its way mustn't write its draft back into the storage being cleared.
   frozen = true;
   if (retryTimer) clearTimeout(retryTimer);
   retryTimer = null;
-  // Nor may a note be fetched again into the offline copies being deleted.
+  // Nor refetch a note into the offline copies being deleted.
   for (const t of refreshTimers.values()) clearTimeout(t);
   refreshTimers.clear();
   emit();
 }
 
-/** Drop any queued edits and the local draft for a note (used when a note is deleted). */
 export function forget(id: string) {
   const e = entries.get(id);
   if (e?.timer) clearTimeout(e.timer);
+  const waiting = e && draftTimers.get(e);
+  if (waiting) {
+    clearTimeout(waiting);
+    draftTimers.delete(e);
+  }
   entries.delete(id);
   dropDrafts(id);
   emit();
 }
 
-/** The server version this device last synced for the note. */
 export function baseVersionOf(id: string): number {
   return entries.get(id)?.baseVersion ?? 0;
 }
@@ -1113,12 +1302,35 @@ export function hasUnsaved(): boolean {
   return false;
 }
 
+/** So files linked only from unsent text aren't taken for unused (cleanup.ts). */
+export function unsentTexts(): string[] {
+  const out: string[] = [];
+  for (const e of entries.values()) {
+    for (const p of [e.pending, e.sending]) if (p?.content !== undefined) out.push(p.content);
+  }
+  return out;
+}
+
+/** What a backup made from the server now would be missing, across all tabs' drafts. */
+export function notesNotOnServer(): string[] {
+  const ids = new Set<string>();
+  for (const e of entries.values()) if (e.pending || e.sending) ids.add(e.id);
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const p = parseDraftKey(localStorage.key(i));
+      if (p) ids.add(p.noteId);
+    }
+  } catch {
+    /* no storage: this tab's own are all there is */
+  }
+  return [...ids];
+}
+
 function subscribe(fn: () => void) {
   listeners.add(fn);
   return () => listeners.delete(fn);
 }
 
-/** Notes with edits stuck on this device (see Unsynced), for the "not synced" marker. */
 export function useUnsynced(): Unsynced[] {
   return useSyncExternalStore(subscribe, () => unsynced);
 }
@@ -1129,13 +1341,32 @@ export function useSaveStatus(id: string | null): SaveStatus {
 
 window.addEventListener('online', () => void flushAll());
 onReachabilityChange((reachable) => {
-  if (reachable) void flushAll();
+  if (!reachable) return;
+  // Back: the backoff starts over, but never the wait for the daily allowance.
+  if (retryTimer && Date.now() >= pausedUntil) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  failedRounds = 0;
+  void flushAll();
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') void flushAll({ keepalive: true });
+  // Back on screen: a save waiting out its backoff goes now.
+  if (document.visibilityState !== 'hidden') return void flushAll();
+  // A phone may stop the page any moment once it's hidden.
+  writeWaitingDrafts();
+  void flushAll({ keepalive: true });
+  // The service worker otherwise waits a while between list rewrites.
+  try {
+    navigator.serviceWorker?.controller?.postMessage({ type: 'flush-list' });
+  } catch {
+    /* no service worker here */
+  }
 });
-// Drafts are already in localStorage, so leaving the page never loses text;
-// this just gets them to the server sooner.
 window.addEventListener('pagehide', () => {
+  writeWaitingDrafts();
   if (hasUnsaved()) void flushAll({ keepalive: true });
 });
+window.addEventListener('beforeunload', writeWaitingDrafts);
+// A frozen page (a background tab on a phone) may be discarded without another event.
+document.addEventListener('freeze', writeWaitingDrafts);

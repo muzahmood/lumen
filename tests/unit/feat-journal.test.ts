@@ -71,6 +71,7 @@ vi.mock('../../src/lib/store', () => ({
   loadAll: h.loadAll,
   noteCache: h.noteCache,
   openNote: h.openNote,
+  toast: () => undefined,
   toastError: h.toastError,
   folderDescendants: (folders: Folder[], id: string) => {
     const out = new Set([id]);
@@ -271,7 +272,7 @@ describe('a note list that may be missing the entry', () => {
       h.useApp.setState({ lastSync: Date.now() });
     });
     await openJournal('2026-11-17');
-    expect(h.loadAll).toHaveBeenCalledWith(true);
+    expect(h.loadAll).toHaveBeenCalledWith(true, { ifIdle: true });
     expect(h.createNote).not.toHaveBeenCalled();
     expect(h.openNote).toHaveBeenCalledWith('phone');
   });
@@ -412,5 +413,12 @@ describe('which notes are entries', () => {
     expect(journalFolderId()).toBe('j');
     expect([...journalEntries().keys()].sort()).toEqual(['2026-10-01', '2026-11-01', '2026-11-02']);
     expect(isJournalEntry(note('x', '2026-11-03', 'o') as never, null)).toBe(false);
+  });
+});
+
+describe('a day with two entries', () => {
+  it('keeps the most recently edited one', () => {
+    library([], [note('old', '2026-03-04', null, ['journal'], 1), note('new', '2026-03-04', null, ['journal'], 5)]);
+    expect(journalEntries().get('2026-03-04')?.id).toBe('new');
   });
 });

@@ -10,7 +10,6 @@ import { EditorSelection, EditorState } from '@codemirror/state';
 import { EditorView, type WidgetType } from '@codemirror/view';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { ensureSyntaxTree } from '@codemirror/language';
-import { history, undo } from '@codemirror/commands';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // Mermaid needs a real layout engine; the widget only needs some SVG back.
@@ -19,17 +18,18 @@ vi.mock('mermaid', () => ({
 }));
 
 import { setCodec, type Codec } from '../../src/lib/api';
-import { imagePeeks, type EditorHost, type HostRef } from '../../src/lib/editorExtensions';
+import type { EditorHost, HostRef } from '../../src/lib/editorExtensions';
 import { livePreview } from '../../src/lib/livePreview';
-import { renderMarkdown } from '../../src/lib/markdown';
 import { loadExtras } from '../../src/lib/renderExtras';
 import { useSettings } from '../../src/lib/settings';
 import { useApp } from '../../src/lib/store';
 import { expectQuick } from './timing';
 
 beforeAll(async () => {
-  // The selection bubble asks whether the pointer is coarse.
+  // Link chips ask whether the pointer is coarse.
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {} })) as never;
+  // A diagram is shown as a picture of a blob: address; jsdom has none.
+  URL.createObjectURL ??= () => 'blob:http://localhost/diagram';
   // KaTeX loads on demand (src/lib/renderExtras.ts); the formula tests need it in.
   await loadExtras();
 });
@@ -49,7 +49,6 @@ function makeHost(titles: string[] = ['Note']) {
     (...args: unknown[]) =>
       void calls.push([name, ...args]);
   const host: EditorHost = {
-    openMermaid: record('openMermaid'),
     openDrawing: record('openDrawing'),
     pickImages: record('pickImages'),
     pickFiles: record('pickFiles'),
@@ -59,20 +58,18 @@ function makeHost(titles: string[] = ['Note']) {
     templates: () => [],
     insertTemplate: record('insertTemplate'),
     editDrawing: record('editDrawing'),
-    editMermaid: record('editMermaid'),
     openLink: record('openLink'),
     openWikilink: record('openWikilink'),
     noteExists: (t) => (calls.push(['noteExists', t]), titles.includes(t)),
     assetUrl: (src) => src,
     viewImage: record('viewImage'),
-    viewDiagram: record('viewDiagram'),
   };
   return { ref: { current: host } as HostRef, calls };
 }
 
 async function editor(
   doc: string,
-  opts: { focus?: boolean; cursor?: number; host?: HostRef; extensions?: 'live' | 'peeks'; undo?: boolean } = {},
+  opts: { focus?: boolean; cursor?: number; host?: HostRef } = {},
 ) {
   const parent = document.createElement('div');
   document.body.appendChild(parent);
@@ -81,11 +78,7 @@ async function editor(
     parent,
     state: EditorState.create({
       doc,
-      extensions: [
-        markdown({ base: markdownLanguage }),
-        opts.extensions === 'peeks' ? imagePeeks : livePreview(host),
-        opts.undo ? history() : [],
-      ],
+      extensions: [markdown({ base: markdownLanguage }), livePreview(host)],
     }),
   });
   views.push(view);
@@ -116,7 +109,7 @@ function token(w: WidgetType): string {
     case 'MathBlockWidget':
       return `[math block ${x.tex}]`;
     case 'MermaidWidget':
-      return '[diagram]';
+      return x.preview ? '[diagram preview]' : '[diagram]';
     case 'MathPreviewWidget':
       return `[preview ${x.tex}]`;
     case 'CodeLangWidget':
@@ -155,11 +148,10 @@ function shown(view: EditorView, from = 0, to = view.state.doc.length): string {
   return out + doc.slice(at, to);
 }
 
-/** Presses the Copy (or Format) button on the (first) code block's label. */
-function pressCopy(view: EditorView, button = '.cm-lp-code-copy') {
-  view.dom.querySelector(button)!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+/** Presses the Copy button on the (first) code block's label. */
+function pressCopy(view: EditorView) {
+  view.dom.querySelector('.cm-lp-code-copy')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
 }
-const pressFormat = (view: EditorView) => pressCopy(view, '.cm-lp-code-format');
 
 const shownLine = (view: EditorView, n: number) => {
   const line = view.state.doc.line(n);
@@ -228,8 +220,8 @@ describe('live preview', () => {
     const view = await editor(lines.join('\n'), { focus: true });
     for (let n = 1; n <= lines.length; n++) {
       view.dispatch({ selection: EditorSelection.cursor(view.state.doc.line(n).from) });
-      // A formula being edited also previews its result under its last line.
-      expect(shownLine(view, n).replace(/\[preview [^\]]*\]$/, ''), `line ${n}`).toBe(lines[n - 1]);
+      // A formula or diagram being edited also previews its result under its last line.
+      expect(shownLine(view, n).replace(/\[(?:diagram )?preview[^\]]*\]$/, ''), `line ${n}`).toBe(lines[n - 1]);
     }
     expect(view.state.doc.toString()).toBe(lines.join('\n'));
   });
@@ -268,14 +260,138 @@ describe('live preview', () => {
     expect(shown(view)).toBe('One\n**two**\n*three*\nfour');
   });
 
-  it('leaves code blocks, HTML and tables as written', async () => {
-    const doc = '```js\nconst a = **b**; // [x](y)\n```\n\n<div>**html** [[Note]]</div>\n\n| a | **b** |\n|---|---|\n| [x](y) | c |\n\nend';
+  it('leaves code blocks and HTML as written', async () => {
+    const doc = '```js\nconst a = **b**; // [x](y)\n```\n\n<div>**html** [[Note]]</div>\n\n```\n| a | b |\n|---|---|\n```\n\nend';
     const view = await editor(doc);
     const shownText = shown(view);
     expect(shownText).toContain('const a = **b**; // [x](y)');
     expect(shownText).toContain('<div>**html** [[Note]]</div>');
-    expect(shownText).toContain('| a | **b** |');
-    expect(view.dom.querySelectorAll('.cm-lp-table')).toHaveLength(3);
+    // A table in a code block is code.
+    expect(shownText).toContain('| a | b |');
+    expect(view.dom.querySelector('.cm-lp-table-block')).toBeNull();
+  });
+
+  describe('tables', () => {
+    const TABLE = '| a | **b** |\n|---|---|\n| [x](https://example.com/) | [[Note]] |';
+    const doc = `Before\n\n${TABLE}\n\nend`;
+
+    it('draws a table in place, as reading view does, while the cursor is elsewhere', async () => {
+      const view = await editor(doc, { focus: true, cursor: 0 });
+      expect(shown(view)).toBe('Before\n\n[TableWidget]\n\nend');
+      const table = view.dom.querySelector('.cm-lp-table-block table')!;
+      expect(table).not.toBeNull();
+      expect([...table.querySelectorAll('th')].map((c) => c.innerHTML)).toEqual(['a', '<strong>b</strong>']);
+      expect(table.querySelector('td a')!.getAttribute('href')).toBe('https://example.com/');
+    });
+
+    it('shows its Markdown, in monospace, once the cursor is in it', async () => {
+      const view = await editor(doc, { focus: true, cursor: doc.indexOf('| a') + 2 });
+      expect(shown(view)).toContain('| a | **b** |\n|---|---|');
+      expect(view.dom.querySelector('.cm-lp-table-block')).toBeNull();
+      expect(view.dom.querySelectorAll('.cm-lp-table')).toHaveLength(3);
+    });
+
+    it('puts the cursor in the cell clicked, at the end of its text', async () => {
+      const view = await editor(doc, { focus: true, cursor: 0 });
+      const cells = view.dom.querySelectorAll('.cm-lp-table-block td');
+      cells[1].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      const head = view.state.selection.main.head;
+      const line = view.state.doc.lineAt(head);
+      expect(line.number).toBe(5);
+      expect(line.text.slice(0, head - line.from)).toBe('| [x](https://example.com/) | [[Note]]');
+      // Now editing it: its Markdown shows.
+      expect(view.dom.querySelector('.cm-lp-table-block')).toBeNull();
+    });
+
+    it('opens a link on Ctrl/⌘-click, and only then', async () => {
+      const { ref, calls } = makeHost(['Note']);
+      const view = await editor(doc, { focus: true, cursor: 0, host: ref });
+      const link = view.dom.querySelector<HTMLElement>('.cm-lp-table-block td a')!;
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+      expect(calls).toContainEqual(['openLink', 'https://example.com/']);
+      expect(view.state.selection.main.head).toBe(0);
+    });
+
+    it('draws a table only once its Markdown changes, not as the cursor moves elsewhere', async () => {
+      const view = await editor(doc, { focus: true, cursor: 0 });
+      const before = view.dom.querySelector('.cm-lp-table-block');
+      view.dispatch({ selection: EditorSelection.cursor(3) });
+      view.dispatch({ changes: { from: 0, insert: 'x' } });
+      expect(view.dom.querySelector('.cm-lp-table-block')).toBe(before);
+    });
+  });
+
+  it('stays on for Markdown it can’t tuck away: a link or picture over two lines, an empty alias', async () => {
+    const errors: unknown[] = [];
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const doc = '[Lumen](https://x.com\n"title")\n\n![a photo of\na cat](https://x.com/a.png)\n\n[[Note|]] and [[|]]\n\n# Heading **bold**';
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc,
+        extensions: [markdown({ base: markdownLanguage }), livePreview(makeHost().ref), EditorView.exceptionSink.of((e) => errors.push(e))],
+      }),
+    });
+    views.push(view);
+    ensureSyntaxTree(view.state, view.state.doc.length, 5000);
+    view.dispatch({});
+    expect(errors).toEqual([]);
+    // Still on: the heading's # is tucked away and the bold's stars too.
+    expect(shownLine(view, view.state.doc.lines)).toBe('Heading bold');
+    // The two-line link and picture keep their Markdown.
+    expect(shown(view)).toContain('(https://x.com\n"title")');
+    expect(shown(view)).toContain('![a photo of\na cat]');
+  });
+
+  it('offers a link’s chip to open it on a touch screen, with the cursor in the link', async () => {
+    const real = window.matchMedia;
+    window.matchMedia = ((q: string) => ({ matches: q.includes('coarse'), media: q, addEventListener() {}, removeEventListener() {} })) as never;
+    try {
+      const { ref, calls } = makeHost(['Garden plan']);
+      const doc = 'See [the docs](https://docs.example/a) and [[Garden plan#Beds|beds]].';
+      const view = await editor(doc, { host: ref, focus: true });
+      const chip = () => view.dom.querySelector<HTMLButtonElement>('.cm-link-tip button');
+      view.dispatch({ selection: EditorSelection.cursor(doc.indexOf('docs]') + 1) });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(chip()?.textContent).toBe('Open docs.example');
+      chip()!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      view.dispatch({ selection: EditorSelection.cursor(doc.indexOf('Garden') + 2) });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(chip()?.textContent).toBe('Open “Garden plan”');
+      chip()!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      expect(calls.filter((c) => c[0] === 'openLink' || c[0] === 'openWikilink')).toEqual([
+        ['openLink', 'https://docs.example/a'],
+        ['openWikilink', 'Garden plan#Beds'],
+      ]);
+      // Elsewhere in the text, no chip.
+      view.dispatch({ selection: EditorSelection.cursor(1) });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(chip()).toBeNull();
+    } finally {
+      window.matchMedia = real;
+    }
+  });
+
+  it('opens links on Ctrl/⌘-click, addresses written as they are included', async () => {
+    const { ref, calls } = makeHost();
+    const doc = 'See https://example.com/a, www.example.org and me@example.com, or [docs](https://docs.example).';
+    const view = await editor(doc, { host: ref });
+    const click = (at: string, offset = 2) => {
+      // jsdom has no layout: where the click lands is given directly.
+      view.posAtCoords = () => doc.indexOf(at) + offset;
+      view.contentDOM.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, ctrlKey: true, button: 0 }));
+    };
+    click('https://example.com/a');
+    click('www.example.org');
+    click('me@example.com');
+    click('docs');
+    expect(calls.filter((c) => c[0] === 'openLink')).toEqual([
+      ['openLink', 'https://example.com/a'],
+      ['openLink', 'https://www.example.org'],
+      ['openLink', 'mailto:me@example.com'],
+      ['openLink', 'https://docs.example'],
+    ]);
   });
 
   it('never hides characters inside inline code', async () => {
@@ -303,7 +419,27 @@ describe('live preview', () => {
     expect(lines[3].className).toContain('cm-lp-callout-warning is-last');
     expect(lines[5].className).toContain('cm-lp-quote');
     expect(lines[5].className).not.toContain('callout');
-    expect(view.dom.querySelector('.cm-lp-callout-tag')!.textContent).toBe('[!warning]');
+    // Titled as in reading view; its Markdown shows on the cursor's line.
+    expect(lines[2].textContent).toBe('Careful');
+    expect(lines[2].querySelector('.cm-lp-callout-title .kb-callout-icon')).not.toBeNull();
+    const writing = await editor('> [!warning] Careful\n> body', { focus: true, cursor: 3 });
+    expect(writing.dom.querySelector('.cm-lp-callout-tag')!.textContent).toBe('[!warning]');
+  });
+
+  it('titles a callout with no title of its own by its kind', async () => {
+    const view = await editor('> [!tip]-  \n> body\n\n> [!info]\n> more');
+    expect([...view.dom.querySelectorAll('.cm-lp-callout-title')].map((t) => t.textContent)).toEqual(['Tip', 'Info']);
+  });
+
+  it('starts the text of every item of a level at one edge, the cursor on its line or not', async () => {
+    const doc = '- a\n- [ ] b\n1. c\n\n- top\n  - in\n    1. deeper\n\n> - quoted';
+    const edges = (view: EditorView) => [...view.dom.querySelectorAll<HTMLElement>('.cm-line')].filter((l) => l.querySelector('.cm-lp-marker')).map((l) => l.style.paddingLeft);
+    const want = ['1.55em', '1.55em', '1.55em', '1.55em', '3.1em', '4.65em', 'calc(1.55em + 16px)'];
+    const off = await editor(doc);
+    expect(edges(off)).toEqual(want);
+    expect(off.dom.querySelector('.cm-lp-marker .cm-lp-bullet')).not.toBeNull();
+    expect(off.dom.querySelector('.cm-lp-marker .cm-lp-task')).not.toBeNull();
+    expect(edges(await editor(doc, { focus: true, cursor: doc.indexOf('in') }))).toEqual(want);
   });
 });
 
@@ -376,53 +512,6 @@ describe('code blocks in live preview', () => {
     useApp.setState({ toasts: [] });
     pressCopy(await editor('```\nx\n```\n\nend'));
     expect(useApp.getState().toasts.at(-1)).toMatchObject({ message: 'Couldn’t copy to the clipboard', kind: 'error' });
-  });
-
-  it('offer Format on JSON blocks only', async () => {
-    const view = await editor('```JSON\n{}\n```\n\n```js\nx\n```\n\n```\ny\n```\n\nend');
-    expect(view.dom.querySelectorAll('.cm-lp-code-format')).toHaveLength(1);
-    expect(view.dom.querySelectorAll('.cm-lp-code-copy')).toHaveLength(3);
-  });
-
-  it('format JSON in one change that one undo takes back, the cursor and fences left as they were', async () => {
-    const doc = 'Intro\n\n```json\n{"a":1,"b":[1,2],"10":"x"}\n```\n\nend';
-    const view = await editor(doc, { focus: true, cursor: 0, undo: true });
-    pressFormat(view);
-    expect(view.state.doc.toString()).toBe('Intro\n\n```json\n{\n  "a": 1,\n  "b": [\n    1,\n    2\n  ],\n  "10": "x"\n}\n```\n\nend');
-    expect(view.state.selection.main.head).toBe(0);
-    expect(shownLine(view, 3)).toBe('[code json]');
-    undo(view);
-    expect(view.state.doc.toString()).toBe(doc);
-  });
-
-  it('format JSON in a list or a quote, keeping each line in it, and in a block never closed', async () => {
-    const list = await editor('- item\n  ```json\n  {"a":1}\n  ```\n\nend');
-    pressFormat(list);
-    expect(list.state.doc.toString()).toBe('- item\n  ```json\n  {\n    "a": 1\n  }\n  ```\n\nend');
-    const marker = await editor('- ```json\n  [1]\n  ```\n\nend');
-    pressFormat(marker);
-    expect(marker.state.doc.toString()).toBe('- ```json\n  [\n    1\n  ]\n  ```\n\nend');
-    const quote = await editor('> ```json\n> {"a":[1]}\n> ```\n\nend');
-    pressFormat(quote);
-    expect(quote.state.doc.toString()).toBe('> ```json\n> {\n>   "a": [\n>     1\n>   ]\n> }\n> ```\n\nend');
-    const open = await editor('Intro\n\n```json\n{"a":1}');
-    pressFormat(open);
-    expect(open.state.doc.toString()).toBe('Intro\n\n```json\n{\n  "a": 1\n}');
-  });
-
-  it('leave JSON that doesn’t parse, or is already laid out, as it is, and say so', async () => {
-    useApp.setState({ toasts: [] });
-    for (const doc of ['```json\n{"a":1,}\n```\n\nend', '```json\n```\n\nend']) {
-      const view = await editor(doc);
-      pressFormat(view);
-      expect(view.state.doc.toString()).toBe(doc);
-      expect(useApp.getState().toasts.at(-1)).toMatchObject({ message: 'This isn’t valid JSON, so it was left as it is.', kind: 'error' });
-    }
-    const tidy = '```json\n{\n  "a": 1\n}\n```\n\nend';
-    const view = await editor(tidy);
-    pressFormat(view);
-    expect(view.state.doc.toString()).toBe(tidy);
-    expect(useApp.getState().toasts.at(-1)?.message).toBe('This JSON is already formatted.');
   });
 
   it('work in lists and quotes, and on a block never closed', async () => {
@@ -542,9 +631,23 @@ describe('images, drawings and diagrams in live preview', () => {
     const view = await editor('![chart](https://img.example/held.png)\n\nend');
     expect(view.dom.querySelector('.cm-lp-image img')).toBeNull();
     const ask = view.dom.querySelector<HTMLButtonElement>('.cm-lp-image button.cm-lp-remote')!;
-    expect(ask.textContent).toBe('chart: image from img.example. Click to load');
+    expect(ask.textContent).toBe('chart: image from img.example. Click to open');
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
     ask.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-    expect(view.dom.querySelector('.cm-lp-image img')!.getAttribute('src')).toBe('https://img.example/held.png');
+    // In a tab of its own, never in the note.
+    expect(open).toHaveBeenCalledWith('https://img.example/held.png', '_blank', 'noopener,noreferrer');
+    expect(view.dom.querySelector('.cm-lp-image img')).toBeNull();
+    open.mockRestore();
+    document.head.querySelector('meta[data-kb-image-rule]')?.remove();
+  });
+
+  it('leave an image of one of this site’s other addresses as Markdown (one could sign you out), as reading view does', async () => {
+    for (const src of ['/cdn-cgi/access/logout', '/api/../cdn-cgi/access/logout', `${location.origin}/cdn-cgi/access/logout`, '/api/notes/abc123.png']) {
+      const view = await editor(`![x](${src})\n\nend`);
+      expect(view.dom.querySelector('.cm-lp-image'), src).toBeNull();
+    }
+    const upload = await editor('![x](/api/files/abcdef12/ok.png)\n\nend');
+    expect(upload.dom.querySelector('.cm-lp-image img')).not.toBeNull();
   });
 
   it('never point an image at an upload directly in an encrypted library', async () => {
@@ -562,25 +665,38 @@ describe('images, drawings and diagrams in live preview', () => {
     expect(calls).toContainEqual(['editDrawing', 'draw_123']);
   });
 
-  it('draw diagrams in place of their fence, and edit the same lines reading view would', async () => {
-    const { ref, calls } = makeHost();
+  it('draw diagrams in place of their fence, and with the cursor in one, its code with the drawing below', async () => {
     const doc = 'Intro\n\n```mermaid\ngraph TD\n  A --> B\n```\n\nend';
-    const view = await editor(doc, { host: ref });
+    const view = await editor(doc, { focus: true, cursor: 0 });
     expect(shown(view)).toBe('Intro\n\n[diagram]\n\nend');
-    await new Promise((r) => setTimeout(r, 0));
-    view.dom.querySelector('.cm-lp-mermaid button')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-    const [, start, end, code] = calls.find((c) => c[0] === 'editMermaid')!;
-    const placeholder = document.createElement('div');
-    placeholder.innerHTML = renderMarkdown(doc);
-    const block = placeholder.querySelector<HTMLElement>('.kb-mermaid')!;
-    expect([start, end]).toEqual([Number(block.dataset.line), Number(block.dataset.lineEnd)]);
-    expect(code).toBe('graph TD\n  A --> B');
+    view.dispatch({ selection: EditorSelection.cursor(view.state.doc.line(4).to) });
+    expect(shown(view)).toBe('Intro\n\n```mermaid\ngraph TD\n  A --> B\n```[diagram preview]\n\nend');
+    await vi.waitFor(() => expect(view.dom.querySelector('.cm-lp-mermaid.is-preview img')).not.toBeNull());
+  });
+
+  it('put the cursor into a diagram’s code on a double-click', async () => {
+    const view = await editor('Intro\n\n```mermaid\ngraph TD\n  A --> B\n```\n\nend', { focus: true, cursor: 0 });
+    const drawn = view.dom.querySelector('.cm-lp-mermaid')!;
+    for (let i = 0; i < 2; i++) drawn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(view.state.doc.lineAt(view.state.selection.main.head).number).toBe(4);
+    expect(shown(view)).toContain('```mermaid\ngraph TD');
+  });
+
+  it('keep a diagram as drawn when lines are added above it', async () => {
+    const view = await editor('Intro\n\n```mermaid\ngraph TD\n  A --> B\n```\n\nend');
+    const drawn = view.dom.querySelector('.cm-lp-mermaid');
+    // Typed on a line above it: two lines more.
+    view.dispatch({ changes: { from: 5, insert: '\nOne\nTwo' } });
+    // The same drawing, not drawn again.
+    expect(view.dom.querySelector('.cm-lp-mermaid')).toBe(drawn);
   });
 
   it('leave a mermaid example inside another code block as code', async () => {
     const doc = '````md\n```mermaid\ngraph LR\n```\n````\n\nend';
     const view = await editor(doc);
     expect(shown(view)).toBe('[code md]\n```mermaid\ngraph LR\n```\n\n\nend');
+    // In a list item's code block too.
+    expect(shown(await editor('- ```\n  ```mermaid\n  graph LR\n  ```\n\nend'))).not.toContain('[diagram]');
   });
 });
 
@@ -599,28 +715,4 @@ describe('cost of live preview', () => {
     view.dispatch({ selection: EditorSelection.cursor(view.state.doc.length) });
     expectQuick(performance.now() - start, 250);
   }, 20_000);
-});
-
-describe('image thumbnails when Markdown syntax is shown', () => {
-  it('appear under lines with images, but not for media or links', async () => {
-    const view = await editor('![a](/api/files/abcdef12/a.png) ![d](/api/drawings/abcdef1.svg)\n![v](/api/files/abcdef12/v.mp4)\n[not an image](/api/files/abcdef12/x.png)', { extensions: 'peeks' });
-    const imgs = [...view.dom.querySelectorAll<HTMLImageElement>('.cm-img-peek img')];
-    expect(imgs.map((i) => i.getAttribute('src'))).toEqual(['/api/files/abcdef12/a.png', '/api/drawings/abcdef1.svg']);
-    expect(view.state.doc.lines).toBe(3);
-  });
-
-  it('don’t load images from other websites when Settings say ask first', async () => {
-    useSettings.setState({ remoteImages: 'ask' });
-    const view = await editor('![t](https://tracker.example/pixel.png)', { extensions: 'peeks' });
-    const remote = [...view.dom.querySelectorAll('img')].filter((i) => /tracker\.example/.test(i.getAttribute('src') ?? ''));
-    expect(remote).toEqual([]);
-  });
-
-  it('never point a thumbnail at an upload directly in an encrypted library', async () => {
-    setCodec({} as Codec);
-    vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
-    const view = await editor('![p](/api/files/abcdef12/holiday-in-rome.png)', { extensions: 'peeks' });
-    const direct = [...view.dom.querySelectorAll('img')].filter((i) => (i.getAttribute('src') ?? '').includes('/api/files/'));
-    expect(direct).toEqual([]);
-  });
 });

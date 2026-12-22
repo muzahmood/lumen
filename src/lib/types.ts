@@ -12,6 +12,8 @@ export interface Folder {
   /** End-to-end encrypted: the name arrives as `sealed` (ciphertext) and the app decrypts it. */
   enc?: boolean;
   sealed?: string;
+  /** Encrypted, and the name couldn't be decrypted: `name` is a stand-in, never to be saved as its own. */
+  nameUnreadable?: boolean;
 }
 
 /** An encrypted note's other fields as ciphertext: t (title), g (tags), p (preview: excerpt and info). */
@@ -33,8 +35,6 @@ export interface NoteInfo {
   dr?: number;
   /** Number of pictures (uploaded or from other websites; not drawings, video or audio). */
   im?: number;
-  /** Word count. */
-  w?: number;
 }
 
 export interface NoteMeta {
@@ -71,8 +71,7 @@ export interface Me {
   email: string | null;
   verified: boolean;
   via: 'access' | 'local';
-  accessConfigured: boolean;
-  storage: 'kv' | 'r2' | null;
+  storage: 'kv' | null;
   maxUploadBytes: number;
 }
 
@@ -82,29 +81,17 @@ export interface Bootstrap {
   me: Me;
   folders: Folder[];
   notes: NoteMeta[];
-  /** Whether end-to-end encryption is on, and how much is still stored unencrypted. */
-  encryption?: {
-    on: boolean;
-    pending: { notes: number; versions: number; folders: number } | null;
-    /** Uploads and drawings still stored unencrypted (saved before they were encrypted too). */
-    attachments?: { files: number; drawings: number };
-    /** The key generation, and what is still encrypted with an earlier key (after a replacement). */
-    gen?: number;
-    rekey?: { notes: number; versions: number; folders: number; files?: number; drawings?: number };
-  };
   /** When a backup of the whole library was last downloaded, from any device (null: never). */
   lastBackup?: number | null;
   /** The settings that follow the person to every device (see settingsSync.ts); null: none saved yet. */
   settings?: StoredSettings | null;
-  serverTime: number;
 }
 
-/** Synced settings as stored: JSON, or encrypted (in key generation `kgen`); `at` is the server's time of the save. */
+/** Synced settings as stored: JSON, or encrypted; `at` is the server's time of the save. */
 export interface StoredSettings {
   at: number;
   enc: boolean;
   data: string;
-  kgen: number;
 }
 
 /** The master key, wrapped (encrypted) by the passphrase and by the recovery key. */
@@ -115,10 +102,20 @@ export interface KeyringData {
   recovery: { iv: string; key: string };
   /** A known text encrypted with the master key, so a device can tell its stored key is still the right one. */
   check?: string;
-  /** Key generation: 0 until the encryption key is first replaced, then one more each time. */
+  /** Key generation: 0 unless the encryption key was replaced when Lumen still could, then one more each time. */
   gen?: number;
   /** Earlier master keys, newest first, each wrapped by the current one: they still open text written before a replacement. */
   prev?: Array<{ iv: string; key: string }>;
+  /** Passkeys that unlock: the credential id, its PRF salt and the master key wrapped by its PRF output (base64url), and when it was added. */
+  passkeys?: Passkey[];
+}
+
+export interface Passkey {
+  id: string;
+  salt: string;
+  iv: string;
+  key: string;
+  created: number;
 }
 
 export interface Keyring {
@@ -142,7 +139,7 @@ export interface FileInfo {
   name: string;
   mime: string;
   size: number;
-  storage: 'kv' | 'r2';
+  storage: 'kv';
   created_at: number;
   url: string;
   /** End-to-end encrypted: the name and type arrive in `sealed` (with the file's own key) and the app fills them in. */
@@ -154,7 +151,7 @@ export interface DrawingInfo {
   id: string;
   note_id: string | null;
   rev: string;
-  storage: 'kv' | 'r2';
+  storage: 'kv';
   size: number;
   created_at: number;
   updated_at: number;
@@ -195,9 +192,7 @@ export type ListFilter =
   | { kind: 'pinned' }
   | { kind: 'folder'; id: string }
   | { kind: 'tag'; tag: string }
-  /** A saved search (settings.savedSearches), by its id. */
-  | { kind: 'search'; id: string }
   | { kind: 'trash' };
 
-export type SortKey = 'updated' | 'created' | 'title';
-export type ViewMode = 'edit' | 'split' | 'read';
+export type SortKey = 'updated' | 'title';
+export type ViewMode = 'edit' | 'read';

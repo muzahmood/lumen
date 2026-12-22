@@ -1,8 +1,4 @@
-/**
- * Live preview for the Markdown editor: the text stays plain Markdown, but
- * markup is tucked away on lines the cursor isn't on, and rich pieces
- * (checkboxes, images, drawings, Mermaid diagrams) render in place.
- */
+/** Live preview: the text stays Markdown; markup hides off the cursor's lines, rich pieces render in place. */
 import { EditorState, StateEffect, StateField, type Extension, type Range, type Transaction } from '@codemirror/state';
 import {
   Decoration,
@@ -15,24 +11,26 @@ import {
   type Tooltip,
   type ViewUpdate,
 } from '@codemirror/view';
+import { completionStatus } from '@codemirror/autocomplete';
 import { syntaxTree } from '@codemirror/language';
 import type { SyntaxNode, SyntaxNodeRef } from '@lezer/common';
-import { setAssetSrc } from './assets';
-import { insertLink, setHeading, toggleLinePrefix, toggleWrap } from './editorCommands';
+import { linesOutsideCode } from '../../shared/noteText';
+import { decryptingAssets, hydrateAssets, setAssetSrc } from './assets';
 import type { HostRef } from './editorExtensions';
-import { allowRemote, codeToCopy, fenceCode, fillMath, isRemoteUrl, remoteAllowed } from './markdown';
-import { useSettings } from './settings';
+import { openRemoteImage, remoteImagesNow } from './imagePolicy';
+import { CALLOUT_KIND, calloutIcon, codeToCopy, fenceCodes, fillMath, renderMarkdown, type RenderEnv } from './markdown';
+import { cellCaret, findTables, tableCells, type TableBlock } from './mdTables';
 import { toast } from './store';
 import { tickTaskLine } from './tasks';
-import { formatJson, todayIso } from './utils';
+import { todayIso } from './utils';
+import { isRemoteUrl, showsAsPicture } from './htmlSafety';
 import { findMathBlocks, scanInlineMath, type MathBlock } from './mathSyntax';
 import { knownDiagramHeight, OFFLINE_DIAGRAM_MESSAGE, rememberDiagramHeight, renderMermaid } from './mermaid';
 import { isChunkError } from './recovery';
 
 /* ------------------------------------------------------------ helpers --- */
 
-// Only reveal Markdown around the cursor while the editor actually has focus;
-// an unfocused editor still has a selection (at the start), which shouldn't count.
+// An unfocused editor still has a selection (at the start), so Markdown is revealed only while focused.
 const setFocus = StateEffect.define<boolean>();
 const focusField = StateField.define<boolean>({
   create: () => false,
@@ -45,11 +43,8 @@ const focusTracker = EditorView.focusChangeEffect.of((_state, focusing) => setFo
 const focusChanged = (trs: readonly Transaction[]) => trs.some((t) => t.effects.some((e) => e.is(setFocus)));
 const hasFocus = (state: EditorState) => state.field(focusField, false) ?? false;
 
-/**
- * Whether the selection last moved by pointer (a click or tap). Rendered things open their source
- * when the cursor is moved onto them with the keyboard, but a click beside them only places the
- * cursor: clicking at the end of a line that ends in a formula shouldn't open the formula.
- */
+// Whether the selection last moved by pointer: a click beside a rendered thing only places the cursor
+// (clicking at the end of a line ending in a formula mustn't open it), unlike arriving by keyboard.
 const pointerSelect = StateField.define<boolean>({
   create: () => false,
   update: (value, tr) => (tr.selection ? tr.isUserEvent('select.pointer') : value),
@@ -74,12 +69,8 @@ function onScrollbar(root: HTMLElement, e: MouseEvent) {
   return false;
 }
 
-/**
- * Click handling for rendered things (formulas, images, diagrams): one click or tap does `single`
- * (or nothing), two in quick succession do `double`, on any device. The editor's own handling is
- * off for these widgets (ignoreEvent), so neither moves the cursor unless asked to, and presses on
- * a scrollbar or one of the widget's own buttons are left alone.
- */
+// One click does `single` (or nothing), two quickly do `double`, on any device. These widgets ignore the
+// editor's handling (ignoreEvent), so neither moves the cursor; scrollbar and button presses are left alone.
 function onClicks(el: HTMLElement, double: (e: MouseEvent) => void, single?: (e: MouseEvent) => void) {
   let timer = 0;
   let last = 0;
@@ -126,27 +117,17 @@ function touches(state: EditorState, from: number, to: number) {
 }
 
 const hide = Decoration.replace({});
-const MEDIA_RE = /\.(mp4|webm|mov|m4v|ogv|mp3|m4a|wav|ogg|oga|flac|aac)(\?|#|$)/i;
-const CALLOUT_KIND: Record<string, string> = {
-  note: 'note', info: 'note', todo: 'note', abstract: 'abstract', summary: 'abstract', tldr: 'abstract',
-  tip: 'tip', hint: 'tip', important: 'tip', success: 'tip', check: 'tip', done: 'tip',
-  question: 'question', help: 'question', faq: 'question', example: 'question',
-  warning: 'warning', caution: 'warning', attention: 'warning',
-  danger: 'danger', error: 'danger', failure: 'danger', fail: 'danger', missing: 'danger', bug: 'danger',
-  quote: 'quote', cite: 'quote',
-};
 
 /* ------------------------------------------------------------ widgets --- */
 
 class CheckboxWidget extends WidgetType {
-  constructor(
-    readonly checked: boolean,
-    readonly from: number,
-  ) {
+  constructor(readonly checked: boolean) {
     super();
   }
+  // Where it is isn't part of it (that's read when it's clicked), so typing above a task list doesn't
+  // draw every box in view again.
   eq(o: CheckboxWidget) {
-    return o.checked === this.checked && o.from === this.from;
+    return o.checked === this.checked;
   }
   toDOM(view: EditorView) {
     const box = document.createElement('span');
@@ -157,11 +138,14 @@ class CheckboxWidget extends WidgetType {
     box.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      // The box stands in for "[ ]" (and the space after it): it starts where the marker does.
+      const from = view.posAtDOM(box);
+      if (!/^\[[ xX]\]$/.test(view.state.sliceDoc(from, from + 3))) return;
       // Dated, and a repeating task's next one added above it (see tickTaskLine).
-      const line = view.state.doc.lineAt(this.from);
-      const { line: text, next } = tickTaskLine(line.text, !this.checked, todayIso(), useSettings.getState().taskDoneDates);
+      const line = view.state.doc.lineAt(from);
+      const { line: text, next } = tickTaskLine(line.text, !this.checked, todayIso());
       if (text === line.text && next === null) {
-        view.dispatch({ changes: { from: this.from, to: this.from + 3, insert: this.checked ? '[ ]' : '[x]' } });
+        view.dispatch({ changes: { from, to: from + 3, insert: this.checked ? '[ ]' : '[x]' } });
         return;
       }
       view.dispatch({ changes: { from: line.from, to: line.to, insert: next === null ? text : `${next}\n${text}` }, userEvent: 'input.toggle' });
@@ -173,6 +157,9 @@ class CheckboxWidget extends WidgetType {
   }
 }
 
+/** Where a list item's text starts, from its marker's left edge, and so how far each level moves in (em; .cm-lp-marker). */
+const LIST_EDGE = 1.55;
+
 class BulletWidget extends WidgetType {
   eq() {
     return true;
@@ -181,6 +168,26 @@ class BulletWidget extends WidgetType {
     const s = document.createElement('span');
     s.className = 'cm-lp-bullet';
     s.setAttribute('aria-hidden', 'true');
+    return s;
+  }
+}
+
+/** A callout's icon, and its kind as the title when it has none of its own, in place of "[!tip]". */
+class CalloutWidget extends WidgetType {
+  constructor(
+    readonly kind: string,
+    readonly label: string,
+  ) {
+    super();
+  }
+  eq(o: CalloutWidget) {
+    return o.kind === this.kind && o.label === this.label;
+  }
+  toDOM() {
+    const s = document.createElement('span');
+    s.className = 'cm-lp-callout-title';
+    s.innerHTML = calloutIcon(this.kind);
+    s.append(this.label);
     return s;
   }
 }
@@ -196,10 +203,7 @@ class RuleWidget extends WidgetType {
   }
 }
 
-/**
- * A code block's language and a Copy button (and, for JSON, Format), shown in place of its opening
- * fence, as reading view labels a block.
- */
+/** A code block's language and Copy button, in place of its opening fence. */
 class CodeLangWidget extends WidgetType {
   constructor(readonly lang: string) {
     super();
@@ -228,10 +232,9 @@ class CodeLangWidget extends WidgetType {
       });
       tools.appendChild(b);
     };
-    if (this.lang === 'json') button('Format', 'cm-lp-code-format', 'Format JSON', (at) => formatJsonBlock(view, at));
     button('Copy', 'cm-lp-code-copy', 'Copy code', (at) => {
-      const code = fenceCode(view.state.doc.toString(), view.state.doc.lineAt(at).number - 1);
-      if (code === null) return;
+      const code = fenceCodes(view.state.doc.toString()).get(view.state.doc.lineAt(at).number - 1);
+      if (code === undefined) return;
       const copied = navigator.clipboard?.writeText(codeToCopy(code));
       if (!copied) return void toast('Couldn’t copy to the clipboard', { kind: 'error' });
       copied.then(
@@ -246,48 +249,6 @@ class CodeLangWidget extends WidgetType {
   ignoreEvent(e: Event) {
     return e.target instanceof Element && !!e.target.closest('button');
   }
-}
-
-/**
- * Lays out the code of the ```json block whose fence starts at `at` with two-space indents, as one
- * change (so one undo), keys and values exactly as written. JSON that doesn't parse is left alone.
- */
-function formatJsonBlock(view: EditorView, at: number) {
-  const { state } = view;
-  if (state.readOnly) return;
-  let block: SyntaxNode | null = syntaxTree(state).resolveInner(at, 1);
-  while (block && block.name !== 'FencedCode') block = block.parent;
-  if (!block) return;
-  const doc = state.doc;
-  const marks = block.getChildren('CodeMark');
-  const first = doc.lineAt(block.from);
-  const closing = marks.length > 1 ? marks[marks.length - 1] : null;
-  const lastCode = closing ? doc.lineAt(closing.from).number - 1 : doc.lineAt(block.to).number;
-  // The code as reading view reads it: without a list's indent or a quote's >.
-  const code = lastCode > first.number ? fenceCode(doc.toString(), first.number - 1) : null;
-  const json = code === null ? null : formatJson(code);
-  if (code === null || json === null) {
-    toast('This isn’t valid JSON, so it was left as it is.', { kind: 'error' });
-    return;
-  }
-  // Only rewrite lines both parsers agree are this block's code.
-  if (code.replace(/\n$/, '').split('\n').length !== lastCode - first.number) {
-    toast('Couldn’t format this block.', { kind: 'error' });
-    return;
-  }
-  // New lines keep the block's place in a list or quote: its > marks, and spaces for the rest.
-  const lead = first.text.slice(0, block.from - first.from).replace(/[^\s>]/g, ' ');
-  const from = doc.line(first.number + 1).from;
-  const to = doc.line(lastCode).to;
-  const insert = json
-    .split('\n')
-    .map((l) => lead + l)
-    .join('\n');
-  if (insert === doc.sliceString(from, to)) {
-    toast('This JSON is already formatted.');
-    return;
-  }
-  view.dispatch({ changes: { from, to, insert }, userEvent: 'input.format' });
 }
 
 class ImageWidget extends WidgetType {
@@ -305,19 +266,16 @@ class ImageWidget extends WidgetType {
   toDOM(view: EditorView) {
     const wrap = document.createElement('span');
     wrap.className = 'cm-lp-image';
-    // An image from another website, with Settings → Security set to ask first: a button that loads it.
-    if (useSettings.getState().remoteImages === 'ask' && isRemoteUrl(this.src) && !remoteAllowed(this.src)) {
+    // An image from another website, with Settings → Security set to ask first: a button that opens it.
+    if (remoteImagesNow() === 'ask' && isRemoteUrl(this.src)) {
       const ask = document.createElement('button');
       ask.type = 'button';
       ask.className = 'cm-lp-remote';
-      ask.textContent = `${this.alt ? `${this.alt}: image` : 'Image'} from ${new URL(this.src, location.href).host}. Click to load`;
+      ask.textContent = `${this.alt ? `${this.alt}: image` : 'Image'} from ${new URL(this.src, location.href).host}. Click to open`;
       ask.addEventListener('mousedown', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        allowRemote(this.src);
-        ask.remove();
-        this.fill(view, wrap);
-        view.requestMeasure();
+        openRemoteImage(this.src);
       });
       wrap.appendChild(ask);
       return wrap;
@@ -357,8 +315,7 @@ class ImageWidget extends WidgetType {
       });
       wrap.appendChild(btn);
     }
-    // As in reading view: a click shows it full size; a double-click edits it (a drawing in the
-    // drawing editor, any other image as its Markdown, for the caption or width).
+    // As in reading view: click enlarges; double-click edits (a drawing in its editor, an image as Markdown).
     wrap.title = drawing ? 'Click to enlarge, double-click to edit' : 'Click to enlarge, double-click to edit its Markdown';
     onClicks(
       wrap,
@@ -376,24 +333,28 @@ class ImageWidget extends WidgetType {
   }
 }
 
+/** The code each diagram's element is drawing: a drawing finished after newer code was typed is dropped. */
+const drawingCode = new WeakMap<HTMLElement, string>();
+
 class MermaidWidget extends WidgetType {
   constructor(
     readonly code: string,
-    readonly fromLine: number,
-    readonly toLine: number,
     readonly host: HostRef,
+    /** Drawn under its code while that's being edited, rather than in its place. */
+    readonly preview = false,
   ) {
     super();
   }
+  // Not where it is: a line added above a diagram doesn't draw it again (nor rerun one that has an error).
   eq(o: MermaidWidget) {
-    return o.code === this.code && o.fromLine === this.fromLine && o.toLine === this.toLine;
+    return o.code === this.code && o.preview === this.preview;
   }
   get estimatedHeight() {
     return knownDiagramHeight(this.code, 'editor') ?? 280;
   }
   toDOM(view: EditorView) {
     const wrap = document.createElement('div');
-    wrap.className = 'cm-lp-mermaid';
+    wrap.className = this.preview ? 'cm-lp-mermaid is-preview' : 'cm-lp-mermaid';
     const inner = document.createElement('div');
     inner.className = 'cm-lp-mermaid-body is-loading';
     inner.textContent = 'Drawing diagram…';
@@ -401,46 +362,56 @@ class MermaidWidget extends WidgetType {
     const known = knownDiagramHeight(this.code, 'editor');
     if (known) inner.style.minHeight = `${known}px`;
     wrap.appendChild(inner);
-    const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
-    renderMermaid(this.code, theme)
-      .then((svg) => {
-        inner.className = 'cm-lp-mermaid-body';
-        inner.innerHTML = svg;
-        inner.style.minHeight = '';
-        if (inner.isConnected) rememberDiagramHeight(this.code, 'editor', inner.offsetHeight);
-        view.requestMeasure();
-      })
-      .catch((err) => {
-        inner.style.minHeight = '';
-        inner.className = 'cm-lp-mermaid-body is-error';
-        inner.textContent = isChunkError(err)
-          ? OFFLINE_DIAGRAM_MESSAGE
-          : this.code.trim()
-            ? 'This diagram has a syntax error. Click to edit the code.'
-            : 'Empty diagram. Click to write it, or use Edit diagram.';
-        view.requestMeasure();
-      });
-    const edit = document.createElement('button');
-    edit.type = 'button';
-    edit.className = 'cm-lp-chip';
-    edit.textContent = 'Edit diagram';
-    edit.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      this.host.current.editMermaid(this.fromLine - 1, this.toLine, this.code);
-    });
-    wrap.appendChild(edit);
+    this.draw(view, inner, 0);
+    if (this.preview) {
+      wrap.setAttribute('aria-hidden', 'true');
+      return wrap;
+    }
     // Onto the first line of code inside the fence.
     const openCode = () => openSource(view, view.state.doc.lineAt(view.posAtDOM(wrap)).to + 1);
-    // As in reading view, a click enlarges the diagram; a double-click edits its code here. A diagram
-    // that didn't draw has nothing to enlarge, so a click goes straight to its code.
+    // As in reading view: click enlarges, double-click edits; one that didn't draw goes straight to its code.
     wrap.title = 'Click to enlarge, double-click to edit the code';
     onClicks(wrap, openCode, () => {
-      const svg = inner.querySelector('svg');
-      if (svg) this.host.current.viewDiagram(svg.outerHTML);
+      const img = inner.querySelector('img');
+      if (img) this.host.current.viewImage(img.src, img.alt);
       else openCode();
     });
     return wrap;
+  }
+  // As its code is typed, the drawing there stays until the new one is ready: no flicker, no jump.
+  updateDOM(dom: HTMLElement, view: EditorView) {
+    if (!this.preview || !dom.classList.contains('is-preview')) return false;
+    this.draw(view, dom.firstElementChild as HTMLElement, 300);
+    return true;
+  }
+  /** Draws once `wait` ms pass with no newer code (typing draws when it pauses, not for every key). */
+  private draw(view: EditorView, inner: HTMLElement, wait: number) {
+    drawingCode.set(inner, this.code);
+    const current = () => drawingCode.get(inner) === this.code;
+    const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    setTimeout(() => {
+      if (!current()) return;
+      renderMermaid(this.code, theme)
+        .then((img) => {
+          if (!current()) return;
+          inner.className = 'cm-lp-mermaid-body';
+          inner.innerHTML = img;
+          inner.style.minHeight = '';
+          if (inner.isConnected) rememberDiagramHeight(this.code, 'editor', inner.offsetHeight);
+          view.requestMeasure();
+        })
+        .catch((err) => {
+          if (!current()) return;
+          // A line half written is an error for a moment: the last drawing stays, faded, until it's whole.
+          if (this.preview && inner.querySelector('img')) return void inner.classList.add('is-stale');
+          inner.style.minHeight = '';
+          inner.className = 'cm-lp-mermaid-body is-error';
+          const empty = this.preview ? 'Type Mermaid above; the diagram shows here.' : 'Empty diagram. Click to write it.';
+          const wrong = `This diagram has a syntax error.${this.preview ? '' : ' Click to edit the code.'}`;
+          inner.textContent = isChunkError(err) ? OFFLINE_DIAGRAM_MESSAGE : this.code.trim() ? wrong : empty;
+          view.requestMeasure();
+        });
+    }, wait);
   }
   ignoreEvent() {
     return true;
@@ -451,8 +422,8 @@ class MermaidWidget extends WidgetType {
 
 /** Display-math blocks ($$…$$ and ```math), kept up to date as the note changes. */
 const mathBlocksField = StateField.define<MathBlock[]>({
-  create: (state) => findMathBlocks((n) => state.doc.line(n).text, state.doc.lines),
-  update: (blocks, tr) => (tr.docChanged ? findMathBlocks((n) => tr.state.doc.line(n).text, tr.state.doc.lines) : blocks),
+  create: (state) => findMathBlocks(state.doc.toString()),
+  update: (blocks, tr) => (tr.docChanged ? findMathBlocks(tr.state.doc.toString()) : blocks),
 });
 
 function mathBlockAtLine(state: EditorState, line: number): MathBlock | undefined {
@@ -528,8 +499,7 @@ class MathBlockWidget extends WidgetType {
       wrap.appendChild(edit);
       wrap.title = 'Double-click to edit';
     }
-    // Two clicks (or the Edit button) open the TeX; one click leaves the formula as it is, so reading
-    // or scrolling past it never switches it into editing. An empty block has nothing to read.
+    // One click leaves the formula be, so reading or scrolling past never opens it; an empty one has nothing to read.
     onClicks(wrap, open, empty ? open : undefined);
     return wrap;
   }
@@ -603,10 +573,7 @@ function mathTips(state: EditorState): readonly Tooltip[] {
   ];
 }
 
-/**
- * Escape while a formula's TeX is open: put the cursor just after it, so it's typeset again (for a
- * block, at the start of the next line, adding one at the end of the note if needed).
- */
+/** Escape in a formula's TeX: the cursor goes just after it, so it's typeset again (after a block, onto a new line if needed). */
 function leaveMath(view: EditorView): boolean {
   const { state } = view;
   if (!state.selection.main.empty) return false;
@@ -635,12 +602,8 @@ const mathTipField = StateField.define<readonly Tooltip[]>({
 
 /* ------------------------------------------------- code block fences --- */
 
-/**
- * A fenced code block's fences, tucked away while the cursor is outside the block: the opening one
- * shows just the language and its buttons, the closing one nothing. Both lines stay (as the block's top and bottom
- * edge), so the code doesn't move when the cursor goes in and the fences come back. Diagrams and
- * display math are drawn whole instead (buildBlocks), so they're left to that.
- */
+// Fences tuck away while the cursor is outside; both lines stay (as the block's edges) so the code doesn't
+// move when they come back. Diagrams and display math are drawn whole instead (buildBlocks).
 function tuckFences(state: EditorState, block: SyntaxNode, decos: Range<Decoration>[]) {
   const doc = state.doc;
   const marks = block.getChildren('CodeMark');
@@ -651,7 +614,7 @@ function tuckFences(state: EditorState, block: SyntaxNode, decos: Range<Decorati
   if (touches(state, first.from, last.to)) return;
   const infoNode = block.getChild('CodeInfo');
   const info = infoNode ? doc.sliceString(infoNode.from, infoNode.to).trim() : '';
-  if ((closing && /^mermaid$/i.test(info) && /^\s*[`~]/.test(first.text)) || mathBlockAtLine(state, first.number)) return;
+  if ((closing && /^mermaid(?:\s|$)/i.test(info) &&/^\s*[`~]/.test(first.text)) || mathBlockAtLine(state, first.number)) return;
   decos.push(Decoration.line({ class: 'cm-lp-code-bar' }).range(first.from));
   decos.push(Decoration.replace({ widget: new CodeLangWidget(info.split(/\s+/)[0].toLowerCase() || 'text') }).range(marks[0].from, first.to));
   if (closing && last.number > first.number) decos.push(hide.range(closing.from, last.to));
@@ -689,9 +652,7 @@ function buildInline(view: EditorView, host: HostRef): DecorationSet {
   const tree = syntaxTree(state);
   const lineOf = (pos: number) => doc.lineAt(pos).number;
 
-  // Formulas first: typeset where the cursor isn't, TeX source where it is. Markdown's own syntax
-  // inside them (underscores, asterisks, brackets) is TeX, not emphasis or links, so the passes
-  // below leave anything within a formula alone.
+  // Formulas first: Markdown syntax inside them is TeX, so the passes below leave anything in a formula alone.
   const mathRanges: Array<{ from: number; to: number }> = [];
   for (const { from, to } of view.visibleRanges) {
     for (let pos = from; pos <= to; ) {
@@ -795,7 +756,8 @@ function buildInline(view: EditorView, host: HostRef): DecorationSet {
                 attributes: { title: `${doc.sliceString(url.from, url.to)}  (Ctrl/⌘-click to open)` },
               }).range(textFrom, textTo),
             );
-            if (!touches(state, node.from, node.to) && !active.has(lineOf(node.from))) {
+            // A link written over two lines ("[a](url\n"title")) keeps its Markdown: what's hidden can't cross a line break.
+            if (!touches(state, node.from, node.to) && !active.has(lineOf(node.from)) && lineOf(node.to) === lineOf(node.from)) {
               decos.push(hide.range(node.from, textFrom));
               decos.push(hide.range(textTo, node.to));
             }
@@ -803,13 +765,15 @@ function buildInline(view: EditorView, host: HostRef): DecorationSet {
           }
           case 'Image': {
             const line = doc.lineAt(node.from);
-            // Its Markdown shows when the cursor is moved onto its line, or clicked inside the Markdown itself.
+            // Markdown shows with the cursor on its line (or clicked inside it), and always if it spans two lines.
+            if (node.to > line.to) return false;
             if (state.field(pointerSelect, false) ? reveals(state, node.from, node.to) : active.has(line.number)) return false;
             const url = node.node.getChild('URL');
             const marks = node.node.getChildren('LinkMark');
             if (!url || marks.length < 2) return false;
             const src = doc.sliceString(url.from, url.to);
-            if (!/^(\/api\/|https?:\/\/|data:image\/)/.test(src) || MEDIA_RE.test(src)) return false;
+            // Not this site's other addresses (as reading view): an image of /cdn-cgi/access/logout would sign out.
+            if (!showsAsPicture(src)) return false;
             let alt = doc.sliceString(marks[0].to, marks[1].from);
             let width: string | null = null;
             // Unambiguous (spaces before the bar trimmed after), so a long run of spaces can't make it slow.
@@ -836,7 +800,17 @@ function buildInline(view: EditorView, host: HostRef): DecorationSet {
             if (callout) {
               const start = first.from + first.text.indexOf('[!');
               const end = first.from + first.text.indexOf(']', start - first.from) + 1;
-              if (end > start) decos.push(Decoration.mark({ class: 'cm-lp-callout-tag' }).range(start, end));
+              if (end <= start) return;
+              if (active.has(first.number)) {
+                decos.push(Decoration.mark({ class: 'cm-lp-callout-tag' }).range(start, end));
+                return;
+              }
+              // As reading view titles it (markdown.ts): the text after "[!tip]" (and a "+" or "-"), or its kind.
+              const title = end + /^[+-]?[ \t]*/.exec(doc.sliceString(end, first.to))![0].length;
+              const type = callout[1].toLowerCase();
+              const label = title < first.to ? '' : type.charAt(0).toUpperCase() + type.slice(1);
+              decos.push(Decoration.replace({ widget: new CalloutWidget(kind!, label) }).range(start, title));
+              if (!label) decos.push(Decoration.mark({ class: 'cm-lp-callout-title' }).range(title, first.to));
             }
             return;
           }
@@ -853,18 +827,26 @@ function buildInline(view: EditorView, host: HostRef): DecorationSet {
             const task = item?.getChild('Task');
             const line = doc.lineAt(node.from);
             const isActiveLine = active.has(line.number);
-            // Hanging indent so wrapped lines line up with the text, not the bullet.
-            if (node.from === item?.from || doc.lineAt(item?.from ?? node.from).number === line.number) {
-              const lead = node.from - line.from;
-              const markerEm = isActiveLine
-                ? (node.to - node.from + (task ? 4 : 1)) * 0.55
-                : task
-                  ? 1.6
-                  : list?.name === 'BulletList'
-                    ? 1.2
-                    : (node.to - node.from) * 0.58 + 0.35;
-              const em = (lead * 0.28 + markerEm).toFixed(2);
-              decos.push(Decoration.line({ attributes: { style: `padding-left:${em}em;text-indent:-${em}em` } }).range(line.from));
+            // One text edge per level, for bullets, numbers and boxes alike, on the cursor's line too (so
+            // nothing jumps as it comes and goes): the marker sits in a box (.cm-lp-marker) that hangs left
+            // of it, in from the level above by the width of its spaces (.cm-lp-indent).
+            if (item && doc.lineAt(item.from).number === line.number) {
+              let depth = 0;
+              for (let up = list?.parent; up; up = up.parent) if (up.name === 'ListItem') depth++;
+              const box = Math.max(LIST_EDGE, list?.name === 'OrderedList' ? (node.to - node.from) * 0.58 + 0.35 : 0);
+              const em = (depth * LIST_EDGE + box).toFixed(2);
+              const [, quote, spaces] = /^(.*> ?)?(\s*)$/.exec(line.text.slice(0, node.from - line.from)) ?? [];
+              const left = quote ? `calc(16px + ${em}em)` : `${em}em`;
+              decos.push(Decoration.line({ attributes: { style: `padding-left:${left};text-indent:-${em}em` } }).range(line.from));
+              if (depth && spaces) {
+                const indent = { class: 'cm-lp-indent', attributes: { style: `width:${(depth * LIST_EDGE).toFixed(2)}em` } };
+                decos.push(Decoration.mark(indent).range(node.from - spaces.length, node.from));
+              }
+              const text = task?.getChild('TaskMarker')?.to ?? node.to;
+              const gap = /^[ \t]*/.exec(doc.sliceString(text, line.to))![0].length;
+              // Inclusive, so it goes around a bullet or box drawn over the same place, not beside it.
+              const marker = { class: `cm-lp-marker${task && isActiveLine ? ' is-task' : ''}`, inclusiveStart: true, inclusiveEnd: !isActiveLine };
+              decos.push(Decoration.mark(marker).range(node.from, text + Math.min(gap, 1)));
             }
             if (isActiveLine) return;
             if (task) {
@@ -890,7 +872,7 @@ function buildInline(view: EditorView, host: HostRef): DecorationSet {
             if (active.has(line.number)) return;
             let end = node.to;
             if (doc.sliceString(end, end + 1) === ' ') end++;
-            decos.push(Decoration.replace({ widget: new CheckboxWidget(checked, node.from) }).range(node.from, end));
+            decos.push(Decoration.replace({ widget: new CheckboxWidget(checked) }).range(node.from, end));
             return;
           }
           case 'HorizontalRule': {
@@ -909,20 +891,13 @@ function buildInline(view: EditorView, host: HostRef): DecorationSet {
       const line = doc.lineAt(pos);
       pos = line.to + 1;
       if (!line.text.includes('==') && !line.text.includes('[[')) continue;
-      const inCode = (at: number) => {
-        for (let n: ReturnType<typeof tree.resolveInner> | null = tree.resolveInner(at, 1); n; n = n.parent) {
-          if (/Code|HTML|Comment/.test(n.name)) return true;
-        }
-        return false;
-      };
       const isActive = active.has(line.number);
-      // "==" markers outside code, math and escapes, paired as reading view pairs them (markdown.ts):
-      // one opens before a non-space and closes after one, so "==" inside `a == b` is never hidden.
+      // "==" paired as reading view pairs them (markdown.ts), outside code, math and escapes: `a == b` stays.
       const text = line.text;
       let open = -1;
       for (let i = text.indexOf('=='); i >= 0; i = text.indexOf('==', i + 2)) {
         const at = line.from + i;
-        if (text[i - 1] === '\\' || inCode(at) || inMath(at)) continue;
+        if (text[i - 1] === '\\' || inCodeAt(state, at) || inMath(at)) continue;
         const closes = open >= 0 && i > open + 2 && !/\s/.test(text[i - 1]);
         if (closes) {
           const a = line.from + open;
@@ -942,7 +917,7 @@ function buildInline(view: EditorView, host: HostRef): DecorationSet {
       while ((m = wl.exec(line.text))) {
         const a = line.from + m.index;
         const b = a + m[0].length;
-        if (inCode(a) || inMath(a)) continue;
+        if (inCodeAt(state, a) || inMath(a)) continue;
         const inner = m[1];
         const pipe = inner.indexOf('|');
         if (!isActive) {
@@ -951,16 +926,26 @@ function buildInline(view: EditorView, host: HostRef): DecorationSet {
         }
         const labelFrom = isActive || pipe < 0 ? a + 2 : a + 3 + pipe;
         const title = (pipe >= 0 ? inner.slice(0, pipe) : inner).split('#')[0].trim();
-        decos.push(
-          Decoration.mark({
-            class: host.current.noteExists(title) ? 'cm-lp-wikilink' : 'cm-lp-wikilink is-missing',
-            attributes: { title: 'Ctrl/⌘-click to open' },
-          }).range(labelFrom, b - 2),
-        );
+        // "[[Note|]]" (an alias still to be typed) has no label to mark.
+        if (b - 2 > labelFrom) {
+          decos.push(
+            Decoration.mark({
+              class: host.current.noteExists(title) ? 'cm-lp-wikilink' : 'cm-lp-wikilink is-missing',
+              attributes: { title: 'Ctrl/⌘-click to open' },
+            }).range(labelFrom, b - 2),
+          );
+        }
       }
     }
   }
-  return Decoration.set(decos, true);
+  // One range CodeMirror refuses would switch live preview off for the session: drop replaces across a
+  // line break and empty marks.
+  const safe = decos.filter((r) => {
+    const d = r.value as Decoration & { isReplace?: boolean };
+    if (d.isReplace) return r.from === r.to || r.to <= doc.lineAt(r.from).to;
+    return d.point || r.to > r.from;
+  });
+  return Decoration.set(safe, true);
 }
 
 function inlinePlugin(host: HostRef) {
@@ -986,38 +971,139 @@ function inlinePlugin(host: HostRef) {
   );
 }
 
+/* -------------------------------------------------------------- tables --- */
+
+/** The note's tables (see mdTables.ts), found again only when the text changes, not as the cursor moves. */
+const tableBlocksField = StateField.define<TableBlock[]>({
+  create: (state) => tablesIn(state),
+  update: (tables, tr) => (tr.docChanged ? tablesIn(tr.state) : tables),
+});
+
+function tablesIn(state: EditorState): TableBlock[] {
+  return findTables(state.doc.toString(), state.field(mathBlocksField, false) ?? []);
+}
+
+/** A table drawn as reading view draws it; a click puts the cursor at the end of the clicked cell's text. */
+class TableWidget extends WidgetType {
+  constructor(
+    readonly source: string,
+    readonly rows: number,
+    readonly host: HostRef,
+  ) {
+    super();
+  }
+  eq(o: TableWidget) {
+    return o.source === this.source;
+  }
+  get estimatedHeight() {
+    return 16 + this.rows * 36;
+  }
+  toDOM(view: EditorView) {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-lp-table-block kb-prose';
+    const fill = () => {
+      const env: RenderEnv = { resolveTitle: (t) => this.host.current.resolveTitle?.(t) ?? null };
+      wrap.innerHTML = renderMarkdown(this.source, env, { remoteImages: remoteImagesNow(), assets: decryptingAssets() ? 'decrypt' : 'load' });
+      wrap.querySelectorAll('a').forEach((a) => (a.title = 'Ctrl/⌘-click to open'));
+      hydrateAssets(wrap);
+      return env.pending;
+    };
+    // Maths or code in a cell before KaTeX or highlight.js has loaded: drawn again once they're in.
+    fill()?.then(
+      () => {
+        if (!wrap.isConnected) return;
+        fill();
+        view.requestMeasure();
+      },
+      () => undefined, // offline: the TeX and plain code stay
+    );
+    // No caret or text selection inside the drawing; the editor's selection stays put until a click lands.
+    wrap.addEventListener('mousedown', (e) => {
+      if (!onScrollbar(wrap, e)) e.preventDefault();
+    });
+    wrap.addEventListener('click', (e) => {
+      if (onScrollbar(wrap, e)) return;
+      e.preventDefault();
+      const target = e.target as HTMLElement;
+      const link = target.closest('a');
+      if (link && (e.metaKey || e.ctrlKey)) {
+        const title = link.dataset.wikilinkNew;
+        if (title) this.host.current.openWikilink(title);
+        else this.host.current.openLink(link.getAttribute('href') ?? '');
+        return;
+      }
+      // An image from another website held back by Settings → Security: this click opens it.
+      const held = target.closest<HTMLImageElement>('img[data-remote-src]');
+      if (held) {
+        openRemoteImage(held.dataset.remoteSrc!);
+        return;
+      }
+      this.openCell(view, wrap, target);
+    });
+    return wrap;
+  }
+  /** Puts the cursor in the source of the cell `target` is in (each row carries its line in the table). */
+  private openCell(view: EditorView, wrap: HTMLElement, target: HTMLElement) {
+    const doc = view.state.doc;
+    const first = doc.lineAt(view.posAtDOM(wrap));
+    const cell = target.closest('td, th');
+    const row = cell?.parentElement;
+    if (!cell || !row || !wrap.contains(row)) {
+      openSource(view, first.to);
+      return;
+    }
+    const offset = Number(row.dataset.line);
+    const line = doc.line(Math.min(first.number + (Number.isFinite(offset) ? offset : 0), doc.lines));
+    const cells = tableCells(line.text);
+    const index = Array.prototype.indexOf.call(row.children, cell) as number;
+    openSource(view, index >= 0 && index < cells.length ? line.from + cellCaret(cells[index]) : line.to);
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
 /* ---------------------------------------------------- block diagrams ---- */
+
+interface DiagramBlock {
+  /** 1-based lines of the opening and closing fence. */
+  start: number;
+  end: number;
+  code: string;
+}
+
+/** The note's ```mermaid blocks, found again only when the text changes, not as the cursor moves. */
+const diagramBlocksField = StateField.define<DiagramBlock[]>({
+  create: diagramsIn,
+  update: (blocks, tr) => (tr.docChanged ? diagramsIn(tr.state) : blocks),
+});
+
+function diagramsIn(state: EditorState): DiagramBlock[] {
+  const doc = state.doc;
+  const out: DiagramBlock[] = [];
+  // Fenced blocks as reading view reads them (a ```mermaid inside a ````md block is code); one in a list or quote stays code here.
+  linesOutsideCode(
+    doc.toString(),
+    () => {},
+    (info, start, end, closed) => {
+      if (!closed || !/^mermaid(?:\s|$)/i.test(info.trim()) || !/^\s*[`~]/.test(doc.line(start + 1).text)) return;
+      out.push({ start: start + 1, end: end + 1, code: end > start + 1 ? doc.sliceString(doc.line(start + 2).from, doc.line(end).to) : '' });
+    },
+  );
+  return out;
+}
 
 function buildBlocks(state: EditorState, host: HostRef): DecorationSet {
   const doc = state.doc;
   const active = activeLines(state);
   const decos: Range<Decoration>[] = [];
-  for (let n = 1; n <= doc.lines; n++) {
-    const open = /^\s*(`{3,}|~{3,})(.*)$/.exec(doc.line(n).text);
-    if (!open) continue;
-    const fence = open[1];
-    const close = new RegExp(`^\\s*${fence[0] === '`' ? '`' : '~'}{${fence.length},}\\s*$`);
-    let end = n + 1;
-    while (end <= doc.lines && !close.test(doc.line(end).text)) end++;
-    // Any other code block is stepped over whole: a ```mermaid example inside a ````md block is code,
-    // as reading view shows it.
-    if (!/^mermaid$/i.test(open[2].trim())) {
-      n = end;
-      continue;
-    }
-    if (end > doc.lines) break;
+  // Diagrams: drawn in place, or (while the cursor is in one) its code with the drawing below.
+  for (const block of state.field(diagramBlocksField, false) ?? []) {
     let isActive = false;
-    for (let i = n; i <= end && !isActive; i++) isActive = active.has(i);
-    if (!isActive) {
-      const code = end > n + 1 ? doc.sliceString(doc.line(n + 1).from, doc.line(end - 1).to) : '';
-      decos.push(
-        Decoration.replace({ widget: new MermaidWidget(code, n, end, host), block: true }).range(
-          doc.line(n).from,
-          doc.line(end).to,
-        ),
-      );
-    }
-    n = end;
+    for (let i = block.start; i <= block.end && !isActive; i++) isActive = active.has(i);
+    const last = doc.line(block.end);
+    if (isActive) decos.push(Decoration.widget({ widget: new MermaidWidget(block.code, host, true), block: true, side: 1 }).range(last.to));
+    else decos.push(Decoration.replace({ widget: new MermaidWidget(block.code, host), block: true }).range(doc.line(block.start).from, last.to));
   }
 
   // Display math: typeset in place, or (while the cursor is in it) its TeX with a preview below.
@@ -1035,6 +1121,21 @@ function buildBlocks(state: EditorState, host: HostRef): DecorationSet {
     for (let i = block.start; i <= block.end; i++) decos.push(Decoration.line({ class: 'cm-lp-math-line' }).range(doc.line(i).from));
     decos.push(Decoration.widget({ widget: new MathPreviewWidget(block.tex), block: true, side: 1 }).range(last.to));
   }
+
+  // Tables: drawn whole, or (while the cursor is in one) its Markdown, which the inline pass sets in monospace.
+  for (const table of state.field(tableBlocksField, false) ?? []) {
+    let isActive = false;
+    for (let i = table.start; i <= table.end && !isActive; i++) isActive = active.has(i);
+    if (isActive) continue;
+    const first = doc.line(table.start);
+    const last = doc.line(table.end);
+    decos.push(
+      Decoration.replace({
+        widget: new TableWidget(doc.sliceString(first.from, last.to), table.end - table.start, host),
+        block: true,
+      }).range(first.from, last.to),
+    );
+  }
   return Decoration.set(decos, true);
 }
 
@@ -1046,69 +1147,43 @@ function blockField(host: HostRef) {
   });
 }
 
-/* ----------------------------------------------------- selection menu --- */
+/* ----------------------------------------------------- link opening ----- */
 
-type BubbleAction = { label: string; text: string; run: (v: EditorView) => void; cls?: string };
+/** What a link at `pos` leads to: a web (or mail) address, or a note named in a [[link]]; and where it starts. */
+type LinkTarget = { from: number; href: string; note?: undefined } | { from: number; note: string; href?: undefined };
 
-const BUBBLE: BubbleAction[] = [
-  { label: 'Bold', text: 'B', cls: 'is-bold', run: (v) => toggleWrap(v, '**') },
-  { label: 'Italic', text: 'I', cls: 'is-italic', run: (v) => toggleWrap(v, '*') },
-  { label: 'Strikethrough', text: 'S', cls: 'is-strike', run: (v) => toggleWrap(v, '~~') },
-  { label: 'Highlight', text: 'H', cls: 'is-mark', run: (v) => toggleWrap(v, '==') },
-  { label: 'Code', text: '</>', cls: 'is-code', run: (v) => toggleWrap(v, '`', '`', 'code') },
-  { label: 'Link', text: 'Link', run: (v) => insertLink(v) },
-  { label: 'Heading 1', text: 'H1', run: (v) => setHeading(v, 1) },
-  { label: 'Heading 2', text: 'H2', run: (v) => setHeading(v, 2) },
-  { label: 'Quote', text: '“ ”', run: (v) => toggleLinePrefix(v, 'quote') },
-];
-
-function bubbleTooltips(state: EditorState): readonly Tooltip[] {
-  const r = state.selection.main;
-  if (r.empty || state.selection.ranges.length > 1) return [];
-  if (typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches) return [];
-  return [
-    {
-      pos: r.from,
-      end: r.to,
-      above: true,
-      strictSide: false,
-      arrow: false,
-      create: (view) => {
-        const dom = document.createElement('div');
-        dom.className = 'cm-bubble';
-        dom.setAttribute('role', 'toolbar');
-        dom.setAttribute('aria-label', 'Format selection');
-        BUBBLE.forEach((a, i) => {
-          if (i === 5 || i === 6) {
-            const sep = document.createElement('span');
-            sep.className = 'cm-bubble-sep';
-            dom.appendChild(sep);
-          }
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.textContent = a.text;
-          b.className = a.cls ?? '';
-          b.setAttribute('aria-label', a.label);
-          b.dataset.tip = a.label;
-          b.addEventListener('mousedown', (e) => {
-            e.preventDefault();
-            a.run(view);
-          });
-          dom.appendChild(b);
-        });
-        return { dom, offset: { x: 0, y: 6 } };
-      },
-    },
-  ];
+function linkAt(state: EditorState, pos: number): LinkTarget | null {
+  const line = state.doc.lineAt(pos);
+  const wl = /\[\[([^\][\n]+)\]\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = wl.exec(line.text))) {
+    const a = line.from + m.index;
+    if (pos >= a && pos <= a + m[0].length) {
+      if (inCodeAt(state, a)) break;
+      const note = m[1].split('|')[0].trim();
+      return note ? { from: a, note } : null;
+    }
+  }
+  for (let n: ReturnType<ReturnType<typeof syntaxTree>['resolveInner']> | null = syntaxTree(state).resolveInner(pos, 1); n; n = n.parent) {
+    if (n.name === 'Link' || n.name === 'Autolink') {
+      const url = n.getChild('URL');
+      if (url) return { from: n.from, href: state.sliceDoc(url.from, url.to) };
+    }
+    // An address written as it is (a pasted link): https://…, www.… or an email address.
+    if (n.name === 'URL' && !/^(Link|Image|Autolink|LinkReference)$/.test(n.parent?.name ?? '')) {
+      let href = state.sliceDoc(n.from, n.to);
+      if (/^www\./i.test(href)) href = `https://${href}`;
+      else if (!/^[a-z][a-z\d+.-]*:/i.test(href) && href.includes('@')) href = `mailto:${href}`;
+      return { from: n.from, href };
+    }
+  }
+  return null;
 }
 
-const bubbleField = StateField.define<readonly Tooltip[]>({
-  create: bubbleTooltips,
-  update: (tips, tr) => (tr.docChanged || tr.selection ? bubbleTooltips(tr.state) : tips),
-  provide: (f) => showTooltip.computeN([f], (s) => s.field(f)),
-});
-
-/* ----------------------------------------------------- link opening ----- */
+function openTarget(host: HostRef, link: LinkTarget) {
+  if (link.note !== undefined) host.current.openWikilink(link.note);
+  else host.current.openLink(link.href);
+}
 
 function linkClicks(host: HostRef): Extension {
   return EditorView.domEventHandlers({
@@ -1116,43 +1191,83 @@ function linkClicks(host: HostRef): Extension {
       if (!(e.metaKey || e.ctrlKey) || e.button !== 0) return false;
       const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
       if (pos === null) return false;
-      const line = view.state.doc.lineAt(pos);
-      const wl = /\[\[([^\][\n]+)\]\]/g;
-      let m: RegExpExecArray | null;
-      while ((m = wl.exec(line.text))) {
-        const a = line.from + m.index;
-        if (pos >= a && pos <= a + m[0].length) {
-          e.preventDefault();
-          host.current.openWikilink(m[1].split('|')[0].trim());
-          return true;
-        }
-      }
-      for (let n: ReturnType<ReturnType<typeof syntaxTree>['resolveInner']> | null = syntaxTree(view.state).resolveInner(pos, 1); n; n = n.parent) {
-        if (n.name === 'Link' || n.name === 'Autolink') {
-          const url = n.getChild('URL');
-          if (url) {
-            e.preventDefault();
-            host.current.openLink(view.state.sliceDoc(url.from, url.to));
-            return true;
-          }
-        }
-      }
-      return false;
+      const link = linkAt(view.state, pos);
+      if (!link) return false;
+      e.preventDefault();
+      openTarget(host, link);
+      return true;
     },
   });
 }
 
+/* ---------------------------------------------------- links on touch ---- */
+
+/** What the chip over a link says it opens: the note, the website, or the email address. */
+function linkLabel(link: LinkTarget): string {
+  const cut = (s: string) => (s.length > 32 ? `${s.slice(0, 31)}…` : s);
+  if (link.note !== undefined) return `Open “${cut(link.note.split('#')[0].trim() || link.note)}”`;
+  if (/^mailto:/i.test(link.href)) return `Email ${cut(link.href.slice(7))}`;
+  try {
+    return `Open ${cut(new URL(link.href, location.href).host || link.href)}`;
+  } catch {
+    return 'Open link';
+  }
+}
+
+// Touch screens can't Ctrl/⌘-click, so with the cursor in a link a chip above it opens it.
+function linkTips(host: HostRef, state: EditorState): readonly Tooltip[] {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function' || !window.matchMedia('(pointer: coarse)').matches) return [];
+  const r = state.selection.main;
+  if (!r.empty || state.selection.ranges.length > 1 || !hasFocus(state)) return [];
+  // Being written, with the notes it could name offered just there.
+  if (completionStatus(state)) return [];
+  const link = linkAt(state, r.head);
+  if (!link) return [];
+  return [
+    {
+      pos: link.from,
+      above: true,
+      strictSide: false,
+      arrow: false,
+      create: () => {
+        const dom = document.createElement('div');
+        dom.className = 'cm-link-tip';
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = linkLabel(link);
+        button.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          openTarget(host, link);
+        });
+        dom.appendChild(button);
+        return { dom, offset: { x: 0, y: 6 } };
+      },
+    },
+  ];
+}
+
+function linkTipField(host: HostRef) {
+  return StateField.define<readonly Tooltip[]>({
+    create: (state) => linkTips(host, state),
+    update: (tips, tr) =>
+      tr.docChanged || tr.selection || focusChanged([tr]) || completionStatus(tr.startState) !== completionStatus(tr.state) ? linkTips(host, tr.state) : tips,
+    provide: (f) => showTooltip.computeN([f], (s) => s.field(f)),
+  });
+}
+
 export function livePreview(host: HostRef): Extension {
-  // mathBlocksField and pointerSelect come before the fields that read them.
+  // The block fields and pointerSelect come before the fields that read them.
   return [
     focusField,
     focusTracker,
     pointerSelect,
     mathBlocksField,
+    tableBlocksField,
+    diagramBlocksField,
     inlinePlugin(host),
     blockField(host),
-    bubbleField,
     mathTipField,
+    linkTipField(host),
     linkClicks(host),
     keymap.of([{ key: 'Escape', run: leaveMath }]),
   ];

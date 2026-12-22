@@ -15,7 +15,7 @@ vi.mock('mermaid', () => ({
 
 import { Preview } from '../../src/components/Preview';
 import type { Heading } from '../../src/lib/markdown';
-import { useApp } from '../../src/lib/store';
+import { noteCache, useApp } from '../../src/lib/store';
 
 afterEach(async () => {
   await act(async () => useApp.setState({ lightbox: null, toasts: [] }));
@@ -30,7 +30,6 @@ async function show(source: string, props: Record<string, unknown> = {}) {
     <Preview
       source={source}
       onToggleTask={(line: number) => calls.push(['toggle', line])}
-      onEditMermaid={(s: number, e: number, code: string) => calls.push(['mermaid', s, e, code])}
       onEditDrawing={(id: string) => calls.push(['drawing', id])}
       {...props}
     />,
@@ -74,14 +73,12 @@ describe('pictures, diagrams and drawings', () => {
     expect(useApp.getState().lightbox).toBeNull();
   });
 
-  it('opens a diagram full size on a click, and edits it with its Edit button', async () => {
+  it('opens a diagram full size on a click', async () => {
     const p = await show('Intro\n\n```mermaid\ngraph TD\n  A-->B\n```\n');
     await settle();
-    const drawnSvg = p.root.querySelector('[data-action="zoom-diagram"] svg text')!;
-    await act(async () => void drawnSvg.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-    expect(useApp.getState().lightbox).toMatchObject({ kind: 'svg' });
-    await click(byName('Edit diagram', 'button', p.root));
-    expect(p.calls).toEqual([['mermaid', 2, 6, 'graph TD\n  A-->B\n']]);
+    const drawn = p.root.querySelector<HTMLImageElement>('.kb-mermaid-svg img')!;
+    await click(drawn);
+    expect(useApp.getState().lightbox).toEqual({ kind: 'image', src: drawn.src, alt: 'Diagram: drawn' });
   });
 
   it('edits a drawing from its Edit button or a double-click', async () => {
@@ -99,8 +96,30 @@ describe('pictures, diagrams and drawings', () => {
     await settle();
     await click(p.root.querySelector('[data-action="edit-drawing"]'));
     await act(async () => void p.root.querySelector('.kb-drawing img')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
-    const edit = p.root.querySelector('[data-action="edit-mermaid"]');
-    if (edit) await click(edit);
+    expect(p.calls).toEqual([]);
+  });
+});
+
+describe('another note shown in this one (“![[Note]]”)', () => {
+  afterEach(() => {
+    useApp.setState({ notes: {} });
+    noteCache.clear();
+  });
+
+  it('stays read-only once its diagram has drawn: nothing in it opens an editor for this note', async () => {
+    const meta = { id: 'garden1234', title: 'Garden', folder_id: null, excerpt: '', tags: [], pinned: false, version: 1, created_at: 1, updated_at: 1 };
+    useApp.setState({ notes: { garden1234: meta as never } });
+    noteCache.set('garden1234', { ...meta, content: '```mermaid\ngraph TD\n  A-->B\n```\n\n![Drawing](/api/drawings/abcdef123.svg)' } as never);
+    const p = await show('Mine\n\n![[Garden]]', { noteId: 'host12345' });
+    await settle(40);
+    const body = p.root.querySelector('.kb-embed-body')!;
+    expect(body.querySelector('.kb-mermaid-svg img')).not.toBeNull();
+    expect(body.querySelector('[data-action="edit-drawing"]')).toBeNull();
+    await act(async () => void body.querySelector('.kb-drawing img')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    // Nor would an Edit button put back there: its drawing is the other note's.
+    const block = body.querySelector('.kb-mermaid')!;
+    block.insertAdjacentHTML('beforeend', '<button data-action="edit-drawing" data-drawing-id="abcdef123">Edit drawing</button>');
+    await click(block.querySelector('[data-action="edit-drawing"]'));
     expect(p.calls).toEqual([]);
   });
 });
@@ -115,5 +134,31 @@ describe('the outline', () => {
     ]);
     await rerender(<Preview source={'# One\n\n## Two\n\n### Three'} onHeadings={(h: Heading[]) => seen.push(h)} />);
     expect(seen.at(-1)!.map((h) => h.text)).toEqual(['One', 'Two', 'Three']);
+  });
+});
+
+describe('what’s too wide for the page', () => {
+  it('can be Tabbed to and scrolled from the keyboard, each named; what fits isn’t a stop', async () => {
+    const wide = vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockImplementation(function (this: Element) {
+      return this.matches('pre, .kb-table-wrap') && this.textContent!.includes('wide') ? 900 : 300;
+    });
+    const client = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(300);
+    try {
+      const p = await show('```js\nwide()\n```\n\n```js\nfits()\n```\n\n| wide | b |\n|---|---|\n| 1 | 2 |\n');
+      await act(async () => new Promise<void>((r) => setTimeout(r, 450)));
+      const stops = Array.from(p.root.querySelectorAll<HTMLElement>('[tabindex="0"]')).filter((el) => el.matches('pre, .kb-table-wrap'));
+      expect(stops.map((el) => [el.getAttribute('aria-label'), el.getAttribute('role')])).toEqual([
+        ['Code', 'group'],
+        ['Table', 'group'],
+      ]);
+      // It fits after all (a wider window): no longer a stop.
+      wide.mockReturnValue(300);
+      window.dispatchEvent(new Event('resize'));
+      await act(async () => new Promise<void>((r) => setTimeout(r, 450)));
+      expect(p.root.querySelectorAll('pre[tabindex], .kb-table-wrap[tabindex]')).toHaveLength(0);
+    } finally {
+      wide.mockRestore();
+      client.mockRestore();
+    }
   });
 });

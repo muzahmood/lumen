@@ -9,12 +9,13 @@
  * - click / press / typeInto / choose / check: real DOM events, the way a person's input arrives.
  * - byName / allByName / queryByName: find controls by accessible name (aria-label, or text).
  * - fakeServer(): a stand-in for the Worker's note routes, served through a stubbed fetch, so the app's
- *   real API client, store and autosave run against it.
+ *   real API client, store and autosave run against it, unlocked (useServer) with a key it reads with.
  */
 import 'fake-indexeddb/auto';
 import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { vi } from 'vitest';
+import { busy, json, metaOf, plainRow, sealedRow, standInServer, trackCrypto, type Req, type Row } from './cov-helpers';
 
 /* ------------------------------------------------------------- jsdom --- */
 
@@ -114,6 +115,13 @@ export const uncaught: unknown[] = [];
 window.addEventListener('error', (e) => {
   uncaught.push(e.error ?? e.message);
 });
+
+trackCrypto();
+
+// The app's modules load only now, after what jsdom lacks is in place.
+const KEY = await (await import('../../src/lib/crypto')).newMasterKey();
+const { setCodec } = await import('../../src/lib/api');
+const { createCodec } = await import('../../src/lib/e2ee');
 
 /* ------------------------------------------------------------ render --- */
 
@@ -254,11 +262,25 @@ export async function blur(el: Element) {
 
 /* ------------------------------------------------------------ timing --- */
 
-/** Lets promises, fetches and React updates settle (real async work; fake timers don't cover it). */
+/** Requests the app has made (useServer): for settle, to tell when an effect started one. */
+let requestsMade = 0;
+
+/**
+ * Lets promises, fetches and React updates settle (real async work; fake timers don't cover it): at least
+ * `rounds` turns, then until no WebCrypto (which runs off the main thread) has been under way for a
+ * moment; again while that started requests (React runs effects as act ends), a few times at most.
+ */
 export async function settle(rounds = 30) {
-  await act(async () => {
-    for (let i = 0; i < rounds; i++) await new Promise<void>((r) => setImmediate(r));
-  });
+  for (let pass = 0; pass < 10; pass++) {
+    const before = requestsMade;
+    await act(async () => {
+      for (let i = 0; i < 100_000; i++) {
+        await new Promise<void>((r) => setImmediate(r));
+        if (i >= rounds && busy.count === 0 && performance.now() - busy.lastChange >= 6) break;
+      }
+    });
+    if (requestsMade === before) break;
+  }
 }
 
 /**
@@ -295,235 +317,103 @@ export const FAKE_TIMERS = { toFake: ['setTimeout', 'clearTimeout', 'setInterval
 
 /* -------------------------------------------------------- the server --- */
 
-export interface ServerNote {
-  id: string;
-  folder_id: string | null;
-  title: string;
-  excerpt: string;
-  info: Record<string, unknown>;
-  tags: string[];
-  pinned: boolean;
-  version: number;
-  created_at: number;
-  updated_at: number;
-  deleted_at: number | null;
-  content: string;
-  /** An encrypted note: content is ciphertext and the other fields are in `sealed`. */
-  enc?: boolean;
-  sealed?: Record<string, string>;
-  kgen?: number;
-  /** Ids of the saves that changed its text, as the Worker keeps them (migration 6). */
-  saves?: string[];
-}
-
-export interface Req {
-  method: string;
-  path: string;
-  query: URLSearchParams;
-  body: Record<string, any> | undefined;
-  /** The request's headers, lower-cased names. */
-  headers?: Record<string, string>;
-}
-
-const respond = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-
 /**
- * The Worker's note routes, kept the way it keeps them: versions go up when text changes, a save on
- * top of an older version is refused with the saved note (409), trash and restore, versions, backlinks
- * (any note whose text has [[Title]]). `intercept` stands in front: return a Response to answer, throw
- * to drop the connection, or undefined to let the server answer.
+ * The Worker's note routes: the shared stand-in (cov-helpers.ts), which keeps notes as the Worker does
+ * (readable here: it reads what the app encrypts with KEY), plus each note's versions (one kept whenever
+ * its text changes), and the export, stats and settings routes. `intercept` stands in front: return a
+ * Response to answer, throw to drop the connection, or undefined to let the server answer.
  */
-export function fakeServer(now = () => Date.now()) {
-  const notes = new Map<string, ServerNote>();
+export function fakeServer() {
+  const stand = standInServer();
+  stand.key = KEY;
+  const notes = stand.rows;
   const versions: Array<{ id: number; note_id: string; title: string; content: string; created_at: number }> = [];
-  const log: Req[] = [];
-  let created = 0;
   let versionSeq = 100;
+  const rowOf = (req: Req) => notes.get(decodeURIComponent(req.path.split('/')[3]));
   const server = {
     notes,
     versions,
-    log,
+    log: stand.log,
     intercept: null as ((req: Req) => Promise<Response | undefined> | Response | undefined) | null,
     offline: false,
     stats: { notes: { active: 3, trashed: 1, chars: 1200 }, files: { count: 2, bytes: 2048 }, drawings: { count: 1, bytes: 512 }, storage: 'kv' },
 
-    add(init: Partial<ServerNote> & { id: string }): ServerNote {
-      const t = now();
-      const note: ServerNote = {
-        folder_id: null,
-        title: '',
-        excerpt: '',
-        info: {},
-        tags: [],
-        pinned: false,
-        version: 1,
-        created_at: t,
-        updated_at: t,
-        deleted_at: null,
-        content: '',
-        ...init,
-      };
+    add(init: Partial<Row> & { id: string }): Row {
+      const { enc: _e, ...blank } = plainRow(init.id, { title: '', created_at: Date.now(), updated_at: Date.now() });
+      const note = { ...blank, ...init };
       notes.set(note.id, note);
       return note;
     },
     /** Another device saves new text into the note. */
     savedElsewhere(id: string, patch: { title?: string; content?: string }) {
       const n = notes.get(id)!;
-      versions.push({ id: ++versionSeq, note_id: id, title: n.title, content: n.content, created_at: n.updated_at });
+      server.addVersion(id, { title: n.title, content: n.content, created_at: n.updated_at });
       Object.assign(n, patch);
       n.version++;
-      n.updated_at = now();
+      n.updated_at = Date.now();
     },
     addVersion(noteId: string, v: { title: string; content: string; created_at: number }) {
       const row = { id: ++versionSeq, note_id: noteId, ...v };
       versions.push(row);
       return row;
     },
-    requests(method: string, path?: string | RegExp) {
-      return log.filter((r) => r.method === method && (path === undefined || (typeof path === 'string' ? r.path === path : path.test(r.path))));
-    },
-    serve(req: Req): Response {
-      const b = req.body ?? {};
-      const meta = ({ content: _c, saves: _s, ...m }: ServerNote) => m;
-      const note = /^\/api\/notes\/([^/]+)(?:\/(trash|restore|versions|backlinks))?$/.exec(req.path);
-      if (req.method === 'POST' && req.path === '/api/notes') {
-        const id = (b.id as string) ?? `new${++created}`;
-        // As the Worker: an id that's taken is refused (a restore replaces the note instead).
-        if (server.notes.has(id) && !b.restore) return respond(409, { error: 'exists', message: 'A note with this id already exists.' });
-        const row = server.add({
-          id,
-          title: b.title ?? '',
-          content: b.content ?? '',
-          folder_id: b.folder_id ?? null,
-          tags: b.tags ?? [],
-          pinned: !!b.pinned,
-          ...(b.enc ? { enc: true, sealed: b.sealed, kgen: b.kgen ?? 0 } : {}),
-        });
-        return respond(200, meta(row));
-      }
-      if (req.method === 'POST' && req.path === '/api/notes/batch') {
-        const ids: string[] = b.ids ?? [];
-        return respond(200, { notes: ids.map((id) => notes.get(id)).filter(Boolean) });
-      }
-      if (note) {
-        const [, id, sub] = note;
-        const row = notes.get(decodeURIComponent(id));
-        if (!row) return respond(404, { error: 'not_found', message: 'Note not found.' });
-        if (req.method === 'GET' && !sub) {
-          const { saves: _s, ...note } = row;
-          return respond(200, note);
-        }
-        if (req.method === 'GET' && sub === 'versions') {
-          return respond(200, {
-            versions: versions
-              .filter((v) => v.note_id === row.id)
-              .sort((x, y) => y.created_at - x.created_at)
-              .map((v) => ({ id: v.id, title: v.title, size: v.content.length, created_at: v.created_at })),
-          });
-        }
-        if (req.method === 'GET' && sub === 'backlinks') {
-          const key = row.title.trim().toLowerCase();
-          const backlinks = [...notes.values()]
-            .filter((n) => n.id !== row.id && !n.deleted_at && key && n.content.toLowerCase().includes(`[[${key}`))
-            .map((n) => ({ id: n.id, title: n.title, excerpt: n.excerpt, updated_at: n.updated_at }));
-          return respond(200, { backlinks });
-        }
-        if (req.method === 'POST' && sub === 'versions') {
-          const v = { id: ++versionSeq, note_id: row.id, title: b.title ?? '', content: b.content ?? '', created_at: typeof b.at === 'number' ? b.at : now() };
-          versions.push(v);
-          return respond(201, { ok: true, id: v.id });
-        }
-        if (req.method === 'POST' && sub === 'trash') {
-          row.deleted_at = now();
-          return respond(200, meta(row));
-        }
-        if (req.method === 'POST' && sub === 'restore') {
-          row.deleted_at = null;
-          return respond(200, meta(row));
-        }
-        if (req.method === 'DELETE') {
-          const ifVersion = req.query.get('ifVersion');
-          if (ifVersion !== null && Number(ifVersion) !== row.version) return respond(200, { ok: true, deleted: false });
-          notes.delete(row.id);
-          return respond(200, { ok: true, deleted: true });
-        }
-        if (req.method === 'PATCH') {
-          const textChanged =
-            (typeof b.content === 'string' && b.content !== row.content) ||
-            (typeof b.title === 'string' && b.title !== row.title) ||
-            (b.sealed?.t !== undefined && b.sealed.t !== row.sealed?.t);
-          if (textChanged && typeof b.baseVersion === 'number' && b.baseVersion !== row.version && b.force !== true) {
-            const { saves, ...note } = row;
-            return respond(409, { error: 'conflict', message: 'Changed on another device.', note, saves: saves ?? [], now: now() });
-          }
-          if (textChanged) versions.push({ id: ++versionSeq, note_id: row.id, title: row.title, content: row.content, created_at: row.updated_at });
-          if (textChanged && typeof b.saveId === 'string') row.saves = [...(row.saves ?? []), b.saveId].slice(-16);
-          if (typeof b.content === 'string') row.content = b.content;
-          if (typeof b.title === 'string') row.title = b.title;
-          if (Array.isArray(b.tags)) row.tags = b.tags;
-          if ('folder_id' in b) row.folder_id = b.folder_id;
-          if ('pinned' in b) row.pinned = !!b.pinned;
-          if (b.enc) {
-            row.enc = true;
-            row.sealed = { ...row.sealed, ...b.sealed };
-            row.kgen = b.kgen ?? row.kgen;
-          }
-          if (textChanged) {
-            row.version++;
-            row.updated_at = now();
-          }
-          return respond(200, meta(row));
-        }
-      }
-      const version = /^\/api\/versions\/(\d+)$/.exec(req.path);
-      if (version && req.method === 'GET') {
-        const v = versions.find((x) => x.id === Number(version[1]));
-        return v ? respond(200, v) : respond(404, { error: 'not_found', message: 'Version not found.' });
-      }
-      // Every note and every saved version, in one page each (for finding which files are in use).
-      if (req.method === 'GET' && req.path === '/api/export/notes') {
-        return respond(200, { notes: [...server.notes.values()].map(({ saves: _s, ...n }) => n), next: null });
-      }
-      if (req.method === 'GET' && req.path === '/api/versions/export') {
-        return respond(200, { versions: versions.map((v) => ({ ...v, enc: false, sealed: {} })), next: null });
-      }
-      if (req.method === 'GET' && req.path === '/api/stats') return respond(200, server.stats);
-      if (req.method === 'PUT' && req.path === '/api/settings') return respond(200, { ok: true, at: now() });
-      if (req.method === 'POST' && req.path === '/api/backup') return respond(200, { ok: true, at: now() });
-      return respond(404, { error: 'no_route', message: `No route for ${req.method} ${req.path}` });
-    },
-    async fetch(input: RequestInfo | URL, init: RequestInit = {}) {
-      const url = new URL(String(input), 'http://localhost');
-      let body: Record<string, any> | undefined;
-      if (typeof init.body === 'string') {
-        try {
-          body = JSON.parse(init.body);
-        } catch {
-          body = undefined;
-        }
-      }
-      const headers: Record<string, string> = {};
-      new Headers(init.headers).forEach((v, k) => (headers[k] = v));
-      const req: Req = { method: init.method ?? 'GET', path: url.pathname, query: url.searchParams, body, headers };
-      log.push(req);
-      if (server.offline) throw new TypeError('Failed to fetch');
-      const answer = server.intercept ? await server.intercept(req) : undefined;
-      return answer ?? server.serve(req);
-    },
+    requests: (method: string, path: string | RegExp = /^/) => stand.requests(method, path),
+    serve: stand.serve,
+    fetch: stand.fetch,
   };
+  const missing = () => json(404, { error: 'not_found', message: 'Note not found.' });
+  stand.on('PATCH', /^\/api\/notes\/[^/]+$/, (req) => {
+    const row = rowOf(req);
+    if (!row) return undefined;
+    const { title, content, updated_at: created_at, version } = row;
+    const res = stand.serve(req);
+    if (row.version !== version) server.addVersion(row.id, { title, content, created_at });
+    return res;
+  });
+  stand.on('GET', /^\/api\/notes\/[^/]+\/versions$/, (req) => {
+    const row = rowOf(req);
+    if (!row) return missing();
+    const mine = versions.filter((v) => v.note_id === row.id).sort((x, y) => y.created_at - x.created_at);
+    return json(200, { versions: mine.map((v) => ({ id: v.id, title: v.title, size: v.content.length, created_at: v.created_at })) });
+  });
+  stand.on('POST', /^\/api\/notes\/[^/]+\/versions$/, (req) => {
+    const row = rowOf(req);
+    const b = req.body;
+    return row ? json(201, { ok: true, id: server.addVersion(row.id, { title: b.title ?? '', content: b.content ?? '', created_at: typeof b.at === 'number' ? b.at : Date.now() }).id }) : missing();
+  });
+  stand.on('GET', /^\/api\/versions\/\d+$/, (req) => {
+    const v = versions.find((x) => x.id === Number(req.path.split('/')[3]));
+    return v ? json(200, v) : json(404, { error: 'not_found', message: 'Version not found.' });
+  });
+  // Every note and every saved version, in one page each (for finding which files are in use).
+  stand.on('GET', '/api/export/notes', () => json(200, { notes: [...notes.values()].map(({ saves: _s, ...n }) => n), next: null }));
+  stand.on('GET', '/api/versions/export', () => json(200, { versions: versions.map((v) => ({ ...v, enc: false, sealed: {} })), next: null }));
+  stand.on('GET', '/api/stats', () => json(200, server.stats));
+  stand.on('PUT', '/api/settings', () => json(200, { ok: true, at: Date.now() }));
+  stand.on('POST', '/api/backup', () => json(200, { ok: true, at: Date.now() }));
+  stand.on('*', /^/, (req) => server.intercept?.(req));
+  stand.on('*', /^/, () => {
+    if (server.offline) throw new TypeError('Failed to fetch');
+    return undefined;
+  });
+  // No attachments, unless a test's intercept says otherwise.
+  stand.on('GET', '/api/files', () => json(200, { files: [] }));
   return server;
 }
 
 export type FakeServer = ReturnType<typeof fakeServer>;
 
-/** Serves the app's requests from `server` until vi.unstubAllGlobals(). */
+/** Serves the app's requests from `server` until vi.unstubAllGlobals(), the app unlocked with the key it reads with. */
 export function useServer(server: FakeServer) {
-  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => server.fetch(input, init));
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    requestsMade++;
+    return server.fetch(input as string, init);
+  });
+  setCodec(createCodec(KEY));
 }
 
+/** A note as the server sends it, encrypted with the key the app is unlocked with (useServer). */
+export const sealedNote = (id: string, fields: Parameters<typeof sealedRow>[2]) => sealedRow(KEY, id, fields);
+
 /** A note's list entry (NoteMeta) from a server row. */
-export function metaOf(n: ServerNote) {
-  const { content: _c, saves: _s, ...m } = n;
-  return m;
-}
+export { metaOf };

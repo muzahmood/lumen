@@ -1,31 +1,20 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, CalendarClock, Check, CircleCheck, FileText, Folder as FolderIcon, ListTodo, PanelLeftOpen, Repeat } from 'lucide-react';
+import { memo, useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, CalendarClock, CalendarPlus, Check, CircleCheck, FileText, Folder as FolderIcon, ListTodo, Repeat, Search, X } from 'lucide-react';
+import { captureToJournal, isTemplate } from '../lib/journal';
 import { changeNoteText, knownText } from '../lib/liveEdit';
-import { isTemplate } from '../lib/journal';
 import { libraryDocs, syncLibrary } from '../lib/library';
-import { useMediaQuery, useSettings } from '../lib/settings';
-import { goHome, openNote, toast, useApp } from '../lib/store';
-import { dueLabel, parseTasks, toggleTaskIn, type Task } from '../lib/tasks';
+import { useMediaQuery } from '../lib/settings';
+import { goBack, openNote, promptDialog, toast, useApp } from '../lib/store';
+import { daysFromToday, rescheduleIn } from '../lib/taskDates';
+import { dueLabel, tasksOf, toggleTaskIn, type Task } from '../lib/tasks';
 import type { NoteMeta } from '../lib/types';
-import { modKey, noteTitle, todayIso } from '../lib/utils';
-import { IconButton, Segmented, Spinner } from './ui';
+import { noteTitle, todayIso } from '../lib/utils';
+import { IconButton, MenuButton, Segmented, Spinner, type MenuItem } from './ui';
 
 interface Item {
   note: NoteMeta;
   task: Task;
   key: string;
-}
-
-/** Parsed tasks per note, kept while the note's text is the same string. */
-const parsed = new Map<string, { text: string; tasks: Task[] }>();
-
-function tasksOf(id: string, text: string): Task[] {
-  const hit = parsed.get(id);
-  if (hit && hit.text === text) return hit.tasks;
-  // Most notes have no tasks at all: skip splitting them into lines.
-  const tasks = /\[[ xX]\]/.test(text) ? parseTasks(text) : [];
-  parsed.set(id, { text, tasks });
-  return tasks;
 }
 
 /** When a task was ticked: "today", "yesterday", or the date ("Nov 3"). */
@@ -36,7 +25,39 @@ const doneLabel = (on: string, today: string) => {
 
 const itemKey = (noteId: string, t: Pick<Task, 'line' | 'text'>) => `${noteId}\u0000${t.line}\u0000${t.text}`;
 
-function TaskRow({ item, showNote, today, onToggle }: { item: Item; showNote: boolean; today: string; onToggle: (item: Item) => void }) {
+/** When an open task is due, set from the list: today, tomorrow, a week on, a date picked, or none. */
+function dueItems(item: Item, onDue: (item: Item, due: string | null) => void): MenuItem[] {
+  const { due } = item.task;
+  const set = (d: string | null) => () => onDue(item, d);
+  return [
+    { label: 'Today', onSelect: set(daysFromToday(0)), checked: due === daysFromToday(0) },
+    { label: 'Tomorrow', onSelect: set(daysFromToday(1)), checked: due === daysFromToday(1) },
+    { label: 'In a week', onSelect: set(daysFromToday(7)), checked: due === daysFromToday(7) },
+    {
+      label: 'Pick a date…',
+      onSelect: () => {
+        void promptDialog({ title: 'Due date', date: true, initial: due ?? daysFromToday(0), confirmLabel: 'Set date' }).then((picked) => {
+          if (picked && /^\d{4}-\d{2}-\d{2}$/.test(picked)) onDue(item, picked);
+        });
+      },
+    },
+    ...(due ? [{ separator: true }, { label: 'No date', onSelect: set(null) }] : []),
+  ];
+}
+
+function TaskRow({
+  item,
+  showNote,
+  today,
+  onToggle,
+  onDue,
+}: {
+  item: Item;
+  showNote: boolean;
+  today: string;
+  onToggle: (item: Item) => void;
+  onDue: (item: Item, due: string | null) => void;
+}) {
   const { task, note } = item;
   const overdue = !task.done && !!task.due && task.due < today;
   return (
@@ -77,18 +98,28 @@ function TaskRow({ item, showNote, today, onToggle }: { item: Item; showNote: bo
           </span>
         )}
       </span>
+      {!task.done && (
+        <MenuButton
+          label={task.due ? `Change when “${task.text || 'Untitled task'}” is due` : `Give “${task.text || 'Untitled task'}” a date`}
+          icon={<CalendarPlus size={15} />}
+          items={() => dueItems(item, onDue)}
+          className="task-when"
+        />
+      )}
     </li>
   );
 }
 
-export function TasksView() {
+// Memoised: it has no props, so the app redrawing around it (a drawer opened) leaves it be.
+export const TasksView = memo(function TasksView() {
   const notes = useApp((s) => s.notes);
   const folders = useApp((s) => s.folders);
   const status = useApp((s) => s.status);
-  const sidebarCollapsed = useSettings((s) => s.sidebarCollapsed);
-  const updateSettings = useSettings((s) => s.update);
   const isPhone = useMediaQuery('(max-width: 759px)');
   const [mode, setMode] = useState<'open' | 'all'>('open');
+  // Narrows the list to tasks whose text, note, folder or tags have every word typed.
+  const [find, setFind] = useState('');
+  const [adding, setAdding] = useState('');
   const [synced, setSynced] = useState(false);
   const [rev, setRev] = useState(0);
   // Ticked here: still shown (struck through) until the view is left, so a slip is easy to undo.
@@ -114,14 +145,24 @@ export function TasksView() {
   }, [notes, status]);
 
   const folderName = useMemo(() => new Map(folders.map((f) => [f.id, f.name])), [folders]);
+  const words = useMemo(
+    () =>
+      find
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((w) => w.replace(/^#+/, '')),
+    [find],
+  );
 
-  const { dated, byNote, openCount, overdueCount, unread } = useMemo(() => {
+  const { dated, byNote, openCount, overdueCount, unread, hidden } = useMemo(() => {
     const docs = libraryDocs();
     const dated: Item[] = [];
     const byNote: Array<{ note: NoteMeta; items: Item[] }> = [];
     let openCount = 0;
     let overdueCount = 0;
     let unread = 0;
+    // Tasks left out by the filter.
+    let hidden = 0;
     const live = Object.values(notes)
       // Templates hold tasks for the notes made from them, not tasks of their own.
       .filter((n) => !n.deleted_at && !isTemplate(n, folders))
@@ -134,6 +175,9 @@ export function TasksView() {
         continue;
       }
       const items: Item[] = [];
+      // What a task is found by besides its own text: its note's title, folder and tags.
+      const about = words.length ? `${note.title} ${note.folder_id ? folderName.get(note.folder_id) ?? '' : ''}`.toLowerCase() : '';
+      const tags = words.length ? note.tags.map((t) => t.toLowerCase()) : [];
       for (const task of tasksOf(note.id, text)) {
         const key = itemKey(note.id, task);
         if (!task.done) {
@@ -142,6 +186,15 @@ export function TasksView() {
         }
         const shown = mode === 'all' || !task.done || justDone.has(key);
         if (!shown) continue;
+        if (words.length) {
+          const hay = `${task.text.toLowerCase()} ${about} ${tags.join(' ')}`;
+          // "#home" is a tag (or one under it); other words are found anywhere, tags included.
+          const fits = (w: string) => (w.startsWith('#') ? tags.some((t) => t.startsWith(w.replace(/^#+/, ''))) : hay.includes(w));
+          if (!words.every(fits)) {
+            hidden++;
+            continue;
+          }
+        }
         const item = { note, task, key };
         if (task.due && (!task.done || justDone.has(key))) dated.push(item);
         else items.push(item);
@@ -149,35 +202,62 @@ export function TasksView() {
       if (items.length) byNote.push({ note, items });
     }
     dated.sort((a, b) => a.task.due!.localeCompare(b.task.due!) || a.note.title.localeCompare(b.note.title) || a.task.line - b.task.line);
-    return { dated, byNote, openCount, overdueCount, unread };
+    return { dated, byNote, openCount, overdueCount, unread, hidden };
     // `rev` stands for the texts (the on-device copy and unsent edits), which aren't React state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [notes, folders, mode, justDone, rev, today]);
+  }, [notes, folders, folderName, mode, justDone, rev, today, words]);
 
-  const toggle = (item: Item) => {
-    const done = !item.task.done;
+  /** A task's line changed in its note by `edit`: false, said so, when the task isn't there as listed (null). */
+  const changeTask = (item: Item, edit: (src: string) => string | null) => {
     let missing = false;
     const changed = changeNoteText(item.note.id, (src) => {
-      const next = toggleTaskIn(src, item.task, done, todayIso(), useSettings.getState().taskDoneDates);
+      const next = edit(src);
       if (next === null) missing = true;
       return next ?? src;
     });
-    if (!changed || missing) {
-      toast('That task has changed since this list was made. Open the note to see it.', {
-        kind: 'error',
-        action: { label: 'Open', run: () => openNote(item.note.id) },
-      });
-      setRev((r) => r + 1);
-      return;
-    }
-    // A repeating task ticked has its next one added above it, so it's now a line further down.
-    const key = done && item.task.repeat ? itemKey(item.note.id, { line: item.task.line + 1, text: item.task.text }) : item.key;
-    setJustDone((prev) => {
-      const next = new Set(prev);
-      if (done) next.add(key);
-      else next.delete(key);
-      return next;
+    if (changed && !missing) return true;
+    toast('That task has changed since this list was made. Open the note to see it.', {
+      kind: 'error',
+      action: { label: 'Open', run: () => openNote(item.note.id) },
     });
+    return false;
+  };
+
+  const toggle = (item: Item) => {
+    const done = !item.task.done;
+    if (changeTask(item, (src) => toggleTaskIn(src, item.task, done, todayIso()))) {
+      // A repeating task ticked has its next one added above it, so it's now a line further down.
+      const key = done && item.task.repeat ? itemKey(item.note.id, { line: item.task.line + 1, text: item.task.text }) : item.key;
+      setJustDone((prev) => {
+        const next = new Set(prev);
+        if (done) next.add(key);
+        else next.delete(key);
+        return next;
+      });
+    }
+    setRev((r) => r + 1);
+  };
+
+  /** What's typed in the box, as a task at the end of today's journal entry. */
+  const add = async () => {
+    const text = adding.trim().replace(/^[-*+]\s+\[[ xX]?\]\s*/, '');
+    if (!text) return;
+    setAdding('');
+    // Not saved: back in the box, unless something else is typed there by now.
+    if (!(await captureToJournal(`- [ ] ${text}`))) setAdding((now) => now || text);
+    setRev((r) => r + 1);
+  };
+
+  /** A task given another due date (or none), on its line in its note. */
+  const reschedule = (item: Item, due: string | null) => {
+    if (changeTask(item, (src) => rescheduleIn(src, item.task, due))) {
+      if (due) {
+        const label = dueLabel(due, todayIso());
+        toast(`Due ${/^(Today|Tomorrow|Yesterday)$/.test(label) ? label.toLowerCase() : `on ${label}`}`);
+      } else {
+        toast('No due date now');
+      }
+    }
     setRev((r) => r + 1);
   };
 
@@ -196,7 +276,7 @@ export function TasksView() {
         </div>
         <ul className="task-list">
           {items.map((item) => (
-            <TaskRow key={item.key} item={item} showNote today={today} onToggle={toggle} />
+            <TaskRow key={item.key} item={item} showNote today={today} onToggle={toggle} onDue={reschedule} />
           ))}
         </ul>
       </section>
@@ -206,13 +286,10 @@ export function TasksView() {
     <section className="note-pane home tasks" aria-label="Tasks">
       <header className="pane-header home-header">
         {isPhone && (
-          <IconButton label="Back" onClick={goHome}>
+          // Back to the page Tasks was opened from, its step going too, as the phone's own Back does:
+          // a new step for Home would bring Tasks back on the next Back.
+          <IconButton label="Back" onClick={goBack}>
             <ArrowLeft size={19} />
-          </IconButton>
-        )}
-        {!isPhone && sidebarCollapsed && (
-          <IconButton label="Show sidebar" shortcut={`${modKey()} \\`} className="sidebar-open-btn" onClick={() => updateSettings({ sidebarCollapsed: false })}>
-            <PanelLeftOpen size={17} />
           </IconButton>
         )}
         <span className="spacer" />
@@ -243,6 +320,56 @@ export function TasksView() {
             )}
           </div>
 
+          {!loading && (
+            <form
+              className="tasks-add"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void add();
+              }}
+            >
+              <input
+                className="input"
+                name="new-task"
+                value={adding}
+                onChange={(e) => setAdding(e.target.value)}
+                placeholder="Add a task to today’s journal"
+                aria-label="Add a task"
+                autoComplete="off"
+                enterKeyHint="done"
+              />
+              <button type="submit" className="btn btn-primary" disabled={!adding.trim()}>
+                Add
+              </button>
+            </form>
+          )}
+
+          {!loading && (openCount > 0 || mode === 'all') && (
+            <label className="search-field tasks-find">
+              <Search size={15} aria-hidden="true" />
+              <input
+                type="search"
+                name="task-filter"
+                value={find}
+                onChange={(e) => setFind(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && find) {
+                    e.preventDefault();
+                    setFind('');
+                  }
+                }}
+                placeholder="Filter by words, note, folder or #tag"
+                aria-label="Filter tasks"
+                enterKeyHint="search"
+              />
+              {find && (
+                <button type="button" className="clear-btn" aria-label="Clear filter" onClick={() => setFind('')}>
+                  <X size={13} />
+                </button>
+              )}
+            </label>
+          )}
+
           {loading ? (
             <div className="tasks-loading">
               <Spinner label="Reading your notes" />
@@ -267,12 +394,26 @@ export function TasksView() {
                   </div>
                   <ul className="task-list">
                     {items.map((item) => (
-                      <TaskRow key={item.key} item={item} showNote={false} today={today} onToggle={toggle} />
+                      <TaskRow key={item.key} item={item} showNote={false} today={today} onToggle={toggle} onDue={reschedule} />
                     ))}
                   </ul>
                 </section>
               ))}
-              {openCount === 0 && dated.length === 0 && byNote.length === 0 && (
+              {words.length > 0 && dated.length === 0 && byNote.length === 0 && (
+                <div className="home-empty tasks-empty">
+                  <Search size={20} aria-hidden="true" />
+                  <p>No tasks match “{find.trim()}”.</p>
+                </div>
+              )}
+              {words.length > 0 && hidden > 0 && (dated.length > 0 || byNote.length > 0) && (
+                <p className="tasks-unread">
+                  {hidden} more {hidden === 1 ? 'task doesn’t' : 'tasks don’t'} match the filter.{' '}
+                  <button type="button" className="link-btn" onClick={() => setFind('')}>
+                    Show all
+                  </button>
+                </p>
+              )}
+              {!words.length && openCount === 0 && dated.length === 0 && byNote.length === 0 && (
                 <div className="home-empty tasks-empty">
                   <CircleCheck size={20} aria-hidden="true" />
                   <p>
@@ -293,4 +434,4 @@ export function TasksView() {
       </div>
     </section>
   );
-}
+});

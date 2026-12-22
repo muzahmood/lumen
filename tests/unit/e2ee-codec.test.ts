@@ -6,9 +6,10 @@
  * the Worker.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { encryptText, newMasterKey } from '../../src/lib/crypto';
+import { newMasterKey } from '../../src/lib/crypto';
 import type { Codec } from '../../src/lib/api';
 import type { Folder, Note, Version } from '../../src/lib/types';
+import { json, NOW } from './cov-helpers';
 
 let apiMod: typeof import('../../src/lib/api');
 let e2ee: typeof import('../../src/lib/e2ee');
@@ -17,9 +18,7 @@ let codec: Codec;
 let handle: (path: string, init: RequestInit, body: any) => Response | Promise<Response>;
 const sent: Array<{ path: string; method: string; body: any }> = [];
 
-const NOW = 1_700_000_000_000;
-const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const notFound = () => json({ error: 'not_found', message: 'Not found.' }, 404);
+const notFound = () => json(404, { error: 'not_found', message: 'Not found.' });
 
 const TEXT = '# Packing\n\n- [ ] passport\n- [x] tickets\n\nSee [[Packing List|the list]] and [other](/note/note000002).';
 
@@ -116,11 +115,8 @@ describe('notes, encrypted and opened again', () => {
     expect(opened).toMatchObject({ title: 'Renamed', content: 'new words', tags: ['a'], excerpt: 'new words' });
   });
 
-  it('predict their ciphertext’s length, and refuse a note too large to store before sending it', async () => {
-    for (const n of [0, 1, 2, 3, 40, 1000]) expect((await encryptText(key, 'x'.repeat(n), 'ctx')).length).toBe(e2ee.cipherLength(n));
+  it('refuse a note too large to store before sending it', async () => {
     // The largest text that fits under the server's 1,800,000-character cap, and one byte more.
-    expect(e2ee.cipherLength(1_349_969)).toBeLessThanOrEqual(1_800_000);
-    expect(e2ee.cipherLength(1_349_970)).toBeGreaterThan(1_800_000);
     await expect(codec.sealNew({ id: 'note000001', content: 'a'.repeat(1_349_969) })).resolves.toMatchObject({ enc: true });
     await expect(codec.sealNew({ id: 'note000001', content: 'a'.repeat(1_349_970) })).rejects.toMatchObject({ status: 413, code: 'too_large' });
     await expect(codec.sealPatch('note000001', { content: 'é'.repeat(700_000) })).rejects.toMatchObject({ code: 'too_large' });
@@ -232,77 +228,50 @@ describe('ciphertext bound to the key it was written with', () => {
 });
 
 describe('the API client while encryption is on', () => {
-  it('creates a note sending only ciphertext and the key generation, and opens the answer', async () => {
-    apiMod.setKeyGen(3);
-    handle = (_p, _i, body) => json({ ...row(body), kgen: undefined }, 201);
+  it('creates a note sending only ciphertext, and opens the answer', async () => {
+    handle = (_p, _i, body) => json(201, row(body));
     const meta = await apiMod.api.createNote({ title: 'Secret plan', content: 'step one', tags: ['plans'] });
-    expect(sent[0]).toMatchObject({ path: '/api/notes', method: 'POST', body: { enc: true, kgen: 3 } });
+    expect(sent[0]).toMatchObject({ path: '/api/notes', method: 'POST', body: { enc: true } });
     expect(JSON.stringify(sent[0].body)).not.toMatch(/Secret plan|step one|"plans"/);
     expect(meta).toMatchObject({ title: 'Secret plan', tags: ['plans'], excerpt: 'step one' });
   });
 
   it('refuses an answer for a different note, folder or file than the one written', async () => {
     const other = await sealNote('other00001', 'Other', 'other text');
-    handle = () => json(other);
+    handle = () => json(200, other);
     await expect(apiMod.api.createNote({ id: 'mine000001', title: 'Mine' })).rejects.toMatchObject({ code: 'wrong_item' });
     await expect(apiMod.api.updateNote('mine000001', { title: 'Mine' })).rejects.toMatchObject({ code: 'wrong_item' });
     await expect(apiMod.api.trashNote('mine000001')).rejects.toMatchObject({ code: 'wrong_item' });
     await expect(apiMod.api.restoreNote('mine000001')).rejects.toMatchObject({ code: 'wrong_item' });
-    handle = () => json({ id: 'fold000002', parent_id: null, name: '', sort: 0, created_at: NOW, updated_at: NOW, enc: true, sealed: 'e1:AAAA' });
+    handle = () => json(200, { id: 'fold000002', parent_id: null, name: '', sort: 0, created_at: NOW, updated_at: NOW, enc: true, sealed: 'e1:AAAA' });
     await expect(apiMod.api.createFolder({ id: 'fold000001', name: 'Mine' })).rejects.toMatchObject({ code: 'wrong_item' });
     await expect(apiMod.api.createFolder({ name: 'New' })).rejects.toMatchObject({ code: 'wrong_item' });
     await expect(apiMod.api.updateFolder('fold000001', { name: 'Mine' })).rejects.toMatchObject({ code: 'wrong_item' });
-    handle = (_p, init) => json({ id: 'file000002', note_id: null, name: '', mime: 'application/octet-stream', size: 1, storage: 'kv', created_at: NOW, enc: true, sealed: (init.headers as Record<string, string>)['x-kb-sealed'], url: '' }, 201);
+    handle = (_p, init) => json(201, { id: 'file000002', note_id: null, name: '', mime: 'application/octet-stream', size: 1, storage: 'kv', created_at: NOW, enc: true, sealed: (init.headers as Record<string, string>)['x-kb-sealed'], url: '' });
     await expect(apiMod.api.uploadFile(new Blob(['x']), 'a.txt', { id: 'file000001' })).rejects.toMatchObject({ code: 'wrong_item' });
   });
 
   it('refuses a version the server files under another note', async () => {
     const a = await sealNote('notea00001', 'Diary', 'dear diary');
-    handle = () => json({ id: 7, note_id: 'noteb00001', title: '', content: a.content, created_at: NOW, enc: true, sealed: { t: a.sealed!.t } });
+    handle = () => json(200, { id: 7, note_id: 'noteb00001', title: '', content: a.content, created_at: NOW, enc: true, sealed: { t: a.sealed!.t } });
     await expect(apiMod.api.version(7, 'notea00001')).rejects.toMatchObject({ status: 404 });
   });
 
   it('keeps only the notes asked for from a batch for the on-device copy', async () => {
-    handle = async () => json({ notes: [await sealNote('notea00001', 'A', ''), await sealNote('extra00001', 'B', ''), null, { id: 5 }] });
+    handle = async () => json(200, { notes: [await sealNote('notea00001', 'A', ''), await sealNote('extra00001', 'B', ''), null, { id: 5 }] });
     expect((await apiMod.api.rawNotes(['notea00001'])).map((n) => n.id)).toEqual(['notea00001']);
   });
 
   it('decrypts the saved note in a conflict only when it is the note being saved', async () => {
     const mine = await sealNote('mine000001', 'Mine', 'saved text');
     const other = await sealNote('other00001', 'Other', 'other text');
-    handle = () => json({ error: 'conflict', message: 'Changed elsewhere.', note: other }, 409);
+    handle = () => json(409, { error: 'conflict', message: 'Changed elsewhere.', note: other });
     const err1 = await apiMod.api.updateNote('mine000001', { content: 'local', baseVersion: 1 }).catch((e) => e);
     expect(err1).toMatchObject({ code: 'conflict' });
     expect(err1.data.note).toBeUndefined();
-    handle = () => json({ error: 'conflict', message: 'Changed elsewhere.', note: mine }, 409);
+    handle = () => json(409, { error: 'conflict', message: 'Changed elsewhere.', note: mine });
     const err2 = await apiMod.api.updateNote('mine000001', { content: 'local', baseVersion: 1 }).catch((e) => e);
     expect(err2.data.note).toMatchObject({ id: 'mine000001', title: 'Mine', content: 'saved text' });
-  });
-
-  it('refuses a note written with a newer key than this device holds, and says the key changed', async () => {
-    const told = vi.fn();
-    apiMod.onKeyChanged(told);
-    const note = await sealNote('notea00001', 'A', 'text');
-    handle = () => json({ ...note, kgen: 1 });
-    await expect(apiMod.api.getNote('notea00001')).rejects.toMatchObject({ status: 409, code: 'key_changed' });
-    expect(told).toHaveBeenCalledTimes(1);
-    handle = () => json({ ...note, kgen: 0 });
-    expect((await apiMod.api.getNote('notea00001')).content).toBe('text');
-  });
-
-  it('says the key changed when the note list reports a newer key generation, or a write is refused for an old one', async () => {
-    const told = vi.fn();
-    apiMod.onKeyChanged(told);
-    handle = () => json({ me: {}, notes: [], folders: [], encryption: { on: true, pending: { notes: 0, versions: 0, folders: 0 }, gen: 2 }, serverTime: NOW });
-    apiMod.setKeyGen(1);
-    await apiMod.api.bootstrap();
-    expect(told).toHaveBeenCalledTimes(1);
-    apiMod.setKeyGen(2);
-    await apiMod.api.bootstrap();
-    expect(told).toHaveBeenCalledTimes(1);
-    handle = () => json({ error: 'key_changed', message: 'Replaced.' }, 409);
-    await expect(apiMod.api.updateNote('notea00001', { content: 'x' })).rejects.toMatchObject({ code: 'key_changed' });
-    expect(told).toHaveBeenCalledTimes(2);
   });
 
   it('opens the note list, folders and history with the codec', async () => {
@@ -311,16 +280,14 @@ describe('the API client while encryption is on', () => {
     handle = (path) => {
       if (path === '/api/bootstrap') {
         const { content: _c, ...meta } = a;
-        return json({ me: {}, notes: [meta], folders: [{ id: 'fold000001', parent_id: null, name: '', sort: 0, created_at: NOW, updated_at: NOW, enc: true, sealed: f.sealed, kgen: 0 }], encryption: { on: true, pending: { notes: 0, versions: 0, folders: 0 }, gen: 0 }, serverTime: NOW });
+        return json(200, { me: {}, notes: [meta], folders: [{ id: 'fold000001', parent_id: null, name: '', sort: 0, created_at: NOW, updated_at: NOW, enc: true, sealed: f.sealed, kgen: 0 }], serverTime: NOW });
       }
-      if (path === '/api/notes/notea00001/versions') return json({ versions: [{ id: 3, title: '', size: a.content.length, created_at: NOW, enc: true, sealed: { t: a.sealed!.t } }] });
+      if (path === '/api/notes/notea00001/versions') return json(200, { versions: [{ id: 3, title: '', size: a.content.length, created_at: NOW, enc: true, sealed: { t: a.sealed!.t } }] });
       return notFound();
     };
     const boot = await apiMod.api.bootstrap();
     expect(boot.notes[0]).toMatchObject({ title: 'Diary', tags: ['me'], excerpt: 'dear diary' });
     expect(boot.folders[0].name).toBe('Journal');
     expect((await apiMod.api.versions('notea00001')).versions[0]).toMatchObject({ title: 'Diary', size: 10 });
-    // Fully encrypted: the device remembers it.
-    expect(apiMod.libraryEncrypted()).toBe(true);
   });
 });

@@ -13,7 +13,7 @@ import { allByRole, boot, byRole, chooseMenuItem, click, menuLabels, queryByRole
 let Toolbar: typeof import('../../src/components/Toolbar').Toolbar;
 
 beforeEach(async () => {
-  await boot({ encrypted: false });
+  await boot();
   ({ Toolbar } = await import('../../src/components/Toolbar'));
 });
 afterEach(teardown);
@@ -32,7 +32,6 @@ function editor(doc: string, from = 0, to = from) {
 
 function host() {
   return {
-    openMermaid: vi.fn(),
     openDrawing: vi.fn(),
     pickImages: vi.fn(),
     pickFiles: vi.fn(),
@@ -44,7 +43,8 @@ async function show(e: ReturnType<typeof editor> | null, opts: { compact?: boole
   const hooks = host();
   const undo = vi.fn();
   const redo = vi.fn();
-  const { container } = await render(<Toolbar getView={() => e?.view ?? null} host={hooks as never} onUndo={undo} onRedo={redo} compact={opts.compact} />);
+  const handle = { view: () => e?.view ?? null, undo, redo };
+  const { container } = await render(<Toolbar host={{ current: hooks as never }} editor={{ current: handle as never }} compact={opts.compact} />);
   return { hooks, undo, redo, bar: byRole('toolbar', 'Formatting', container) };
 }
 const names = (bar: HTMLElement) => allByRole('button', undefined, bar).map((b) => b.getAttribute('aria-label'));
@@ -121,22 +121,27 @@ describe('the toolbar', () => {
     expect(c.text()).toMatch(/^```\n[\s\S]*\n```/);
   });
 
-  it('hands images, drawings and diagrams to the note', async () => {
-    const { bar, hooks } = await show(editor(''));
+  it('hands images and drawings to the note, and writes a starter diagram into it', async () => {
+    const e = editor('');
+    const { bar, hooks } = await show(e);
     await click(byRole('button', 'Image', bar));
     await click(byRole('button', 'Drawing', bar));
     await click(byRole('button', 'Diagram', bar));
     expect(hooks.pickImages).toHaveBeenCalledTimes(1);
     expect(hooks.openDrawing).toHaveBeenCalledTimes(1);
-    expect(hooks.openMermaid).toHaveBeenCalledTimes(1);
+    expect(e.text()).toMatch(/^```mermaid\nflowchart TD\n[\s\S]*\n```/);
   });
 
-  it('keeps focus (and a phone’s keyboard) in the editor when a button is pressed', async () => {
+  it('keeps focus (and a phone’s keyboard) in the editor when a button is pressed, and a tap still clicks', async () => {
     const { bar } = await show(editor(''));
     for (const name of ['Bold', 'Checklist', 'Image', 'Table']) {
-      const ev = new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+      const ev = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
       byRole('button', name, bar).dispatchEvent(ev);
       expect(ev.defaultPrevented, name).toBe(true);
+      // WebKit drops the click of a tap whose pointerdown was cancelled.
+      const down = new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+      byRole('button', name, bar).dispatchEvent(down);
+      expect(down.defaultPrevented, name).toBe(false);
     }
   });
 
@@ -176,7 +181,8 @@ describe('its menus', () => {
       'Attach a file',
       'Take a photo',
     ]);
-    expect(textOf(document.querySelector('[role="menu"] .menu-hint'))).toMatch(/^(Ctrl|⌘) Shift X$/);
+    // Away from a Mac, the key nothing takes first (Ctrl Shift X often is: AMD Radeon Software, Edge).
+    expect(textOf(document.querySelector('[role="menu"] .menu-hint'))).toMatch(/^(⌘ Shift X|Alt Shift 5)$/);
     await chooseMenuItem('Strikethrough');
     expect(e.text()).toBe('~~old~~');
     await click(byRole('button', 'More formatting', bar));
@@ -206,13 +212,25 @@ describe('its menus', () => {
 describe('on a phone (compact)', () => {
   it('puts Undo, Redo and Take a photo in the bar and leaves the rest to More', async () => {
     const { bar, undo, redo, hooks } = await show(editor(''), { compact: true });
-    expect(names(bar)).toEqual(['Undo', 'Redo', 'Text style', 'Bold', 'Italic', 'Highlight', 'Checklist', 'Bulleted list', 'Image', 'Take a photo', 'Drawing', 'Diagram', 'Table', 'More formatting']);
+    expect(names(bar)).toEqual(['Undo', 'Redo', 'Text style', 'Bold', 'Italic', 'Highlight', 'Checklist', 'Bulleted list', 'Numbered list', 'Move out', 'Move in', 'Link', 'Image', 'Take a photo', 'Drawing', 'Diagram', 'Table', 'More formatting']);
     await click(byRole('button', 'Undo', bar));
     await click(byRole('button', 'Redo', bar));
     await click(byRole('button', 'Take a photo', bar));
     expect([undo.mock.calls.length, redo.mock.calls.length, hooks.takePhoto.mock.calls.length]).toEqual([1, 1, 1]);
     await click(byRole('button', 'More formatting', bar));
     expect(menuLabels()).not.toContain('Take a photo');
-    expect(queryByRole('button', 'Numbered list', bar)).toBeNull();
+    expect(menuLabels().slice(0, 2)).toEqual(['Quote', 'Code block']);
+    expect(queryByRole('button', 'Quote', bar)).toBeNull();
+    // Few enough not to need the box that narrows a long menu down.
+    expect(document.querySelector('.menu-filter')).toBeNull();
+  });
+
+  it('moves a list item in under the one above, and back out, where there’s no Tab key', async () => {
+    const e = editor('- one\n- two', 11);
+    const { bar } = await show(e, { compact: true });
+    await click(byRole('button', 'Move in', bar));
+    expect(e.text()).toBe('- one\n  - two');
+    await click(byRole('button', 'Move out', bar));
+    expect(e.text()).toBe('- one\n- two');
   });
 });

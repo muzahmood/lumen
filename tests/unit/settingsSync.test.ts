@@ -2,8 +2,7 @@
 /** Settings that follow you to every device: what's taken from another device's save, and what's sent. */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const saved: Array<{ json: string; base: number }> = [];
-let refuseOnce: { at: number; enc: boolean; data: string; kgen: number } | null = null;
+const saved: string[] = [];
 let serverAt = 100;
 
 vi.mock('../../src/lib/api', () => {
@@ -12,18 +11,12 @@ vi.mock('../../src/lib/api', () => {
   return {
     ApiError,
     NetworkError,
-    currentCodec: () => null,
-    currentKeyGen: () => 0,
-    libraryEncrypted: () => false,
+    // Unlocked: what's sent is encrypted (api.saveSettings, a stand-in here).
+    currentCodec: () => ({}),
     api: {
       openSettings: async (s: { data: string }) => s.data,
-      saveSettings: async (json: string, base: number) => {
-        saved.push({ json, base });
-        if (refuseOnce) {
-          const settings = refuseOnce;
-          refuseOnce = null;
-          return { ok: false, settings };
-        }
+      saveSettings: async (json: string) => {
+        saved.push(json);
         serverAt += 10;
         return { ok: true, at: serverAt };
       },
@@ -37,27 +30,24 @@ window.matchMedia ??= ((query: string) => ({ matches: false, media: query, addEv
 const { receiveSettings, usable } = await import('../../src/lib/settingsSync');
 const { useSettings } = await import('../../src/lib/settings');
 
-const stored = (values: object, at: number) => ({ at, enc: false, data: JSON.stringify(values), kgen: 0 });
+const stored = (values: object, at: number, enc = true) => ({ at, enc, data: JSON.stringify(values), kgen: 0 });
 const stamp = () => JSON.parse(localStorage.getItem('kb.settings.sync') || 'null');
 
 beforeEach(() => {
   localStorage.clear();
   saved.length = 0;
-  refuseOnce = null;
-  useSettings.getState().update({ theme: 'system', accent: 'iris', noteFont: 'sans', fontSize: 16, workspaceName: 'Lumen' });
+  useSettings.getState().update({ theme: 'system', noteFont: 'sans', fontSize: 16, sort: 'updated' });
   localStorage.removeItem('kb.settings.sync');
 });
 
 describe('another device’s settings', () => {
-  it('are taken only where they fit this version, and never for text size or layout', () => {
-    expect(usable({ theme: 'dark', accent: 'nope', fontSize: 30, noteFont: 7, exportPaper: null, workspaceName: 'Mine' })).toEqual({ theme: 'dark', workspaceName: 'Mine' });
-    expect(usable({ theme: 'dark', workspaceName: 'Mine' }, ['theme'])).toEqual({ workspaceName: 'Mine' });
+  it('are taken only where they fit this version, never for text size, and not for settings it no longer has', () => {
+    expect(usable({ theme: 'dark', accent: 'teal', fontSize: 30, defaultMode: 'read', noteFont: 7, exportPaper: null, workspaceName: 'Mine', sort: 'title' })).toEqual({ theme: 'dark', sort: 'title' });
   });
 
   it('leave out values this version doesn’t know, one by one, keeping the rest', () => {
     const unknown = {
       theme: 'purple',
-      defaultMode: 'zoom',
       sort: 'sideways',
       readingWidth: 'huge',
       noteFont: 'comic',
@@ -66,52 +56,54 @@ describe('another device’s settings', () => {
       exportFormat: 'docx',
       exportPaper: 'a3',
       livePreview: 'yes',
-      // In every object, but not an accent: the old `in` check let it through.
       accent: 'toString',
     };
     expect(usable(unknown)).toEqual({});
-    expect(usable({ ...unknown, defaultMode: 'read', sort: 'title', exportPaper: 'letter' })).toEqual({ defaultMode: 'read', sort: 'title', exportPaper: 'letter' });
-    expect(usable({ workspaceName: 'x'.repeat(500) })).toEqual({ workspaceName: 'x'.repeat(40) });
+    expect(usable({ ...unknown, sort: 'title', noteFont: 'mono' })).toEqual({ sort: 'title', noteFont: 'mono' });
   });
 
   it('that can’t be read as settings at all change nothing', () => {
     for (const v of [null, 5, 'theme', ['dark']]) expect(usable(v)).toEqual({});
   });
 
-  it('apply when newer, except what was changed here since, which is then sent on top', async () => {
-    useSettings.getState().update({ accent: 'teal' }); // changed here, not yet sent
-    expect(stamp().dirty).toEqual(['accent']);
-    await receiveSettings(stored({ theme: 'dark', accent: 'rose', noteFont: 'serif' }, 50), false);
+  it('apply whole when newer than what this device last had, over a change here not yet sent: the last save wins', async () => {
+    useSettings.getState().update({ sort: 'title' }); // changed here, not yet sent
+    expect(stamp().unsent).toBe(true);
+    await receiveSettings(stored({ theme: 'dark', sort: 'updated', noteFont: 'serif' }, 50));
     const s = useSettings.getState();
-    expect([s.theme, s.accent, s.noteFont]).toEqual(['dark', 'teal', 'serif']);
-    expect(saved).toHaveLength(1);
-    expect(saved[0].base).toBe(50);
-    expect(JSON.parse(saved[0].json)).toMatchObject({ theme: 'dark', accent: 'teal', noteFont: 'serif' });
-    expect(stamp()).toEqual({ at: 110, dirty: [] });
+    expect([s.theme, s.sort, s.noteFont]).toEqual(['dark', 'updated', 'serif']);
+    expect(saved).toEqual([]);
+    expect(stamp()).toEqual({ at: 50, unsent: false });
   });
 
-  it('that arrive while a save is on its way are merged in, and the save tried again', async () => {
+  it('not newer: this device’s change is sent, all its synced settings together', async () => {
+    // As an older version left it: in step at 10, nothing left to send.
     localStorage.setItem('kb.settings.sync', JSON.stringify({ at: 10, dirty: [] }));
     useSettings.getState().update({ noteFont: 'mono' });
-    refuseOnce = stored({ theme: 'light', noteFont: 'serif' }, 40);
-    await receiveSettings(stored({}, 10), false); // nothing new, but there's a change to send
-    expect(saved.map((x) => x.base)).toEqual([10, 40]);
-    expect(JSON.parse(saved[1].json)).toMatchObject({ theme: 'light', noteFont: 'mono' });
-    expect(useSettings.getState().theme).toBe('light');
+    await receiveSettings(stored({ theme: 'light' }, 10));
+    expect(saved).toHaveLength(1);
+    expect(JSON.parse(saved[0])).toMatchObject({ theme: 'system', noteFont: 'mono', sort: 'updated' });
+    expect(stamp()).toEqual({ at: 110, unsent: false });
+  });
+
+  it('an older version’s changes left to send are still sent', async () => {
+    localStorage.setItem('kb.settings.sync', JSON.stringify({ at: 70, dirty: ['theme'] }));
+    await receiveSettings(stored({ theme: 'dark' }, 70));
+    expect(saved).toHaveLength(1);
   });
 
   it('are left alone when nothing changed anywhere', async () => {
     localStorage.setItem('kb.settings.sync', JSON.stringify({ at: 70, dirty: [] }));
-    await receiveSettings(stored({ theme: 'dark' }, 70), false);
+    await receiveSettings(stored({ theme: 'dark' }, 70));
     expect(saved).toEqual([]);
     expect(useSettings.getState().theme).toBe('system');
   });
 
-  it('start from this device’s when none were saved, and are re-saved once encryption is on', async () => {
+  it('start from this device’s when none were saved, and are re-saved when found unencrypted', async () => {
     localStorage.setItem('kb.settings.sync', JSON.stringify({ at: 70, dirty: [] }));
-    await receiveSettings(null, false);
+    await receiveSettings(null);
     expect(saved).toHaveLength(1);
-    await receiveSettings(stored({ theme: 'system' }, stamp().at), true);
+    await receiveSettings(stored({ theme: 'system' }, stamp().at, false));
     expect(saved).toHaveLength(2);
   });
 });
@@ -124,10 +116,10 @@ describe('settings stored in this browser', () => {
     return fresh.useSettings.getState();
   }
 
-  it('keep what fits, bring numbers into range, and fall back to the default for the rest', async () => {
+  it('keep what fits, bring numbers into range, fall back to the default for the rest, and ignore settings no longer here', async () => {
     const s = await loadWith({
       theme: 'dark',
-      defaultMode: 'zoom',
+      defaultMode: 'split',
       sort: 7,
       accent: 'blue',
       fontSize: 40,
@@ -140,17 +132,14 @@ describe('settings stored in this browser', () => {
     });
     expect(s).toMatchObject({
       theme: 'dark',
-      defaultMode: 'edit',
       sort: 'updated',
-      accent: 'iris',
       fontSize: 21,
       sidebarWidth: 252,
       listWidth: 260,
       autoLockMinutes: 0,
       expandedFolders: ['a', 'b'],
-      exportPaper: null,
-      workspaceName: 'Field notes',
     });
+    for (const gone of ['defaultMode', 'accent', 'exportPaper', 'workspaceName']) expect(s).not.toHaveProperty(gone);
   });
 
   it('start from the defaults when what’s stored isn’t settings', async () => {

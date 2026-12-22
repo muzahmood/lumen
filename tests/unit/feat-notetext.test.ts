@@ -139,6 +139,8 @@ describe('summaries for the note list', () => {
   it('takes the first image or drawing that isn’t video or audio as the thumbnail', () => {
     expect(info('![a](/api/files/abc123/a.MP3)\n![b](/api/files/abc124/b.webm)\n![d](/api/drawings/dr123.svg)\n![c](/api/files/abc125/c.jpg)').th).toBe('/api/drawings/dr123.svg');
     expect(info('![c](/api/files/abc125)').th).toBe('/api/files/abc125');
+    // A voice note or a photo no browser shows is never the thumbnail.
+    expect(info('![Voice](/api/files/abc126/voice.opus)\n![p](/api/files/abc127/p.heic)\n![c](/api/files/abc125/c.jpg)').th).toBe('/api/files/abc125/c.jpg');
   });
 
   it('never takes a thumbnail from another website or a different part of this one', () => {
@@ -148,10 +150,6 @@ describe('summaries for the note list', () => {
   it('counts mermaid diagrams, indented or with more backticks, and drawings each time they appear', () => {
     expect(info('```mermaid\na\n```\n  ````mermaid\nb\n````\n```js\nmermaid\n```').d).toBe(2);
     expect(info('![d](/api/drawings/abc123.svg) ![d](/api/drawings/abc123.svg)').dr).toBe(2);
-  });
-
-  it('counts words but not code, images, or a ticked box’s x', () => {
-    expect(info("Don't stop — it’s 3 o'clock\n```\nnot counted here\n```\n![alt words](/api/files/abc/p.png)").w).toBe(5);
   });
 
   it('leaves out what a note doesn’t have', () => {

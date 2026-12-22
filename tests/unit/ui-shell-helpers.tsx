@@ -3,10 +3,10 @@
  * TasksView, JournalNav, Toolbar, ErrorBoundary) rendered in jsdom with React.
  *
  * - `boot()` gives every test fresh app modules (store, saver, library, settings), a stand-in server
- *   behind `fetch` and an empty IndexedDB, and by default an encrypted library unlocked with a real key
- *   (the owner keeps end-to-end encryption on), so search and Tasks run on the device as they do for him.
- * - `seedNote` / `seedFolder` put a note or folder in the note list and on the server (as ciphertext when
- *   encrypted), as loading the app would.
+ *   behind `fetch` and an empty IndexedDB, and the library unlocked with a real key, so search and Tasks
+ *   run on the device as they do for the owner.
+ * - `seedNote` / `seedFolder` put a note or folder in the note list and on the server (as ciphertext), as
+ *   loading the app would.
  * - Small DOM helpers find things the way a person (or a screen reader) would: by role and name.
  */
 import 'fake-indexeddb/auto';
@@ -15,6 +15,7 @@ import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { vi } from 'vitest';
 import { encryptText, newMasterKey } from '../../src/lib/crypto';
+import { busy, json, sealedRow, standInServer, trackCrypto, type Req, type StandIn } from './cov-helpers';
 
 export const NOW = new Date(2026, 10, 17, 10, 30).getTime();
 export const DAY = 86_400_000;
@@ -25,39 +26,6 @@ export const scrolled: Element[] = [];
 const env = { phone: false, dark: false };
 
 /** What jsdom lacks and the components use. `phone` makes the phone-width media queries match. */
-/**
- * Work still under way that a test should wait for: requests to the stand-in server and WebCrypto
- * operations (encrypting and decrypting run off the main thread, and take longer on a busy machine).
- */
-const busy = {
-  count: 0,
-  lastChange: 0,
-  start() {
-    this.count++;
-    this.lastChange = performance.now();
-  },
-  end() {
-    this.count--;
-    this.lastChange = performance.now();
-  },
-};
-
-function trackCrypto() {
-  const subtle = globalThis.crypto?.subtle as (SubtleCrypto & { __tracked?: boolean }) | undefined;
-  if (!subtle || subtle.__tracked) return;
-  for (const name of ['encrypt', 'decrypt', 'digest', 'importKey', 'exportKey', 'deriveKey', 'deriveBits', 'wrapKey', 'unwrapKey', 'generateKey', 'sign', 'verify'] as const) {
-    const original = (subtle[name] as (...a: unknown[]) => Promise<unknown>).bind(subtle);
-    Object.defineProperty(subtle, name, {
-      configurable: true,
-      value: (...args: unknown[]) => {
-        busy.start();
-        return original(...args).finally(() => busy.end());
-      },
-    });
-  }
-  Object.defineProperty(subtle, '__tracked', { value: true });
-}
-
 function installDom(phone: boolean) {
   env.phone = phone;
   trackCrypto();
@@ -84,207 +52,71 @@ function installDom(phone: boolean) {
 
 /* ------------------------------------------------------ stand-in server --- */
 
-export interface Row {
-  id: string;
-  folder_id: string | null;
-  title: string;
-  excerpt: string;
-  info: Record<string, unknown>;
-  tags: string[];
-  pinned: boolean;
-  version: number;
-  created_at: number;
-  updated_at: number;
-  deleted_at: number | null;
-  content: string;
-  enc?: boolean;
-  sealed?: Record<string, string>;
-  kgen?: number;
-}
-export interface FolderRow {
-  id: string;
-  parent_id: string | null;
-  name: string;
-  sort: number;
-  created_at: number;
-  updated_at: number;
-  enc?: boolean;
-  sealed?: string;
-}
-export interface Req {
-  method: string;
-  path: string;
-  query: URLSearchParams;
-  body: Record<string, any> | undefined;
-}
+const ME = { email: 'owner@example.com', verified: true, via: 'access', storage: 'kv', maxUploadBytes: 1e8 } as const;
+let stand: StandIn;
 
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-
+/** The shared stand-in server (cov-helpers.ts), as the tests see it. */
 export const server = {
-  rows: new Map<string, Row>(),
-  folders: [] as FolderRow[],
-  log: [] as Req[],
-  /** What the server's full-text index answers (only asked when the library isn't encrypted). */
-  searchHits: [] as Array<{ id: string; title: string; folder_id: string | null; updated_at: number; tags: string[]; snippet: string }>,
-  encrypted: false,
-  lastBackup: null as number | null,
+  get rows() {
+    return stand.rows;
+  },
+  get log() {
+    return stand.log;
+  },
   /** Answers a request before the stand-in does (return undefined to let it through). */
   intercept: null as ((req: Req) => Promise<Response | undefined> | Response | undefined) | null,
-  created: 0,
-  reset() {
-    this.rows.clear();
-    this.folders = [];
-    this.log = [];
-    this.searchHits = [];
-    this.encrypted = false;
-    this.lastBackup = null;
-    this.intercept = null;
-    this.created = 0;
-  },
-  requests(method: string, path?: string | RegExp) {
-    return this.log.filter((r) => r.method === method && (path === undefined || (typeof path === 'string' ? r.path === path : path.test(r.path))));
-  },
+  requests: (method: string, path: string | RegExp = /^/) => stand.requests(method, path),
 };
 
-const metaOf = ({ content: _c, ...meta }: Row) => meta;
-const missing = () => json(404, { error: 'not_found', message: 'Note not found.' });
-
-function serve(req: Req): Response {
-  const b = req.body ?? {};
-  const one = /^\/api\/notes\/([^/]+)$/.exec(req.path);
-  const act = /^\/api\/notes\/([^/]+)\/(trash|restore)$/.exec(req.path);
-  const folder = /^\/api\/folders\/([^/]+)$/.exec(req.path);
-  if (req.method === 'GET' && req.path === '/api/bootstrap') {
-    return json(200, {
-      me: { email: 'owner@example.com', verified: true, via: 'access', accessConfigured: true, storage: 'kv', maxUploadBytes: 1e8 },
-      notes: [...server.rows.values()].map(metaOf),
-      folders: server.folders,
-      encryption: server.encrypted
-        ? { on: true, pending: { notes: 0, versions: 0, folders: 0 }, attachments: { files: 0, drawings: 0 }, gen: 0, rekey: { notes: 0, versions: 0, folders: 0 } }
-        : { on: false, pending: null },
-      lastBackup: server.lastBackup,
-      settings: null,
-      serverTime: Date.now(),
-    });
-  }
-  if (req.method === 'GET' && req.path === '/api/keyring') return json(200, { keyring: null });
-  if (req.method === 'PUT' && req.path === '/api/settings') return json(200, { ok: true, at: Date.now() });
-  if (req.method === 'GET' && req.path === '/api/search') {
-    return json(200, { results: server.searchHits.slice(0, Number(req.query.get('limit') ?? 40)) });
-  }
-  if (req.method === 'POST' && req.path === '/api/notes/batch') {
-    const ids = (b.ids as string[]) ?? [];
-    return json(200, { notes: ids.filter((id) => server.rows.has(id)).map((id) => server.rows.get(id)) });
-  }
-  if (req.method === 'POST' && req.path === '/api/notes') {
-    const id = (b.id as string) ?? `srv${++server.created}`;
-    const row: Row = {
-      id,
-      folder_id: b.folder_id ?? null,
-      title: b.title ?? '',
-      excerpt: '',
-      info: {},
-      tags: b.tags ?? [],
-      pinned: !!b.pinned,
-      version: 1,
-      created_at: Date.now(),
-      updated_at: Date.now(),
-      deleted_at: null,
-      content: b.content ?? '',
-      ...(b.enc ? { enc: true, sealed: b.sealed, kgen: b.kgen } : {}),
-    };
-    server.rows.set(id, row);
-    return json(200, metaOf(row));
-  }
-  if (req.method === 'POST' && req.path === '/api/trash/empty') {
-    const gone = [...server.rows.values()].filter((r) => r.deleted_at);
-    gone.forEach((r) => server.rows.delete(r.id));
-    return json(200, { ok: true, deleted: gone.length });
-  }
-  if (act && req.method === 'POST') {
-    const row = server.rows.get(act[1]);
-    if (!row) return missing();
-    row.deleted_at = act[2] === 'trash' ? Date.now() : null;
-    return json(200, metaOf(row));
-  }
-  if (one && req.method === 'GET') {
-    const row = server.rows.get(one[1]);
-    return row ? json(200, row) : missing();
-  }
-  if (one && req.method === 'DELETE') {
-    const deleted = server.rows.delete(one[1]);
-    return json(200, { ok: true, deleted });
-  }
-  if (one && req.method === 'PATCH') {
-    const row = server.rows.get(one[1]);
-    if (!row) return missing();
-    if (b.folder_id && !server.folders.some((f) => f.id === b.folder_id)) {
-      return json(409, { error: 'folder_missing', message: 'That folder no longer exists. It may have been deleted on another device.' });
-    }
-    const textChanged = typeof b.content === 'string' || typeof b.title === 'string' || !!b.sealed?.t;
-    if (typeof b.content === 'string') row.content = b.content;
-    if (typeof b.title === 'string') row.title = b.title;
-    if (Array.isArray(b.tags)) row.tags = b.tags;
-    if ('folder_id' in b) row.folder_id = b.folder_id;
-    if ('pinned' in b) row.pinned = !!b.pinned;
-    if (b.sealed) row.sealed = { ...row.sealed, ...b.sealed };
-    if (textChanged) row.version++;
-    row.updated_at = Date.now();
-    return json(200, metaOf(row));
-  }
-  if (req.method === 'GET' && /^\/api\/notes\/[^/]+\/backlinks$/.test(req.path)) return json(200, { backlinks: [] });
-  if (req.method === 'POST' && req.path === '/api/folders') {
-    const f: FolderRow = {
-      id: (b.id as string) ?? `fld${++server.created}`,
-      parent_id: b.parent_id ?? null,
-      name: b.enc ? '' : (b.name ?? ''),
-      sort: 0,
-      created_at: Date.now(),
-      updated_at: Date.now(),
-      ...(b.enc ? { enc: true, sealed: b.sealed } : {}),
-    };
-    server.folders.push(f);
+/** A fresh server behind fetch, which also answers what the shell asks besides notes: folders, settings. */
+function serveShell() {
+  // A request an earlier test left unanswered on purpose isn't this one's to wait for.
+  busy.count = 0;
+  stand = standInServer();
+  server.intercept = null;
+  const { rows, folders } = stand;
+  stand.on('GET', '/api/bootstrap', async (req) => json(200, { ...(await stand.serve(req).json()), me: ME, lastBackup: null, settings: null, serverTime: Date.now() }));
+  stand.on('GET', '/api/keyring', () => json(200, { keyring: null }));
+  stand.on('PUT', '/api/settings', () => json(200, { ok: true, at: Date.now() }));
+  stand.on('PATCH', /^\/api\/notes\//, ({ body: b }) =>
+    b.folder_id && !folders.some((f) => f.id === b.folder_id) ? json(409, { error: 'folder_missing', message: 'That folder no longer exists. It may have been deleted on another device.' }) : undefined,
+  );
+  stand.on('POST', '/api/folders', ({ body: b }) => {
+    const f = { id: b.id, parent_id: b.parent_id ?? null, name: '', sort: 0, created_at: Date.now(), updated_at: Date.now(), enc: true, sealed: b.sealed };
+    folders.push(f);
     return json(200, f);
-  }
-  if (folder && req.method === 'PATCH') {
-    const f = server.folders.find((x) => x.id === folder[1]);
+  });
+  stand.on('PATCH', /^\/api\/folders\/[^/]+$/, ({ path, body: b }) => {
+    const f = folders.find((x) => x.id === path.split('/')[3]);
     if (!f) return json(404, { error: 'not_found', message: 'Folder not found.' });
     if ('parent_id' in b) f.parent_id = b.parent_id;
     if (b.enc) Object.assign(f, { enc: true, sealed: b.sealed });
-    else if (typeof b.name === 'string') f.name = b.name;
     f.updated_at = Date.now();
     return json(200, f);
-  }
-  if (folder && req.method === 'DELETE') {
-    const gone = new Set([folder[1]]);
+  });
+  stand.on('DELETE', /^\/api\/folders\/[^/]+$/, ({ path }) => {
+    const gone = new Set([path.split('/')[3]]);
     for (let grew = true; grew; ) {
       grew = false;
-      for (const f of server.folders) if (f.parent_id && gone.has(f.parent_id) && !gone.has(f.id)) (gone.add(f.id), (grew = true));
+      for (const f of folders) if (f.parent_id && gone.has(f.parent_id as string) && !gone.has(f.id as string)) (gone.add(f.id as string), (grew = true));
     }
-    server.folders = server.folders.filter((f) => !gone.has(f.id));
+    folders.splice(0, folders.length, ...folders.filter((f) => !gone.has(f.id as string)));
     let trashed = 0;
-    for (const r of server.rows.values()) if (r.folder_id && gone.has(r.folder_id)) (r.deleted_at = Date.now(), (r.folder_id = null), trashed++);
+    for (const r of rows.values()) if (r.folder_id && gone.has(r.folder_id)) (r.deleted_at = Date.now(), (r.folder_id = null), trashed++);
     return json(200, { ok: true, trashed });
-  }
-  return json(404, { error: 'no_route', message: `No such route: ${req.method} ${req.path}` });
-}
-
-async function fakeFetch(input: string | URL | Request, init: RequestInit = {}) {
-  const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, 'http://localhost');
-  const req: Req = {
-    method: init.method ?? 'GET',
-    path: url.pathname,
-    query: url.searchParams,
-    body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
-  };
-  server.log.push(req);
-  if (init.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  busy.start();
-  try {
-    return (server.intercept ? await server.intercept(req) : undefined) ?? serve(req);
-  } finally {
-    busy.end();
-  }
+  });
+  stand.on('*', /^/, (req) => {
+    if (req.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    return server.intercept?.(req);
+  });
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    busy.start();
+    try {
+      return await stand.fetch(input, init);
+    } finally {
+      busy.end();
+    }
+  });
 }
 
 /* ------------------------------------------------------- the device --- */
@@ -304,43 +136,35 @@ async function loadModules() {
 export type Booted = Awaited<ReturnType<typeof boot>>;
 
 /**
- * A fresh app on a fresh device: modules, storage, server. `encrypted` (the default) unlocks the
- * library with a real key, as on the owner's devices; `phone` makes phone-width media queries match.
+ * A fresh app on a fresh device: modules, storage, server, and the library unlocked with a real key;
+ * `phone` makes phone-width media queries match.
  */
-export async function boot(opts: { encrypted?: boolean; phone?: boolean; status?: 'loading' | 'ready' } = {}) {
-  const encrypted = opts.encrypted ?? true;
+export async function boot(opts: { phone?: boolean; status?: 'loading' | 'ready' } = {}) {
   installDom(!!opts.phone);
   vi.stubGlobal('indexedDB', new IDBFactory());
   vi.stubGlobal('BroadcastChannel', undefined);
-  vi.stubGlobal('fetch', fakeFetch);
+  serveShell();
   localStorage.clear();
   sessionStorage.clear();
   window.history.replaceState(null, '', '/');
   document.body.innerHTML = '';
   scrolled.length = 0;
-  server.reset();
-  server.encrypted = encrypted;
   vi.resetModules();
   mods = await loadModules();
   const { api, store } = mods;
-  if (encrypted) {
-    key ??= await newMasterKey();
-    const e2ee = await import('../../src/lib/e2ee');
-    api.setKeyGen(0);
-    api.setCodec(e2ee.createCodec(key));
-  }
-  store.useApp.setState({
-    status: opts.status ?? 'ready',
-    me: { email: 'owner@example.com', verified: true, via: 'access', accessConfigured: true, storage: 'kv', maxUploadBytes: 1e8 },
-    encryption: { on: encrypted, pending: 0, rekey: 0, attachments: 0 },
-    lastBackup: Date.now(),
-  });
-  return { ...mods, encrypted };
+  key ??= await newMasterKey();
+  const e2ee = await import('../../src/lib/e2ee');
+  api.setCodec(e2ee.createCodec(key));
+  store.useApp.setState({ status: opts.status ?? 'ready', me: ME, lastBackup: Date.now() });
+  return mods;
 }
 
 /** Unmounts everything and puts the globals back. Call in afterEach. */
 export async function teardown() {
   for (const r of roots.splice(0)) await act(async () => r.unmount());
+  vi.useRealTimers();
+  // What was open over the page takes its Back step off a moment later: it lands now, not in the next test's start.
+  await settle();
   if (mods) {
     mods.saver.discardAll();
     mods.api.setCodec(null);
@@ -350,8 +174,6 @@ export async function teardown() {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 }
-
-const at = (id: string, f: string) => `lumen/1/note/${id}/${f}`;
 
 export interface NoteInit {
   title?: string;
@@ -384,31 +206,13 @@ export function metaFor(id: string, init: NoteInit = {}) {
   };
 }
 
-/** A note on the server (ciphertext when encrypted) and in this device's note list. */
+/** A note on the server (ciphertext) and in this device's note list. */
 export async function seedNote(id: string, init: NoteInit = {}) {
   if (!mods) throw new Error('boot() first');
   const meta = metaFor(id, init);
   const content = init.content ?? '';
-  if (server.encrypted && key) {
-    server.rows.set(id, {
-      ...meta,
-      title: '',
-      tags: [],
-      excerpt: '',
-      info: {},
-      content: await encryptText(key, content, at(id, 'content')),
-      enc: true,
-      kgen: 0,
-      sealed: {
-        t: await encryptText(key, meta.title, at(id, 'title')),
-        g: await encryptText(key, JSON.stringify(meta.tags), at(id, 'tags')),
-        p: await encryptText(key, JSON.stringify({ v: 6, e: meta.excerpt, i: meta.info, l: { n: [], w: [] } }), at(id, 'preview')),
-      },
-    });
-  } else {
-    server.rows.set(id, { ...meta, content });
-  }
-  const listed = server.encrypted ? { ...meta, enc: true, pv: 6, links: { n: [], w: [] } } : meta;
+  server.rows.set(id, { ...(await sealedRow(key!, id, { ...meta, content })), excerpt: '', info: {} });
+  const listed = { ...meta, enc: true, pv: 6, links: { n: [], w: [] } };
   await act(async () => mods!.store.upsertMeta(listed as never));
   return listed;
 }
@@ -419,13 +223,11 @@ export async function listNotes(metas: ReturnType<typeof metaFor>[]) {
   await act(async () => mods!.store.useApp.setState((s) => ({ notes: { ...s.notes, ...Object.fromEntries(metas.map((m) => [m.id, m])) } })));
 }
 
-/** A folder in the sidebar and on the server (its name as ciphertext when encrypted). */
+/** A folder in the sidebar and on the server (its name as ciphertext). */
 export async function seedFolder(id: string, name: string, parent_id: string | null = null, sort = 0) {
   if (!mods) throw new Error('boot() first');
-  const f: FolderRow = { id, parent_id, name, sort, created_at: NOW, updated_at: NOW };
-  server.folders.push(
-    server.encrypted && key ? { ...f, name: '', enc: true, sealed: await encryptText(key, name, `lumen/1/folder/${id}/name`) } : { ...f },
-  );
+  const f = { id, parent_id, name, sort, created_at: NOW, updated_at: NOW };
+  stand.folders.push({ ...f, name: '', enc: true, sealed: await encryptText(key!, name, `lumen/1/folder/${id}/name`) });
   await act(async () => mods!.store.useApp.setState((s) => ({ folders: [...s.folders, f] })));
   return f;
 }
@@ -491,6 +293,20 @@ export async function frame() {
 /** Real time passing (for debounces), with everything it sets off. */
 export async function wait(ms: number) {
   await act(async () => new Promise((r) => setTimeout(r, ms)));
+  await settle();
+}
+
+/**
+ * The connection goes while `whileGone` runs, and the app finds out: every request fails, its own
+ * check of the server included, which it makes a few seconds after one doesn't get through (api.ts).
+ * Timers are fake from here on, so that wait takes no real time.
+ */
+export async function goOffline(whileGone: () => Promise<unknown>) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  server.intercept = () => Promise.reject(new TypeError('Failed to fetch'));
+  await whileGone();
+  await settle();
+  await act(async () => void (await vi.advanceTimersByTimeAsync(3000)));
   await settle();
 }
 

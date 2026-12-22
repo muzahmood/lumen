@@ -8,10 +8,7 @@ import { findMathBlocks, scanInlineMath } from '../../src/lib/mathSyntax';
 import { expectQuick } from './timing';
 
 const tex = (line: string) => scanInlineMath(line).map((m) => [m.tex, m.display]);
-const blocks = (text: string) => {
-  const lines = text.split('\n');
-  return findMathBlocks((n) => lines[n - 1], lines.length);
-};
+const blocks = (text: string) => findMathBlocks(text);
 
 describe('inline formulas', () => {
   it('finds each formula in a line with its offsets', () => {
@@ -68,6 +65,10 @@ describe('formula blocks', () => {
       { start: 2, end: 4, tex: '\\int_0^1 x\\,dx' },
       { start: 6, end: 6, tex: 'x^2' },
     ]);
+  });
+
+  it('still finds blocks after a line that starts with inline code (not a fence)', () => {
+    expect(blocks('```npm i``` installs it\n$$x^2$$')).toEqual([{ start: 2, end: 2, tex: 'x^2' }]);
   });
 
   it('keeps formula text written on the opening and closing lines', () => {

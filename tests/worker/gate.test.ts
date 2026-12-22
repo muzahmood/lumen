@@ -4,8 +4,10 @@
  */
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../../worker/index';
+import { forgetAccessConfig } from '../../worker/setup';
+import { divertedDb } from './cov-helpers';
 import { accessToken, AUD, call, fetchPath, get, LOCAL, OWNER, post, PUBLIC, read, TEAM } from './helpers';
 
 const withToken = (token: string) => ({ origin: PUBLIC, headers: { 'cf-access-jwt-assertion': token } });
@@ -44,34 +46,19 @@ describe('Cloudflare Access check', () => {
     }
   });
 
-  it('shows setup values from an unverified token without echoing anything unsafe', async () => {
+  it('echoes nothing unsafe from an unverified token on the setup page', async () => {
+    const setup = { ACCESS_AUD: '', SETUP_PASSWORD: 'correct horse battery staple' };
     const token = await accessToken({ iss: 'https://<script>alert(1)</script>.cloudflareaccess.com', aud: ['<img src=x>', 'b'.repeat(64)] });
-    const page = await withEnv({ ACCESS_AUD: '' }, `${PUBLIC}/`, { headers: { 'cf-access-jwt-assertion': token } });
+    const page = await withEnv(setup, `${PUBLIC}/`, { headers: { 'cf-access-jwt-assertion': token } });
     expect(page.body).not.toContain('<script>alert');
     expect(page.body).not.toContain('<img src=x>');
-    const good = await accessToken();
-    const ok = await withEnv({ ACCESS_AUD: '' }, `${PUBLIC}/`, { headers: { 'cf-access-jwt-assertion': good } });
-    expect(ok.body).toContain(TEAM);
-    expect(ok.body).toContain(AUD);
-    // The signed-in account is suggested for the allow list.
-    expect(ok.body).toContain('ACCESS_ALLOWED_EMAILS');
+    // The signed-in account is named as the one the claim lets in.
+    const ok = await withEnv(setup, `${PUBLIC}/`, { headers: { 'cf-access-jwt-assertion': await accessToken() } });
     expect(ok.body).toContain(OWNER);
     const sneaky = await accessToken({ email: '"><img src=x>@example.com' });
-    const page2 = await withEnv({ ACCESS_AUD: '' }, `${PUBLIC}/`, { headers: { 'cf-access-jwt-assertion': sneaky } });
+    const page2 = await withEnv(setup, `${PUBLIC}/`, { headers: { 'cf-access-jwt-assertion': sneaky } });
+    expect(page2.body).toContain('<form');
     expect(page2.body).not.toContain('<img src=x>');
-    expect(page2.body).not.toContain('ACCESS_ALLOWED_EMAILS');
-  });
-
-  it('names the Worker in the setup steps when it is on its workers.dev address', async () => {
-    const page = await withEnv({ ACCESS_AUD: '' }, 'https://my-notes.someone.workers.dev/');
-    expect(page.status).toBe(503);
-    expect(page.body).toContain('Workers &amp; Pages</a> → <b>my-notes</b>');
-    const elsewhere = await withEnv({ ACCESS_AUD: '' }, `${PUBLIC}/`);
-    expect(elsewhere.body).toContain('your Lumen Worker');
-    // A preview or nested address (or anything unexpected) isn't taken for a Worker name.
-    for (const host of ['a.b.someone.workers.dev', 'someone.workers.dev', 'my-notes.someone.workers.dev.evil.test']) {
-      expect((await withEnv({ ACCESS_AUD: '' }, `https://${host}/`)).body).toContain('your Lumen Worker');
-    }
   });
 
   it('accepts a valid token from the header or the CF_Authorization cookie', async () => {
@@ -127,6 +114,50 @@ describe('Cloudflare Access check', () => {
   });
 });
 
+describe('when its settings can’t be read', () => {
+  // As deployed from the public repository: the settings claimed on the setup page are in the database.
+  const fresh = { ACCESS_TEAM_DOMAIN: '', ACCESS_AUD: '' };
+  const readFails = (message: string) => divertedDb((sql) => sql.startsWith('SELECT value FROM kb_meta WHERE key = ?'), new Error(message));
+  const QUOTA = 'D1_ERROR: Your account has exceeded D1’s free tier daily row read limit. Upgrade or wait until tomorrow.';
+  beforeEach(() => {
+    forgetAccessConfig();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('says a used-up daily allowance as the API does: 429, and when it resets, for the API and the app’s pages', async () => {
+    const before = Date.now();
+    const midnight = Date.UTC(new Date(before).getUTCFullYear(), new Date(before).getUTCMonth(), new Date(before).getUTCDate() + 1);
+    const api = await withEnv({ ...fresh, DB: readFails(QUOTA) }, `${PUBLIC}/api/bootstrap`);
+    expect(api.status).toBe(429);
+    expect(api.body).toEqual({ error: 'quota_exceeded', message: expect.stringContaining('midnight UTC'), resetAt: midnight });
+    expect(Number(api.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(Number(api.headers.get('retry-after'))).toBeLessThanOrEqual(86_400);
+    const shell = await withEnv({ ...fresh, DB: readFails(QUOTA) }, `${PUBLIC}/`);
+    expect(shell.status).toBe(429);
+    expect(shell.headers.get('content-type')).toContain('text/html');
+    expect(shell.body).toContain('midnight UTC');
+    expect(Number(shell.headers.get('retry-after'))).toBeGreaterThan(0);
+    const form = await withEnv({ ...fresh, SETUP_PASSWORD: 'correct horse battery staple', DB: readFails(QUOTA) }, `${PUBLIC}/__setup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', origin: PUBLIC },
+      body: 'password=x',
+      redirect: 'manual',
+    });
+    expect(form.status).toBe(429);
+    expect(form.body).toContain('midnight UTC');
+  });
+
+  it('still calls any other failure a passing one, to try again in a moment', async () => {
+    const api = await withEnv({ ...fresh, DB: readFails('D1_ERROR: Network connection lost.') }, `${PUBLIC}/api/bootstrap`);
+    expect([api.status, api.body.error]).toEqual([503, 'unavailable']);
+    expect(api.headers.get('retry-after')).toBeNull();
+    const shell = await withEnv({ ...fresh, DB: readFails('D1_ERROR: Network connection lost.') }, `${PUBLIC}/`);
+    expect(shell.status).toBe(503);
+    expect(shell.body).toContain('can’t read its settings');
+  });
+});
+
 describe('cross-site write guard', () => {
   it('refuses writes without the client header, even when signed in', async () => {
     for (const method of ['POST', 'PATCH', 'PUT', 'DELETE']) {
@@ -135,6 +166,31 @@ describe('cross-site write guard', () => {
     }
     const signedIn = await call('POST', '/notes', { title: 'x' }, { ...withToken(await accessToken()), noClientHeader: true });
     expect(signedIn.status).toBe(403);
+  });
+
+  it('refuses what another site’s page asks for (Fetch Metadata), but lets links from elsewhere open pages', async () => {
+    const token = await accessToken();
+    const from = (mode: string, site = 'cross-site') => ({ 'cf-access-jwt-assertion': token, 'sec-fetch-site': site, 'sec-fetch-mode': mode });
+    // A read fetched by another site, even with the visitor's own sign-in.
+    const probe = await fetchPath('/api/bootstrap', { headers: from('no-cors') }, PUBLIC);
+    expect(probe.status).toBe(403);
+    expect(probe.headers.get('x-content-type-options')).toBe('nosniff');
+    await probe.body?.cancel();
+    const file = await fetchPath('/api/files/abc', { headers: from('cors') }, PUBLIC);
+    expect(file.status).toBe(403);
+    await file.body?.cancel();
+    // Opened from a link on another site: the page loads just as it does opened directly. (Not as 200: the
+    // page itself is there only once the app has been built, and these run before that on a clean checkout.)
+    const direct = await fetchPath('/', { headers: from('navigate', 'none') }, PUBLIC);
+    const opened = await fetchPath('/', { headers: from('navigate') }, PUBLIC);
+    expect(opened.status).toBe(direct.status);
+    expect([200, 404]).toContain(opened.status);
+    await direct.body?.cancel();
+    await opened.body?.cancel();
+    // The app's own requests, and ones that say nothing (older browsers), are as before.
+    const own = await fetchPath('/api/bootstrap', { headers: from('cors', 'same-origin') }, PUBLIC);
+    expect(own.status).toBe(200);
+    await own.body?.cancel();
   });
 
   it('never grants a CORS preflight', async () => {

@@ -4,26 +4,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import { makeInfo } from '../../shared/noteText';
-import { findMentions, linkMention } from '../../src/lib/mentions';
 import { parseTasks } from '../../src/lib/tasks';
 import { snippetToHtml, wordCount } from '../../src/lib/utils';
-
-describe('a journal entry’s date in other notes', () => {
-  const text = '- [ ] Review 📅 2026-11-17\n- [ ] Pay rent due:2026-11-17\nSee you on 2026-11-17.\n';
-
-  it('isn’t a mention when it’s a task’s due date', () => {
-    const found = findMentions(text, '2026-11-17');
-    expect(found).toHaveLength(1);
-    expect(text.slice(0, found[0].start)).toBe('- [ ] Review 📅 2026-11-17\n- [ ] Pay rent due:2026-11-17\nSee you on ');
-  });
-
-  it('keeps every task’s date when the mention is linked', () => {
-    const [mention] = findMentions(text, '2026-11-17');
-    const linked = linkMention(text, '2026-11-17', mention);
-    expect(linked).toContain('See you on [[2026-11-17]].');
-    expect(parseTasks(linked).map((t) => t.due)).toEqual(['2026-11-17', '2026-11-17']);
-  });
-});
 
 describe('an empty tick box', () => {
   // The default journal template starts its Focus section with one: an untouched entry added an

@@ -317,3 +317,19 @@ describe('cost on hostile task lines', () => {
     });
   }
 });
+
+describe('a task in full', () => {
+  it('carries its line, text, state, dates, repeat and depth', () => {
+    const md = '# Plan\n\n- [ ] Write **draft** 📅 2026-11-20\n  - [x] Outline\n1. [ ] Send [[Roadmap|the plan]]\n> - [ ] Quoted due:2026-12-01\n- not a task\n- [ ]\n';
+    expect(parseTasks(md)).toEqual([
+      { line: 2, raw: '- [ ] Write **draft** 📅 2026-11-20', text: 'Write draft', done: false, due: '2026-11-20', doneOn: null, repeat: null, depth: 0 },
+      { line: 3, raw: '  - [x] Outline', text: 'Outline', done: true, due: null, doneOn: null, repeat: null, depth: 1 },
+      { line: 4, raw: '1. [ ] Send [[Roadmap|the plan]]', text: 'Send the plan', done: false, due: null, doneOn: null, repeat: null, depth: 0 },
+      { line: 5, raw: '> - [ ] Quoted due:2026-12-01', text: 'Quoted', done: false, due: '2026-12-01', doneOn: null, repeat: null, depth: 0 },
+    ]);
+  });
+
+  it('names a heading link as the note and the heading', () => {
+    expect(plainTaskText('ship [[Plan#Later]]')).toBe('ship Plan › Later');
+  });
+});

@@ -1,14 +1,9 @@
 /**
- * Every note's text on this device, for what needs all of it at once: search and backlinks in an
- * encrypted library, the Tasks view, updating links when a note is renamed, and opening notes offline.
- *
- * - In memory: each note's text (decrypted, for an encrypted library), at the version the note list
- *   shows. Gone on reload or lock.
- * - On disk (encrypted libraries only): each note as the server sent it, ciphertext and all (see
- *   localStore.ts). So a new session decrypts what it already has and asks the server only for notes
- *   whose version moved on, a batch at a time, instead of downloading the whole library again.
+ * Every note's text on this device, for what needs all of it at once (search, Tasks, renames, offline).
+ * Decrypted text lives in memory only; on disk (encrypted libraries only) notes stay as ciphertext, so a
+ * new session fetches only notes whose version moved on.
  */
-import { api, ApiError, currentCodec, currentKeyGen, NetworkError, setNoteHooks, type Codec } from './api';
+import { api, currentCodec, NetworkError, setNoteHooks, type Codec } from './api';
 import * as local from './localStore';
 import type { RawNote } from './localStore';
 import { onNoteSaved } from './saver';
@@ -33,15 +28,11 @@ let docsFor: Codec | null | undefined;
 
 const BATCH = 90;
 
-/** Copies are kept on disk only while an encrypted library is unlocked: they're ciphertext then. */
+/** Only while an encrypted library is unlocked, so what's on disk is ciphertext. */
 const persisting = () => currentCodec() !== null;
 
-/**
- * A row worth keeping on disk, or using from it: encrypted, in the current key. Encrypting a library
- * for the first time, or replacing its key, re-encrypts notes without changing their version, so a row
- * fetched partway through (plaintext, or in the replaced key) would otherwise pass for current.
- */
-const currentCipher = (row: RawNote) => !!row.enc && (row.kgen ?? 0) >= currentKeyGen();
+/** A plaintext row (put on the server some other way) is never kept as the note. */
+const currentCipher = (row: RawNote) => !!row.enc;
 
 async function loadStored(): Promise<Map<string, RawNote>> {
   const codec = currentCodec();
@@ -49,19 +40,14 @@ async function loadStored(): Promise<Map<string, RawNote>> {
   const map = new Map<string, RawNote>();
   stored = map;
   storedFor = codec;
-  if (!codec) {
-    // A library that isn't encrypted keeps nothing on disk (and drops anything an earlier session left).
-    void local.clearAll();
-    return map;
+  // Locked: nothing on disk can be opened.
+  if (!codec) return map;
+  for (const row of await local.readAll()) {
+    if (!row || typeof row.id !== 'string') continue;
+    // A note kept meanwhile (fetched while this was reading) stays at its newer version.
+    const have = map.get(row.id);
+    if (!have || have.version < row.version) map.set(row.id, row);
   }
-  // Copies written under an earlier encryption key (before a key replacement) are dropped and fetched
-  // again, so nothing on the device stays encrypted with a key that was replaced.
-  const gen = currentKeyGen();
-  if ((await local.getMeta<number>('gen')) !== gen) {
-    await local.clearAll();
-    await local.setMeta('gen', gen);
-  }
-  for (const row of await local.readAll()) if (row && typeof row.id === 'string') map.set(row.id, row);
   return map;
 }
 
@@ -69,7 +55,7 @@ function keep(rows: RawNote[]) {
   rows = rows.filter(currentCipher);
   if (!persisting() || !rows.length) return;
   const map = stored;
-  // A copy older than the one kept (a slow answer, the service worker's offline copy) never replaces it.
+  // An older copy (a slow answer, the service worker's) never replaces a newer one.
   if (map && storedFor === currentCodec()) {
     for (const r of rows) {
       const old = map.get(r.id);
@@ -85,9 +71,7 @@ async function open(rows: RawNote[]) {
       const note = await api.openRaw(row);
       docs.set(note.id, { version: note.version, content: note.content });
       unreadable.delete(note.id);
-    } catch (err) {
-      // The key moved on: that's handled (the device locks); nothing more to do here.
-      if (err instanceof ApiError && err.code === 'key_changed') throw err;
+    } catch {
       unreadable.set(row.id, row.version);
     }
   }
@@ -95,15 +79,10 @@ async function open(rows: RawNote[]) {
 
 let running: Promise<void> | null = null;
 
-/**
- * Brings the texts in line with the note list: drops notes that are gone, decrypts copies already on
- * the device, and fetches the rest. Offline it stops quietly with whatever it has; callers fall back to
- * titles and previews for the notes it couldn't get.
- */
+/** Offline it stops quietly with what it has; callers fall back to titles and previews. */
 export function syncLibrary(): Promise<void> {
   running ??= (async () => {
-    // A pass works from the note list as it started; if the list changed meanwhile (a save, a refresh),
-    // another pass brings the texts up to it, so callers waiting on this get the current ones.
+    // Another pass if the list changed meanwhile, so waiting callers get current texts.
     for (let pass = 0; pass < 3; pass++) {
       const list = useApp.getState().notes;
       await doSync();
@@ -113,15 +92,18 @@ export function syncLibrary(): Promise<void> {
   return running;
 }
 
-// A note saved from this device: its text here is the one just saved, at its new version (or, for a
-// save that didn't change the text, the same text at the new version), not the one from before.
+export function syncNotes(ids: Iterable<string>): Promise<void> {
+  return doSync(new Set(ids));
+}
+
+// A save with no text changed only moves the version on.
 onNoteSaved((id, version, content, base) => {
   const doc = docs.get(id);
   if (content !== undefined) docs.set(id, { version, content });
   else if (doc && doc.version === base) docs.set(id, { ...doc, version });
 });
 
-async function doSync() {
+async function doSync(only?: ReadonlySet<string>) {
   const codec = currentCodec();
   if (docsFor !== codec) {
     docs.clear();
@@ -133,8 +115,7 @@ async function doSync() {
   const disk = await loadStored();
 
   for (const id of [...docs.keys()]) if (!metas[id]) docs.delete(id);
-  // Copies of notes no longer listed were deleted, unless the list is the offline copy (which may lack
-  // notes made since it was fetched): those copies are all there is of them while offline.
+  // Not from an offline list: it may lack newer notes, and these copies are all there is of them offline.
   const gone = useApp.getState().offlineList ? [] : [...disk.keys()].filter((id) => !metas[id]);
   if (gone.length) {
     gone.forEach((id) => disk.delete(id));
@@ -144,9 +125,11 @@ async function doSync() {
   const fromDisk: RawNote[] = [];
   const missing: string[] = [];
   for (const m of Object.values(metas)) {
+    if (only && !only.has(m.id)) continue;
+    // Not on the server yet; saver.ts has its text.
+    if (m.version === 0) continue;
     if (docs.get(m.id)?.version === m.version) continue;
     if (unreadable.get(m.id) === m.version) continue;
-    // A note open in this session is already decrypted.
     const cached = noteCache.get(m.id);
     if (cached && cached.version === m.version) {
       docs.set(m.id, { version: m.version, content: cached.content });
@@ -157,32 +140,28 @@ async function doSync() {
     else missing.push(m.id);
   }
   await open(fromDisk);
-  for (let i = 0; i < missing.length; i += BATCH) {
+  while (missing.length) {
+    const asked = missing.splice(0, BATCH);
     let rows: RawNote[];
     try {
-      rows = await api.rawNotes(missing.slice(i, i + BATCH));
+      rows = await api.rawNotes(asked);
     } catch (err) {
       if (err instanceof NetworkError) return;
       throw err;
     }
+    // The server stops at about 8 MB of text: the rest go with the next request (none back: none left).
+    if (rows.length) missing.unshift(...asked.filter((id) => !rows.some((r) => r.id === id)));
     // Only rows that decrypt are kept on disk.
     await open(rows);
     keep(rows.filter((r) => docs.get(r.id)?.version === r.version));
   }
 }
 
-/** Every note's text that's known, by id (call syncLibrary first for it to be complete). */
+/** Complete only after syncLibrary. */
 export function libraryDocs(): ReadonlyMap<string, Doc> {
   return docs;
 }
 
-/** Titles of notes that couldn't be decrypted in the last pass. */
-export function unreadableNotes(): string[] {
-  const metas = useApp.getState().notes;
-  return [...unreadable.keys()].map((id) => metas[id]?.title || id);
-}
-
-/** Drops what's known, so the next sync reads every note from the server (a check that must be current). */
 export function forgetLibrary() {
   docs.clear();
   unreadable.clear();
@@ -193,7 +172,7 @@ export function forgetLibrary() {
 setNoteHooks({
   // A note fetched for any reason refreshes its copy on disk.
   fetched: (raw) => {
-    if (persisting()) void loadStored().then(() => keep([raw]));
+    if (persisting()) keep([raw]);
   },
   // Offline, with no copy in the service worker: the copy on disk, if it's the note list's version.
   // An older one is still better than nothing to read, but its folder, tags and pin come from the list.
@@ -205,11 +184,151 @@ setNoteHooks({
     const meta = useApp.getState().notes[id];
     return meta ? { ...note, ...meta, version: note.version, title: meta.version === note.version ? meta.title : note.title, content: note.content } : note;
   },
+  listOpening: openRemembered,
 });
+
+/* ---------------------------------------------- opening without waiting --- */
+
+/**
+ * The device's copy of a note at the list's version, so NoteView opens it without a round trip. Null
+ * when there's no such copy.
+ */
+export async function deviceCopy(id: string): Promise<Note | null> {
+  const w = warming.get(id);
+  if (w && Date.now() - w.at < WARM_MS) {
+    warming.delete(id);
+    const copy = await w.copy.catch(() => null);
+    const meta = useApp.getState().notes[id];
+    if (copy && meta && copy.version === meta.version) return { ...copy, ...meta, content: copy.content };
+  }
+  return readCopy(id);
+}
+
+/** Starts reading a note's copy before it's opened; with no copy, `fetch` gets it instead. */
+export function warmNote(id: string, fetch?: (id: string) => void) {
+  const meta = useApp.getState().notes[id];
+  if (meta && (meta.version === 0 || noteCache.get(id)?.version === meta.version)) return;
+  const w = warming.get(id);
+  if (w && Date.now() - w.at < WARM_MS) return;
+  const copy = readCopy(id);
+  warming.set(id, { at: Date.now(), copy });
+  if (warming.size > 16) warming.delete(warming.keys().next().value!);
+  if (fetch) void copy.then((found) => !found && fetch(id), () => undefined);
+}
+
+const WARM_MS = 20_000;
+const warming = new Map<string, { at: number; copy: Promise<Note | null> }>();
+
+async function readCopy(id: string): Promise<Note | null> {
+  // The list says which version is current.
+  await listLoaded();
+  const listed = () => useApp.getState().notes[id];
+  const meta = listed();
+  // Not sent yet (saver.ts answers for those), or not listed.
+  if (!meta || meta.version === 0) return null;
+  // Pin, folder and tags can change without a new text version, so they come from the list.
+  const withMeta = (note: Note): Note | null => {
+    const now = listed();
+    return now && now.version === note.version ? { ...note, ...now, content: note.content } : null;
+  };
+  const doc = docsFor === currentCodec() ? docs.get(id) : undefined;
+  if (doc && doc.version === meta.version) return withMeta({ ...meta, content: doc.content });
+  if (persisting()) {
+    const row = (stored && storedFor === currentCodec() ? stored.get(id) : undefined) ?? (await local.readOne(id));
+    if (row && row.id === id && row.version === meta.version && currentCipher(row)) {
+      const note = await api.openRaw(row).catch(() => null);
+      if (note) return withMeta(note);
+    }
+  }
+  const kept = await api.keptNote(id);
+  if (!kept || kept.version !== meta.version) return null;
+  const note = await api.openRaw(kept).catch(() => null);
+  return note ? withMeta(note) : null;
+}
+
+function listLoaded(ms = 3000): Promise<void> {
+  if (useApp.getState().status !== 'loading') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    const unsubscribe = useApp.subscribe((s) => {
+      if (s.status !== 'loading') done();
+    });
+  });
+}
+
+/* ----------------------------------------- the list's remembered fields --- */
+
+/*
+ * The list's decrypted titles, tags and previews, sealed with the key on disk so the next launch skips
+ * thousands of decryptions (a second or more on a phone). Unreadable once locked.
+ */
+const MEMO = 'list-memo';
+let memoRead: { codec: Codec; done: Promise<void> } | null = null;
+
+function openRemembered(): Promise<void> {
+  const codec = currentCodec();
+  if (!codec) return Promise.resolve();
+  if (memoRead?.codec === codec) return memoRead.done;
+  const done = (async () => {
+    const kept = await local.getMeta<{ sealed?: unknown }>(MEMO);
+    const sealed = kept?.sealed;
+    // isView: an array from another realm still counts.
+    if (!ArrayBuffer.isView(sealed)) return;
+    await codec.openMemo(new Uint8Array(sealed.buffer, sealed.byteOffset, sealed.byteLength));
+  })().catch(() => undefined);
+  memoRead = { codec, done };
+  return done;
+}
+
+/** Each write is the whole list (~1 KB a note) and saves come with every typing pause, so throttle it. */
+const MEMO_GAP_MS = 120_000;
+let memoTimer: ReturnType<typeof setTimeout> | null = null;
+let memoWrittenAt = 0;
+let memoFor: { notes: object; folders: object; codec: Codec } | null = null;
+
+async function keepRemembered(): Promise<void> {
+  const codec = currentCodec();
+  const s = useApp.getState();
+  if (!codec || !persisting() || s.status !== 'ready') return;
+  if (memoFor && memoFor.notes === s.notes && memoFor.folders === s.folders && memoFor.codec === codec) return;
+  memoFor = { notes: s.notes, folders: s.folders, codec };
+  memoWrittenAt = Date.now();
+  const sealed = await codec.sealMemo(Object.keys(s.notes), s.folders.map((f) => f.id));
+  // Locked meanwhile: nothing written with a key that's gone.
+  if (codec !== currentCodec()) return;
+  await local.setMeta(MEMO, { sealed });
+}
+
+function scheduleRemembered() {
+  if (!persisting() || memoTimer) return;
+  memoTimer = setTimeout(
+    () => {
+      memoTimer = null;
+      const run = () => void keepRemembered().catch(() => undefined);
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 10_000 });
+      else run();
+    },
+    Math.max(5000, memoWrittenAt + MEMO_GAP_MS - Date.now()),
+  );
+}
+
+if (typeof document !== 'undefined') {
+  // A hidden phone page may be killed at any moment, so a due write happens now.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden' || !memoTimer || Date.now() - memoWrittenAt < MEMO_GAP_MS) return;
+    clearTimeout(memoTimer);
+    memoTimer = null;
+    void keepRemembered().catch(() => undefined);
+  });
+}
 
 /* -------------------------------------------- keeping it up to date --- */
 
-/** Told after each background pass brings the copy up to date (to remake out-of-date previews from it). */
 const syncedListeners = new Set<() => void>();
 export function onLibrarySynced(fn: () => void) {
   syncedListeners.add(fn);
@@ -218,10 +337,7 @@ export function onLibrarySynced(fn: () => void) {
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 
-/**
- * In an encrypted library, the copy follows the note list in the background (a few seconds after it
- * changes, when the browser is idle), so search is instant and every note opens offline.
- */
+/** Encrypted libraries only: keeps every note on the device so search is instant and notes open offline. */
 function scheduleSync() {
   if (!persisting() || timer) return;
   timer = setTimeout(() => {
@@ -231,11 +347,14 @@ function scheduleSync() {
         () => syncedListeners.forEach((fn) => fn()),
         () => undefined,
       );
-    if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 10_000 });
+    // By type: a note's HTML can put an element with that id on window, which "in" would take for the function.
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 10_000 });
     else run();
   }, 4000);
 }
 
 useApp.subscribe((s, prev) => {
-  if (s.status === 'ready' && (s.notes !== prev.notes || prev.status !== 'ready')) scheduleSync();
+  if (s.status !== 'ready') return;
+  if (s.notes !== prev.notes || prev.status !== 'ready') scheduleSync();
+  if (s.notes !== prev.notes || s.folders !== prev.folders || prev.status !== 'ready') scheduleRemembered();
 });

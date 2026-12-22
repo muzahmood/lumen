@@ -9,6 +9,7 @@ import './styles/app.css';
 import './styles/prose.css';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import './lib/imagePolicy';
 import { announceUpdate, diagnoseLoadFailure } from './lib/recovery';
 import { clearCacheLeftBySignOut } from './lib/signout';
 import { keepStorage } from './lib/utils';
@@ -54,6 +55,20 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {
       /* offline support is optional */
+    });
+    // Once there's nothing more pressing to do, the app's own files are kept for offline use (keepApp in
+    // sw.js); not for someone saving data, who gets each as it's used.
+    const saving = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData;
+    if (saving) return;
+    void navigator.serviceWorker.ready.then((reg) => {
+      const keep = () => reg.active?.postMessage({ type: 'keep-app' });
+      const keepSoon = () => {
+        if ('requestIdleCallback' in window) requestIdleCallback(keep, { timeout: 5000 });
+        else setTimeout(keep, 2000);
+      };
+      keepSoon();
+      // A new version's worker took over: it keeps that version, for the next time Lumen opens.
+      navigator.serviceWorker.addEventListener('controllerchange', keepSoon);
     });
   });
 }

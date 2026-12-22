@@ -1,20 +1,18 @@
 /**
  * Small helpers used across the app (src/lib/utils.ts): ids, escaping, heading slugs, the dates and
- * greetings shown in lists and on Home, sizes, word counts, safe file names, search snippets. And the
- * first-run note (src/lib/welcome.ts), which has to show the features it describes.
+ * greetings shown in lists and on Home, sizes, word counts, safe file names, search snippets.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { makeExcerpt, makeInfo, makeLinks } from '../../shared/noteText';
-import { parseTasks } from '../../src/lib/tasks';
+import { afterEach, describe, expect, it } from 'vitest';
+import { makeExcerpt } from '../../shared/noteText';
 import {
-  dateGroup,
-  debounce,
+  dateGrouper,
   escapeHtml,
   formatBytes,
   greeting,
   initialOf,
   newId,
   noteTitle,
+  previewOf,
   readingMinutes,
   relativeTime,
   safeName,
@@ -25,7 +23,6 @@ import {
   uploadSafeName,
   wordCount,
 } from '../../src/lib/utils';
-import { WELCOME_NOTE, WELCOME_TITLE } from '../../src/lib/welcome';
 
 const local = (y: number, m: number, d: number, hh = 0, mm = 0) => new Date(y, m - 1, d, hh, mm).getTime();
 
@@ -82,12 +79,14 @@ describe('times shown in lists and on Home', () => {
     expect(shortTime(local(2025, 11, 17), now)).toMatch(/2025/);
   });
 
-  it('groups notes by day ranges', () => {
-    expect(dateGroup(local(2026, 11, 17, 0, 0), now)).toBe('Today');
-    expect(dateGroup(local(2026, 11, 16, 0, 0), now)).toBe('Yesterday');
-    expect(dateGroup(local(2026, 11, 10, 0, 0), now)).toBe('Previous 7 days');
-    expect(dateGroup(local(2026, 10, 18, 0, 0), now)).toBe('Previous 30 days');
-    expect(dateGroup(local(2026, 1, 5), now)).toBe(new Date(local(2026, 1, 5)).toLocaleDateString(undefined, { month: 'long' }));
+  it('groups notes by day ranges, then by month (with the year when it isn’t this one)', () => {
+    const group = dateGrouper(now);
+    expect(group(local(2026, 11, 17, 0, 0))).toBe('Today');
+    expect(group(local(2026, 11, 16, 0, 0))).toBe('Yesterday');
+    expect(group(local(2026, 11, 10, 0, 0))).toBe('Previous 7 days');
+    expect(group(local(2026, 10, 18, 0, 0))).toBe('Previous 30 days');
+    expect(group(local(2026, 1, 5))).toBe(new Date(local(2026, 1, 5)).toLocaleDateString(undefined, { month: 'long' }));
+    expect(group(local(2025, 1, 5))).toBe(new Date(local(2025, 1, 5)).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }));
   });
 
   it('greets by the hour, changing exactly on the hour', () => {
@@ -114,10 +113,10 @@ describe('times shown in lists and on Home', () => {
       process.env.TZ = 'America/New_York';
       const afterSpring = local(2026, 3, 9, 10);
       expect(shortTime(local(2026, 3, 7, 23, 30), afterSpring)).not.toBe('Yesterday');
-      expect(dateGroup(local(2026, 3, 7, 23, 30), afterSpring)).not.toBe('Yesterday');
+      expect(dateGrouper(afterSpring)(local(2026, 3, 7, 23, 30))).not.toBe('Yesterday');
       const afterFall = local(2026, 11, 2, 10);
       expect(shortTime(local(2026, 11, 1, 0, 30), afterFall)).toBe('Yesterday');
-      expect(dateGroup(local(2026, 11, 1, 0, 30), afterFall)).toBe('Yesterday');
+      expect(dateGrouper(afterFall)(local(2026, 11, 1, 0, 30))).toBe('Yesterday');
     });
 
     it('writes today’s date in the local zone near midnight', () => {
@@ -192,46 +191,31 @@ describe('small bits of text', () => {
     expect([initialOf('  morgan'), initialOf(''), initialOf(null)]).toEqual(['M', 'K', 'K']);
   });
 
-  it('debounces calls, keeping the last arguments, and can be cancelled', () => {
-    vi.useFakeTimers();
-    try {
-      const fn = vi.fn();
-      const d = debounce(fn, 100);
-      d(1);
-      d(2);
-      vi.advanceTimersByTime(99);
-      expect(fn).not.toHaveBeenCalled();
-      vi.advanceTimersByTime(1);
-      expect(fn).toHaveBeenCalledExactlyOnceWith(2);
-      d(3);
-      d.cancel();
-      vi.advanceTimersByTime(500);
-      expect(fn).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
 });
 
-describe('the welcome note', () => {
-  it('is titled, and starts with a readable preview', () => {
-    expect(WELCOME_TITLE).toBe('Welcome to Lumen');
-    expect(makeExcerpt(WELCOME_NOTE)).toMatch(/^Lumen is where your notes, diagrams and drawings live/);
+describe('a note’s preview under its title', () => {
+  it('leaves out the title it starts with (a note opening with a heading that is its title)', () => {
+    const md = '# Grocery list\n\nEggs, milk and bread.';
+    expect(previewOf('Grocery list', makeExcerpt(md))).toBe('Eggs, milk and bread.');
+    expect(previewOf('grocery LIST', 'Grocery list: eggs')).toBe('eggs');
+    expect(previewOf('Été', 'Ete — plans for July')).toBe('plans for July');
   });
 
-  it('has the tasks, diagram and formula it describes', () => {
-    expect(parseTasks(WELCOME_NOTE).map((t) => [t.text, t.done])).toEqual([
-      ['Open this note', true],
-      ['Tick a box right here in reading view', false],
-      ['Create a folder from the sidebar and drag a note into it', false],
-    ]);
-    expect(JSON.parse(makeInfo(WELCOME_NOTE))).toMatchObject({ t: [1, 3], d: 1 });
-    expect(WELCOME_NOTE).toContain('$e^{i\\pi} + 1 = 0$');
-    expect(WELCOME_NOTE).toContain('const greet = (name: string) => `Hello, ${name}`;');
+  it('keeps a preview that only starts with the same letters, or has nothing after the title', () => {
+    expect(previewOf('Plan', 'Planning the week ahead')).toBe('Planning the week ahead');
+    expect(previewOf('Notes', 'Notes')).toBe('');
+    expect(previewOf('', 'Anything at all')).toBe('Anything at all');
+    expect(previewOf('A long title here', 'Short')).toBe('Short');
+    expect(previewOf('Title', undefined)).toBe('');
   });
 
-  it('closes every code block it opens, and links to no other note', () => {
-    expect(WELCOME_NOTE.split('\n').filter((l) => /^```/.test(l)).length % 2).toBe(0);
-    expect(makeLinks(WELCOME_NOTE)).toEqual({ n: [], w: [] });
+  it('says a task’s dates in words, and leaves any other date, and one that isn’t a day, as written', () => {
+    const year = new Date().getFullYear();
+    const day = (y: number, extra = {}) => new Date(y, 10, 20).toLocaleDateString(undefined, { month: 'short', day: 'numeric', ...extra });
+    expect(previewOf('Chores', `Call the plumber due:${year}-11-20 Rent ✅ ${year}-11-20 done`)).toBe(`Call the plumber due ${day(year)} Rent ✅ ${day(year)} done`);
+    expect(previewOf('Chores', 'Passport 📅 2031-11-20')).toBe(`Passport 📅 ${day(2031, { year: 'numeric' })}`);
+    for (const same of ['Met on 2026-11-20', 'Pay due:2026-02-30', 'overdue:2026-11-20', 'due:2026-13-01']) expect(previewOf('', same)).toBe(same);
+    // The title comes off first, as it's written in the note.
+    expect(previewOf(`Rent due:${year}-11-20`, `Rent due:${year}-11-20 and the deposit`)).toBe('and the deposit');
   });
 });
