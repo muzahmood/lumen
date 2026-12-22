@@ -102,7 +102,8 @@ function configure(mermaid: Mermaid, theme: 'light' | 'dark') {
     // Labels as SVG text in Mermaid's own fonts, as a picture can draw them (it can't use the page's).
     htmlLabels: false,
     // Its label lines are class "row", which the note list's rule (app.css) would skip drawing while they're measured.
-    themeCSS: '.row{content-visibility:visible}',
+    // The ground behind a label on an arrow is half see-through otherwise, and the arrow runs through its words.
+    themeCSS: '.row{content-visibility:visible}.edgeLabel rect,.edgeLabel .label rect{opacity:1}',
     flowchart: { curve: 'basis' },
     // A Gantt chart is otherwise laid out as wide as the whole window (where mermaid draws it) and then
     // shrunk into the note's column, its text with it (to about 4px in reading view). Laid out about as

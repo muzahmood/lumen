@@ -268,6 +268,34 @@ describe('showing attachments on the device (assets.ts)', () => {
     expect(opened[0].closed).toBe(true);
   });
 
+  it('asks before saving a readable PDF where the browser can’t show one (Android’s Chrome)', async () => {
+    vi.stubGlobal('navigator', Object.create(navigator, { pdfViewerEnabled: { value: false } }));
+    const { useApp } = await import('../../src/lib/store');
+    const answer = (yes: boolean) => {
+      const { dialog } = useApp.getState();
+      useApp.setState({ dialog: null });
+      dialog!.resolve(yes);
+    };
+    await upload('pdfa000003', '%PDF-1.7', 'payslip.pdf', 'application/pdf');
+    assets.openAsset('/api/files/pdfa000003/payslip.pdf');
+    expect(useApp.getState().dialog?.message).toMatch(/isn’t encrypted/);
+    answer(false);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(downloads).toEqual([]);
+    expect(calls.size).toBe(0);
+
+    assets.openAsset('/api/files/pdfa000003/payslip.pdf');
+    answer(true);
+    await vi.waitFor(() => expect(downloads).toHaveLength(1));
+    expect(downloads[0].name).toBe('payslip.pdf');
+    // No blank tab left behind, and nothing asked about files the browser does show.
+    expect(opened).toHaveLength(0);
+    await upload('pnga000003', 'PNG pixels', 'photo.png', 'image/png');
+    assets.openAsset('/api/files/pnga000003/photo.png');
+    expect(useApp.getState().dialog).toBeNull();
+    expect(opened).toHaveLength(1);
+  });
+
   it('downloads, never opens as a page, a decrypted file that could run script, whatever its name says', async () => {
     await upload('htmla00001', '<script>steal()</script>', 'innocent.png', 'text/html');
     await upload('svga000001', '<svg onload="steal()"/>', 'logo.svg', 'image/svg+xml');

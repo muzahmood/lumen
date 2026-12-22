@@ -13,7 +13,7 @@
  */
 import { api, ApiError, currentCodec, NetworkError } from './api';
 import { OPENS_IN_TAB } from '../../shared/media';
-import { toast, useApp } from './store';
+import { confirmDialog, toast, useApp } from './store';
 import { openFileTab } from './utils';
 
 const FILE = /^\/api\/files\/([A-Za-z0-9_-]{6,64})(?=[/?#]|$)/;
@@ -283,7 +283,7 @@ function download(url: string, name: string) {
  * Opens a link to an upload (from a click): decrypted, in a new tab if it's a kind that can't run
  * anything, otherwise saved as a download.
  */
-export function openAsset(href: string) {
+export async function openAsset(href: string) {
   const ref = assetRef(href);
   if (!ref || ref.kind !== 'file') return;
   let path = href;
@@ -292,8 +292,20 @@ export function openAsset(href: string) {
   } catch {
     /* keep it */
   }
+  // A browser that can't show a PDF (Android's Chrome) saves it instead, readable and out of Lumen's reach.
+  const savesPdf = /\.pdf$/i.test(path) && navigator.pdfViewerEnabled === false;
+  if (
+    savesPdf &&
+    !(await confirmDialog({
+      title: 'Save this PDF to your device?',
+      message:
+        'This browser can’t show PDFs, so opening one saves a copy in your downloads. That copy isn’t encrypted, and it stays there after Lumen locks, until you delete it.',
+      confirmLabel: 'Save PDF',
+    }))
+  )
+    return;
   // The tab opens now, while the click still counts as one; it's pointed at the file once decrypted.
-  const tab = OPENS_IN_TAB.test(path) ? openFileTab() : null;
+  const tab = !savesPdf && OPENS_IN_TAB.test(path) ? openFileTab() : null;
   load(ref).then(
     (entry) => {
       if (SAFE_TO_OPEN.test(entry.mime) && tab) {
