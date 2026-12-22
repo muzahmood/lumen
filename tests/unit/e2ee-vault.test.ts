@@ -338,14 +338,6 @@ describe('setting up a new library', () => {
     expect(vault.vaultKey()).toBeNull();
   });
 
-  it('says how to get back to notes that version 1.1.0 saved without encryption', async () => {
-    await vault.initVault();
-    const prepared = await vault.prepareSetup(PASS);
-    server.notes = [{ id: 'note00001', enc: false }];
-    await expect(prepared.commit()).rejects.toThrow(/deploy version 1\.1\.0 again, download a backup/);
-    expect(server.keyring).toBeNull();
-  });
-
 });
 
 describe('unlocking a device', () => {

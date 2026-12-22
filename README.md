@@ -150,12 +150,6 @@ If your Cloudflare login has more than one account, Wrangler asks which to use; 
 
 New versions arrive in this repository. The database schema updates itself on the first request after a deploy, so there's never a migration to run, and your notes, files and Access settings stay as they are.
 
-> **Updating from 1.1.0 or earlier? Do this first.** Encryption used to be optional; this version opens only encrypted notes, and keeps files only in KV.
->
-> - **Encryption is off:** in your Lumen as it is now, choose **Settings → Security → Set up encryption**, wait until it says it's done, and download a backup. Then update.
-> - **You added R2 buckets** (`r2_buckets` in `wrangler.jsonc`): files kept in R2 don't show in this version. Don't update that Lumen: download a backup from it, deploy a new Lumen, and restore the backup there.
-> - **You've already updated, and can't open your notes:** nothing is lost. Deploy [version 1.1.0](https://github.com/muzahmood/lumen/tree/v1.1.0) again and download a backup (don't turn encryption on there: it can't finish after an update). Then deploy a new Lumen and restore the backup there.
-
 - **Fork:** **Sync fork** on GitHub. Workers Builds deploys it.
 - **From your computer:** `git pull`, `npm install`, `npm run deploy`.
 - **A copy made with the button** is a repository of its own, not a fork. Bring this one's changes into it, then push (Workers Builds deploys it):

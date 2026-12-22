@@ -414,10 +414,6 @@ export async function initVault(): Promise<VaultState> {
 const KEYRING_MISSING =
   'Lumen can’t find your encryption keyring on the server. Open Lumen on a device that’s still unlocked: it puts the keyring back.';
 
-/** Up to version 1.1.0 encryption was optional. */
-const NEVER_ENCRYPTED =
-  'The notes in this Lumen were saved without encryption by version 1.1.0 or earlier, and this version can’t open them. Nothing is lost: deploy version 1.1.0 again, download a backup there, and restore it into a new Lumen. The README’s “Updating” section has the steps.';
-
 async function becomeUnlocked(key: CryptoKey, older: CryptoKey[] = []) {
   await storeKey(key, older).catch(() => undefined);
   masterKey = key;
@@ -490,8 +486,7 @@ export async function prepareSetup(passphrase: string): Promise<PreparedSetup> {
       // Refused too if there are notes or folders (keyring lost): a second key would leave them unreadable.
       // Fresh, since the service worker's copy may be from before.
       const { notes, folders } = await api.bootstrap({ fresh: true });
-      const kept = [...notes, ...folders];
-      if (kept.length) throw new Error(kept.some((x) => x.enc) ? KEYRING_MISSING : NEVER_ENCRYPTED);
+      if (notes.length || folders.length) throw new Error(KEYRING_MISSING);
       await saveKeyring(data, null);
       // Kept from here on in non-extractable form: unwrap it again from what was just stored.
       const wrapping = await passphraseKey(passphrase, fromBase64Url(data.kdf.salt), data.kdf.iterations);
